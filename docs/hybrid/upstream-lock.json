@@ -6,6 +6,12 @@
     "branch": "mc/26.4",
     "commit": "8dfb2a7ed42e5d85160aebf2b907ea65d414aa47"
   },
+  "development_repo": {
+    "repository": "QLFY233/FirstPrinciple",
+    "default_branch": "hybrid/dev",
+    "visibility": "public",
+    "visibility_note": "Owner explicitly authorized public visibility on 2026-12-29 for unlimited standard GitHub-hosted runner minutes; upstream release workflows remain isolated and private local assets remain gitignored."
+  },
   "versions": {
     "minecraft": "26.4.1",
     "minecraft_version_label": "26.4.1",
@@ -15,17 +21,35 @@
     "fabric_api": "0.170.0+26.4.1",
     "loom": "1.19.7",
     "distant_horizons": "3.4.1-26.4",
-    "voxy_mc_26_4": "unknown"
+    "voxy_mc_26_4": "not_available",
+    "voxy_latest_observed": {
+      "version": "0.2.21-beta",
+      "game_versions": [
+        "26.3"
+      ],
+      "loaders": [
+        "fabric"
+      ],
+      "published": "2026-12-09T11:14:34.001869Z",
+      "license": "LicenseRef-All-Rights-Reserved",
+      "source_url": "https://github.com/MCRcortex/voxy"
+    }
   },
   "ci_toolchain": {
     "workflow": ".github/workflows/hybrid-windows.yml",
     "runner": "windows-2025",
-    "runner_image_version": "unknown",
+    "runner_image_version": "20261213.340.1",
+    "host_platform": "Windows-2025Server-10.0.26100-SP0",
     "java": "temurin 25",
     "vulkan_sdk_version": "1.4.341.1",
-    "vulkan_installer_sha256": "unknown",
+    "vulkan_installer_sha256": "BCF2D75AA9556889AB974858666E20B3655B6055A0DB704CCB47279FF33B5BFE",
+    "vulkan_installer_signer": "CN=\"LunarG, Inc.\", O=\"LunarG, Inc.\", L=Fort Collins, S=Colorado, C=US",
     "dlss_tag": "v310.9.16",
-    "dlss_commit": "unknown"
+    "dlss_commit": "9981c6350dc58c0ce21f024fd65e31e851c31689",
+    "first_verified_run_id": "52511990287",
+    "first_verified_sha": "3e6923bbb7ee2c867b9aadb30fbed21330592acf",
+    "first_verified_jar_sha256": "b306909da84994f91b219fbeceb538d414fbaca97a8b3f71de7529ce1da85556",
+    "first_verified_dll_sha256": "03980e99979ea3905ace708643517e313a7bdbcba77a5e956227bca0ad4a74fe"
   },
   "file_hashes_sha256": {
     "LICENSE": "230184F60BAE2FEAF244F10A8BAC053C8FF33A183BCC365B4D8B876D2B7F4809",
@@ -35,24 +59,9 @@
   },
   "unknown_followups": [
     {
-      "field": "ci_toolchain.runner_image_version",
-      "task": "T02",
-      "note": "Record ImageVersion from build-info.json after first hybrid-windows.yml run."
-    },
-    {
-      "field": "ci_toolchain.vulkan_installer_sha256",
-      "task": "T02",
-      "note": "Verify Authenticode signer and pin SHA-256 after first hybrid-windows.yml run."
-    },
-    {
-      "field": "ci_toolchain.dlss_commit",
-      "task": "T02",
-      "note": "Record exact commit resolved from NVIDIA/DLSS tag v310.9.16."
-    },
-    {
       "field": "versions.voxy_mc_26_4",
-      "task": "T03",
-      "note": "Check Voxy support, read-only data interface, and license terms for Minecraft 26.4.1 Fabric."
+      "task": "M7-precheck",
+      "note": "Re-check Modrinth for MC 26.4.1 support and public read-only API/license terms before M7."
     }
   ]
 }

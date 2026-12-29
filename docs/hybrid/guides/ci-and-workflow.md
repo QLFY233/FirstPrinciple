@@ -11,7 +11,7 @@
 ## 2. 仓库与工作流隔离
 
 - `upstream` 指向 `https://github.com/Gabrieli2806/Radiante.git`（仅追踪 `mc/26.4`）。
-- `origin` 指向私有开发仓库，日常开发分支为 `hybrid/dev`（并设为默认分支，不镜像上游所有分支和标签）。
+- `origin` 指向开发仓库 `QLFY233/FirstPrinciple`（所有者于 2026-12-29 明确授权设为公开仓库以使用免费标准托管 runner），日常开发分支为 `hybrid/dev`（默认分支，不镜像上游所有分支和标签）；个人存档、材质包、捕获与凭据严守 `.gitignore` 绝不提交。
 - 上游 `.github/workflows/build.yml` 含自动发布 Release / Modrinth / CurseForge 逻辑，已移出至 [docs/hybrid/upstream/workflows/build.yml](../upstream/workflows/build.yml) 存档。
 - 当前唯一有效工作流为 `.github/workflows/hybrid-windows.yml`（仅 `workflow_dispatch` 手动触发，`permissions: contents: read`）。
 

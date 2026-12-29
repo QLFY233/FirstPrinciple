@@ -2,15 +2,19 @@
 #include "hybrid_core/image_io.hpp"
 #include "hybrid_core/metrics.hpp"
 #include "hybrid_core/procedural_scene.hpp"
+#include "hybrid_core/rlscene.hpp"
+#include "hybrid_core/rlscene_format.hpp"
 #include "hybrid_core/types.hpp"
 
 #include <glm/glm.hpp>
+#include <nlohmann/json.hpp>
 
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -400,6 +404,368 @@ void testCompareEngineAndRegressionRejection() {
     std::filesystem::remove_all(baseTmp, ec);
 }
 
+void testRlSceneFormatRoundTrip() {
+    using namespace hybrid_core::rlscene_v1;
+
+    // 1. RlSceneVertex binary encode/decode round-trip.
+    RlSceneVertex v{};
+    v.pos[0] = 1.25f;
+    v.pos[1] = -3.5f;
+    v.pos[2] = 7.75f;
+    v.normal[0] = 0.0f;
+    v.normal[1] = 1.0f;
+    v.normal[2] = 0.0f;
+    v.uv[0] = 0.25f;
+    v.uv[1] = 0.75f;
+    v.colorRgba8 = 0x11223344u;
+    v.textureId = 5u;
+    v.materialId = 12u;
+    v.packedFlags = kVertexFlagUseColorLayer | kVertexFlagUseTexture | kVertexFlagEmissive;
+    v.roughness = 0.42f;
+    v.emission = 3.5f;
+    v.lightUvPacked = 0x000F000Cu;
+    v.reserved = 0xABCDEF01u;
+
+    uint8_t vbuf[kVertexStrideBytes] = {};
+    encodeRlSceneVertex(v, vbuf);
+    const RlSceneVertex vDec = decodeRlSceneVertex(vbuf);
+    CHECK(vDec.pos[0] == v.pos[0] && vDec.pos[1] == v.pos[1] && vDec.pos[2] == v.pos[2]);
+    CHECK(vDec.normal[0] == v.normal[0] && vDec.normal[1] == v.normal[1] && vDec.normal[2] == v.normal[2]);
+    CHECK(vDec.uv[0] == v.uv[0] && vDec.uv[1] == v.uv[1]);
+    CHECK(vDec.colorRgba8 == v.colorRgba8);
+    CHECK(vDec.textureId == v.textureId);
+    CHECK(vDec.materialId == v.materialId);
+    CHECK(vDec.packedFlags == v.packedFlags);
+    CHECK(vDec.roughness == v.roughness);
+    CHECK(vDec.emission == v.emission);
+    CHECK(vDec.lightUvPacked == v.lightUvPacked);
+    CHECK(vDec.reserved == v.reserved);
+
+    // 2. RlFrameRecord binary encode/decode round-trip.
+    RlFrameRecord r{};
+    r.frameIndex = 42u;
+    r.seed = 9999u;
+    r.width = 1920u;
+    r.height = 1080u;
+    r.cameraPos[0] = 123456.7890123;
+    r.cameraPos[1] = 64.5;
+    r.cameraPos[2] = -987654.3210987;
+    for (int i = 0; i < 16; ++i) {
+        r.cameraViewMat[i] = static_cast<float>(i) * 0.25f;
+        r.cameraProjMat[i] = static_cast<float>(15 - i) * 0.5f;
+    }
+    r.cameraJitter[0] = 0.125f;
+    r.cameraJitter[1] = -0.25f;
+    r.gameTime = 12.5f;
+    r.rainGradient = 0.35f;
+    r.sunDirection[0] = 0.2f;
+    r.sunDirection[1] = 0.8f;
+    r.sunDirection[2] = 0.5656854f;
+    r.skyType = 1u;
+    r.windTime = 3.25f;
+    r.windStrength = 0.6f;
+    r.windWeather = 0.4f;
+    r.exposure = 1.15f;
+    r.fogColor[0] = 0.5f;
+    r.fogColor[1] = 0.6f;
+    r.fogColor[2] = 0.7f;
+    r.fogColor[3] = 1.0f;
+    r.fogStart = 32.0f;
+    r.fogEnd = 192.0f;
+    r.flags = kFrameFlagSunEnabled | kFrameFlagHistoryReset;
+
+    uint8_t fbuf[kFrameRecordBytes] = {};
+    encodeRlFrameRecord(r, fbuf);
+    const RlFrameRecord rDec = decodeRlFrameRecord(fbuf);
+    CHECK(rDec.frameIndex == r.frameIndex);
+    CHECK(rDec.seed == r.seed);
+    CHECK(rDec.width == r.width && rDec.height == r.height);
+    CHECK(rDec.cameraPos[0] == r.cameraPos[0] && rDec.cameraPos[1] == r.cameraPos[1] && rDec.cameraPos[2] == r.cameraPos[2]);
+    for (int i = 0; i < 16; ++i) {
+        CHECK(rDec.cameraViewMat[i] == r.cameraViewMat[i]);
+        CHECK(rDec.cameraProjMat[i] == r.cameraProjMat[i]);
+    }
+    CHECK(rDec.sunDirection[1] == r.sunDirection[1]);
+    CHECK(rDec.exposure == r.exposure);
+    CHECK(rDec.flags == r.flags);
+
+    // 3. InlineSha256 & sanitizeSceneId checks.
+    CHECK(InlineSha256::hashBytesHex("", 0) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(InlineSha256::hashBytesHex("abc", 3) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(sanitizeSceneId("..my/weird:scene name!") == "my_weird_scene_name_");
+    CHECK(sanitizeSceneId("...") == "scene");
+}
+
+void testRlSceneFixtureValidateAndLoad() {
+    namespace fs = std::filesystem;
+    const fs::path tmpDir = fs::temp_directory_path() / "radiante_rlscene_fixture_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    std::string err;
+    CHECK_MSG(hybrid_core::generateProceduralRlSceneFixture(tmpDir.string(), 180u, err), err);
+
+    hybrid_core::RlValidationReport report{};
+    CHECK_MSG(hybrid_core::validateRlScene(tmpDir.string(), report, err), err);
+    CHECK(report.valid);
+    CHECK(report.exitCode == hybrid_core::ExitCode::Ok);
+    CHECK(report.manifest.schema == hybrid_core::rlscene_v1::kSchema);
+    CHECK(report.manifest.majorVersion == 1u);
+    CHECK(report.manifest.frameFirst == 0u && report.manifest.frameLast == 179u);
+    CHECK(report.frameCount == 180u);
+    CHECK(report.textureCount == 2u);
+    CHECK(report.initialSectionCount == 2u);
+    CHECK(report.eventCount == 2u);
+    CHECK(report.totalVerifiedBytes > 0u);
+
+    hybrid_core::RlScene scene{};
+    CHECK_MSG(hybrid_core::loadRlScene(tmpDir.string(), scene, err), err);
+    CHECK(scene.frames.size() == 180u);
+    CHECK(scene.textures.size() == 2u);
+    CHECK(scene.textures[0].rgba8.size() == 64u * 64u * 4u);
+    CHECK(scene.textures[1].rgba8.size() == 64u * 64u * 4u);
+    CHECK(scene.initialSections.size() == 2u);
+    CHECK(scene.events.size() == 2u);
+    CHECK(scene.events[0].frame == 60u && scene.events[0].op == "section.remove" && scene.events[0].sectionId == "sec_pillar");
+    CHECK(scene.events[1].frame == 120u && scene.events[1].op == "section.patch" && scene.events[1].sectionId == "sec_pillar");
+    CHECK(!scene.events[1].vertices.empty() && !scene.events[1].indices.empty());
+
+    // Also verify relative-path buffer references (instead of buffer IDs) in manifest.json work cleanly.
+    {
+        std::ifstream mfs(tmpDir / "manifest.json", std::ios::binary);
+        nlohmann::json mj;
+        mfs >> mj;
+        mfs.close();
+
+        mj["camera"]["framesBuffer"] = "cameras/frames.bin";
+        mj["sections"][0]["vertexBuffer"] = "meshes/sec_room_r0.vbuf";
+        mj["sections"][0]["indexBuffer"] = "meshes/sec_room_r0.ibuf";
+        mj["textures"][0].erase("buffer");
+
+        std::ofstream ofs(tmpDir / "manifest.json", std::ios::binary | std::ios::trunc);
+        ofs << mj.dump(2) << "\n";
+        ofs.close();
+
+        hybrid_core::RlValidationReport relReport{};
+        CHECK_MSG(hybrid_core::validateRlScene(tmpDir.string(), relReport, err), err);
+        CHECK(relReport.valid);
+    }
+
+    fs::remove_all(tmpDir, ec);
+}
+
+void testRlSceneValidationRejections() {
+    namespace fs = std::filesystem;
+    const fs::path baseTmp = fs::temp_directory_path() / "radiante_rlscene_reject_tests";
+    std::error_code ec;
+    fs::remove_all(baseTmp, ec);
+
+    auto makeFreshFixture = [&](const std::string &name) -> fs::path {
+        const fs::path d = baseTmp / name;
+        fs::remove_all(d, ec);
+        std::string err;
+        CHECK_MSG(hybrid_core::generateProceduralRlSceneFixture(d.string(), 6u, err), err);
+        return d;
+    };
+
+    auto readManifest = [](const fs::path &d) -> nlohmann::json {
+        std::ifstream ifs(d / "manifest.json", std::ios::binary);
+        nlohmann::json j;
+        ifs >> j;
+        return j;
+    };
+    auto writeManifest = [](const fs::path &d, const nlohmann::json &j) {
+        std::ofstream ofs(d / "manifest.json", std::ios::binary | std::ios::trunc);
+        ofs << j.dump(2) << "\n";
+    };
+    auto expectInvalid = [](const fs::path &d, const char *label) {
+        hybrid_core::RlValidationReport rep{};
+        std::string err;
+        const bool ok = hybrid_core::validateRlScene(d.string(), rep, err);
+        CHECK_MSG(!ok && rep.exitCode == hybrid_core::ExitCode::InvalidArgsOrScene,
+                  std::string("Expected rejection for ") + label + " (got ok=" + (ok ? "true" : "false") + ")");
+    };
+
+    // 1. Unknown schema / major != 1
+    {
+        auto d = makeFreshFixture("bad_schema");
+        auto m = readManifest(d);
+        m["schema"] = "renderlab.scene/2";
+        writeManifest(d, m);
+        expectInvalid(d, "schema v2");
+    }
+
+    // 2. Path traversal ("..") and absolute/drive paths
+    {
+        auto d = makeFreshFixture("path_traversal");
+        auto m = readManifest(d);
+        m["buffers"][0]["path"] = "../outside.bin";
+        writeManifest(d, m);
+        expectInvalid(d, "path traversal");
+    }
+    {
+        auto d = makeFreshFixture("drive_letter");
+        auto m = readManifest(d);
+        m["buffers"][0]["path"] = "C:/Windows/win.ini";
+        writeManifest(d, m);
+        expectInvalid(d, "drive letter path");
+    }
+    {
+        auto d = makeFreshFixture("abs_unix_path");
+        auto m = readManifest(d);
+        m["buffers"][0]["path"] = "/etc/passwd";
+        writeManifest(d, m);
+        expectInvalid(d, "absolute unix path");
+    }
+
+    // 3. SHA-256 tamper (flip 1 byte in vertex buffer)
+    {
+        auto d = makeFreshFixture("sha_tamper");
+        const fs::path vpath = d / "meshes" / "sec_room_r0.vbuf";
+        std::fstream fsio(vpath, std::ios::binary | std::ios::in | std::ios::out);
+        char b = 0;
+        fsio.read(&b, 1);
+        b ^= 0x55;
+        fsio.seekp(0);
+        fsio.write(&b, 1);
+        fsio.close();
+        expectInvalid(d, "SHA-256 tamper");
+    }
+
+    // 4. byteLength mismatch & count*stride uint64 overflow
+    {
+        auto d = makeFreshFixture("bytelength_mismatch");
+        auto m = readManifest(d);
+        m["buffers"][0]["byteLength"] = m["buffers"][0]["byteLength"].get<uint64_t>() + 4ull;
+        writeManifest(d, m);
+        expectInvalid(d, "byteLength mismatch");
+    }
+    {
+        auto d = makeFreshFixture("count_stride_overflow");
+        auto m = readManifest(d);
+        m["buffers"][3]["stride"] = 64ull;
+        m["buffers"][3]["count"] = std::numeric_limits<uint64_t>::max();
+        writeManifest(d, m);
+        expectInvalid(d, "count * stride uint64 overflow");
+    }
+
+    // 5. Index count not divisible by 3 (with valid matching SHA-256 so geometry check catches it)
+    {
+        auto d = makeFreshFixture("idx_not_div3");
+        const fs::path ipath = d / "meshes" / "sec_pillar_r0.ibuf";
+        std::vector<uint8_t> badIdx(8u, 0u); // 2 indices (not divisible by 3)
+        {
+            std::ofstream ofs(ipath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char *>(badIdx.data()), static_cast<std::streamsize>(badIdx.size()));
+        }
+        auto m = readManifest(d);
+        for (auto &b : m["buffers"]) {
+            if (b["id"] == "sec_pillar_r0_ibuf") {
+                b["count"] = 2u;
+                b["byteLength"] = 8u;
+                b["sha256"] = hybrid_core::rlscene_v1::InlineSha256::hashBytesHex(badIdx.data(), badIdx.size());
+            }
+        }
+        m["sections"][1]["indexCount"] = 2u;
+        writeManifest(d, m);
+        expectInvalid(d, "indexCount not divisible by 3");
+    }
+
+    // 6. Index out of bounds (index >= vertexCount)
+    {
+        auto d = makeFreshFixture("idx_oob");
+        const fs::path ipath = d / "meshes" / "sec_pillar_r0.ibuf";
+        std::vector<uint8_t> ibytes;
+        {
+            std::ifstream ifs(ipath, std::ios::binary | std::ios::ate);
+            ibytes.resize(static_cast<size_t>(ifs.tellg()));
+            ifs.seekg(0);
+            ifs.read(reinterpret_cast<char *>(ibytes.data()), static_cast<std::streamsize>(ibytes.size()));
+        }
+        hybrid_core::rlscene_v1::detail::writeU32LE(ibytes.data(), 99999u);
+        {
+            std::ofstream ofs(ipath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char *>(ibytes.data()), static_cast<std::streamsize>(ibytes.size()));
+        }
+        auto m = readManifest(d);
+        for (auto &b : m["buffers"]) {
+            if (b["id"] == "sec_pillar_r0_ibuf") {
+                b["sha256"] = hybrid_core::rlscene_v1::InlineSha256::hashBytesHex(ibytes.data(), ibytes.size());
+            }
+        }
+        writeManifest(d, m);
+        expectInvalid(d, "index out of bounds");
+    }
+
+    // 7. Non-finite vertex position (NaN)
+    {
+        auto d = makeFreshFixture("nan_vertex");
+        const fs::path vpath = d / "meshes" / "sec_pillar_r0.vbuf";
+        std::vector<uint8_t> vbytes;
+        {
+            std::ifstream ifs(vpath, std::ios::binary | std::ios::ate);
+            vbytes.resize(static_cast<size_t>(ifs.tellg()));
+            ifs.seekg(0);
+            ifs.read(reinterpret_cast<char *>(vbytes.data()), static_cast<std::streamsize>(vbytes.size()));
+        }
+        hybrid_core::rlscene_v1::detail::writeF32LE(vbytes.data(), std::numeric_limits<float>::quiet_NaN());
+        {
+            std::ofstream ofs(vpath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char *>(vbytes.data()), static_cast<std::streamsize>(vbytes.size()));
+        }
+        auto m = readManifest(d);
+        for (auto &b : m["buffers"]) {
+            if (b["id"] == "sec_pillar_r0_vbuf") {
+                b["sha256"] = hybrid_core::rlscene_v1::InlineSha256::hashBytesHex(vbytes.data(), vbytes.size());
+            }
+        }
+        writeManifest(d, m);
+        expectInvalid(d, "NaN vertex position");
+    }
+
+    // 8. Non-finite frame cameraPos (Inf)
+    {
+        auto d = makeFreshFixture("inf_camera");
+        const fs::path fpath = d / "cameras" / "frames.bin";
+        std::vector<uint8_t> fbytes;
+        {
+            std::ifstream ifs(fpath, std::ios::binary | std::ios::ate);
+            fbytes.resize(static_cast<size_t>(ifs.tellg()));
+            ifs.seekg(0);
+            ifs.read(reinterpret_cast<char *>(fbytes.data()), static_cast<std::streamsize>(fbytes.size()));
+        }
+        hybrid_core::rlscene_v1::detail::writeF64LE(fbytes.data() + 16, std::numeric_limits<double>::infinity());
+        {
+            std::ofstream ofs(fpath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char *>(fbytes.data()), static_cast<std::streamsize>(fbytes.size()));
+        }
+        auto m = readManifest(d);
+        m["buffers"][0]["sha256"] = hybrid_core::rlscene_v1::InlineSha256::hashBytesHex(fbytes.data(), fbytes.size());
+        writeManifest(d, m);
+        expectInvalid(d, "Inf frame cameraPos");
+    }
+
+    // 9. Non-monotonic and duplicate (frame, seq) in events.jsonl
+    {
+        auto d = makeFreshFixture("non_monotonic_events");
+        std::ofstream ofs(d / "events.jsonl", std::ios::binary | std::ios::trunc);
+        ofs << R"({"frame":4,"seq":0,"op":"section.remove","id":"sec_pillar"})" << "\n";
+        ofs << R"({"frame":2,"seq":0,"op":"section.remove","id":"sec_pillar"})" << "\n";
+        ofs.close();
+        expectInvalid(d, "non-monotonic event frame");
+    }
+    {
+        auto d = makeFreshFixture("duplicate_event_seq");
+        std::ofstream ofs(d / "events.jsonl", std::ios::binary | std::ios::trunc);
+        ofs << R"({"frame":2,"seq":0,"op":"section.remove","id":"sec_pillar"})" << "\n";
+        ofs << R"({"frame":2,"seq":0,"op":"weather.set","rain":0.5})" << "\n";
+        ofs.close();
+        expectInvalid(d, "duplicate (frame, seq)");
+    }
+
+    fs::remove_all(baseTmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -411,6 +777,9 @@ int main() {
     testProceduralScenesAndCameraRoundTrip();
     testConfigOverridesAndValidation();
     testCompareEngineAndRegressionRejection();
+    testRlSceneFormatRoundTrip();
+    testRlSceneFixtureValidateAndLoad();
+    testRlSceneValidationRejections();
 
     if (gFailures != 0) {
         std::cerr << "hybrid_core_tests: " << gFailures << " failure(s)\n";

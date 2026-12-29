@@ -102,6 +102,9 @@ jobs:
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1b_gbuffer_vert.spv"
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1b_gbuffer_frag.spv"
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1b_sun_shadow_comp.spv"
+          test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1c_gbuffer_vert.spv"
+          test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1c_gbuffer_frag.spv"
+          test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1c_sun_shadow_comp.spv"
 
       - name: Run hybrid_core L0 CPU unit tests
         shell: bash
@@ -167,9 +170,27 @@ jobs:
           if bad:
               raise SystemExit(f"renderlab.exe has non-portable dynamic imports (expected static /MT + dynamic volk): {bad}")
 
-          # Smoke-check --version and headless doctor behavior on runner.
+          # Smoke-check --version, headless doctor, generate-fixture, and validate on runner (no GPU needed).
           ver = subprocess.run([str(exe), "--version"], check=True, capture_output=True, text=True)
           print("version:", ver.stdout.strip())
+          if "0.3.0-m1c" not in ver.stdout:
+              raise SystemExit(f"Expected version 0.3.0-m1c, got: {ver.stdout.strip()}")
+
+          fixture_dir = P("runner-fixture.rlscene")
+          if fixture_dir.exists():
+              shutil.rmtree(fixture_dir)
+          gen = subprocess.run([str(exe), "generate-fixture", "--out", str(fixture_dir), "--frames", "180"],
+                               check=True, capture_output=True, text=True)
+          print(gen.stdout.strip())
+
+          val_json = P("runner-validate.json")
+          val = subprocess.run([str(exe), "validate", "--scene", str(fixture_dir), "--json", str(val_json)],
+                               check=True, capture_output=True, text=True)
+          print(val.stdout.strip())
+          val_data = json.loads(val_json.read_text(encoding="utf-8"))
+          if not val_data.get("valid") or val_data.get("frameCount") != 180 or val_data.get("eventCount") != 2:
+              raise SystemExit(f"Unexpected validate JSON output: {val_data}")
+          shutil.rmtree(fixture_dir)
 
           doc_json = P("renderlab-runner-doctor.json")
           doc = subprocess.run([str(exe), "doctor", "--json", str(doc_json)], capture_output=True, text=True)
@@ -190,11 +211,26 @@ jobs:
           (dist / "shaders" / "world" / "hybrid").mkdir(parents=True)
           shutil.copy2(exe, dist / "renderlab.exe")
 
+          expected_spvs = [
+              "m1a_triangle_vert.spv",
+              "m1a_triangle_frag.spv",
+              "m1b_gbuffer_vert.spv",
+              "m1b_gbuffer_frag.spv",
+              "m1b_sun_shadow_comp.spv",
+              "m1c_gbuffer_vert.spv",
+              "m1c_gbuffer_frag.spv",
+              "m1c_sun_shadow_comp.spv",
+          ]
           rel_files = ["renderlab.exe"]
+          staged_spvs = set()
           for spv in sorted(shader_dir.glob("*.spv")):
               dst = dist / "shaders" / "world" / "hybrid" / spv.name
               shutil.copy2(spv, dst)
               rel_files.append(f"shaders/world/hybrid/{spv.name}")
+              staged_spvs.add(spv.name)
+          missing_spvs = [name for name in expected_spvs if name not in staged_spvs]
+          if missing_spvs:
+              raise SystemExit(f"Missing expected hybrid SPIR-V files: {missing_spvs}")
 
           digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
           checksums = {rel: digest(dist / rel) for rel in rel_files}

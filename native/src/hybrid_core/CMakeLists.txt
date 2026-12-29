@@ -17,6 +17,9 @@ set(HYBRID_SHADER_SOURCES
     "${HYBRID_SHADER_SRC_DIR}/m1b_gbuffer.vert"
     "${HYBRID_SHADER_SRC_DIR}/m1b_gbuffer.frag"
     "${HYBRID_SHADER_SRC_DIR}/m1b_sun_shadow.comp"
+    "${HYBRID_SHADER_SRC_DIR}/m1c_gbuffer.vert"
+    "${HYBRID_SHADER_SRC_DIR}/m1c_gbuffer.frag"
+    "${HYBRID_SHADER_SRC_DIR}/m1c_sun_shadow.comp"
 )
 
 set(HYBRID_SHADER_OUTPUTS "")
@@ -46,6 +49,8 @@ set(HYBRID_CORE_SOURCES
     procedural_scene.cpp
     compare.cpp
     m1b_renderer.cpp
+    rlscene.cpp
+    replay_renderer.cpp
 )
 
 add_library(hybrid_core STATIC ${HYBRID_CORE_SOURCES})

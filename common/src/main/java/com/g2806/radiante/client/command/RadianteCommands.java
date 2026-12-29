@@ -6,7 +6,9 @@ import com.g2806.radiante.client.pipeline.Pipeline;
 import com.g2806.radiante.client.pipeline.PipelineShaderPack;
 import com.g2806.radiante.client.pipeline.ShaderPackLibrary;
 import com.g2806.radiante.client.pipeline.ShaderPackValidation;
+import com.g2806.radiante.client.proxy.vulkan.HybridCaptureProxy;
 import com.mojang.brigadier.Command;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
@@ -67,7 +69,7 @@ public final class RadianteCommands {
         java.util.function.UnaryOperator<SuggestionProvider<S>> suggestions) {
         SuggestionProvider<S> packs = suggestions.apply((context, builder) -> suggestPacks(builder));
         SuggestionProvider<S> views = suggestions.apply((context, builder) -> suggestViews(builder));
-        return LiteralArgumentBuilder.<S>literal("radiante")
+        LiteralArgumentBuilder<S> root = LiteralArgumentBuilder.<S>literal("radiante")
             .then(LiteralArgumentBuilder.<S>literal("pack")
                 .then(LiteralArgumentBuilder.<S>literal("validate")
                     .executes(context -> validate(null))
@@ -87,6 +89,20 @@ public final class RadianteCommands {
             // and the command then never leaves for the server, where ShowcaseCommandMixin would have caught it.
             .then(passedOn("showcase"))
             .then(passedOn("biome"));
+        if (HybridCaptureProxy.isEnabled()) {
+            root.then(LiteralArgumentBuilder.<S>literal("hybrid")
+                .then(LiteralArgumentBuilder.<S>literal("capture")
+                    .then(RequiredArgumentBuilder.<S, String>argument("name", StringArgumentType.word())
+                        .then(RequiredArgumentBuilder.<S, Integer>argument("radius", IntegerArgumentType.integer(16, 256))
+                            .then(RequiredArgumentBuilder.<S, Integer>argument("frames", IntegerArgumentType.integer(1, 1800))
+                                .executes(context -> startHybridCapture(
+                                    StringArgumentType.getString(context, "name"),
+                                    IntegerArgumentType.getInteger(context, "radius"),
+                                    IntegerArgumentType.getInteger(context, "frames")))))))
+                .then(LiteralArgumentBuilder.<S>literal("cancel")
+                    .executes(context -> cancelHybridCapture())));
+        }
+        return root;
     }
 
     private static <S> LiteralArgumentBuilder<S> passedOn(String word) {
@@ -234,6 +250,32 @@ public final class RadianteCommands {
             }
         }
         return builder.buildFuture();
+    }
+
+    private static int startHybridCapture(String name, int radius, int frames) {
+        if (!HybridCaptureProxy.isEnabled()) {
+            say(Component.literal("Hybrid capture is disabled (dev mode only).").withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        boolean started = HybridCaptureProxy.startCapture(name, radius, frames);
+        if (!started) {
+            say(Component.literal("Failed to start Hybrid capture (already running or renderer not ready).")
+                .withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        say(Component.literal("Hybrid capture started: " + name + " (radius=" + radius + ", frames=" + frames + ")")
+            .withStyle(ChatFormatting.GREEN));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int cancelHybridCapture() {
+        if (!HybridCaptureProxy.isEnabled()) {
+            say(Component.literal("Hybrid capture is disabled (dev mode only).").withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        HybridCaptureProxy.cancelCapture();
+        say(Component.literal("Hybrid capture cancelled.").withStyle(ChatFormatting.YELLOW));
+        return Command.SINGLE_SUCCESS;
     }
 
     private static void say(Component message) {

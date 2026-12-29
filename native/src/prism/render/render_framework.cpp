@@ -8,6 +8,7 @@
 #include "prism/render/framegen/native_frame_generation.hpp"
 #include "prism/render/gpu_profiler.hpp"
 #include "prism/render/hdr_output.hpp"
+#include "prism/render/hybrid_capture.hpp"
 #include "prism/render/photo_mode.hpp"
 #include "prism/render/renderer.hpp"
 #include "prism/render/textures.hpp"
@@ -342,6 +343,10 @@ std::vector<VkCommandBuffer> Framework::renderFrame(VkImage target,
     renderer.buffers()->performQueuedUpload();
     timer.lap(FrameTimer::Upload);
 
+    if (HybridCapture::isActive()) {
+        HybridCapture::instance().onFrame(*this, width, height);
+    }
+
     auto worldContext = pipeline_->acquirePipelineContext(context)->worldPipelineContext;
     if (renderer.world()->shouldRender() && worldContext != nullptr) {
         worldContext->render();
@@ -548,6 +553,9 @@ void Framework::waitRenderQueueIdle() {
 }
 
 void Framework::close() {
+    if (HybridCapture::isActive()) {
+        HybridCapture::instance().onWorldReset();
+    }
     PhotoMode::instance().release();
     framegen::NativeFrameGeneration::instance().release();
     mcDepth_.reset();

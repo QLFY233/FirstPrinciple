@@ -1,4 +1,5 @@
 #include "prism/render/chunks_internal.hpp"
+#include "prism/render/hybrid_capture.hpp"
 
 #include <mutex>
 
@@ -135,6 +136,9 @@ void Chunks::reset(uint32_t numChunks, uint32_t sizeX, uint32_t sizeY, uint32_t 
     lodJavaVersion_++;
     // Builds still on their way from the old grid carry its versions: they are dropped on arrival.
     generation_++;
+    if (HybridCapture::isActive()) {
+        HybridCapture::instance().onWorldReset();
+    }
 
     occupied_.assign(numChunks, 0);
     chunks_.reserve(numChunks);
@@ -212,6 +216,9 @@ void Chunks::invalidateChunk(int id) {
     Chunk1 &slot = *chunks_[id];
     clearSlot(slot);
     storePackedData(id, {.x = slot.x, .y = slot.y, .z = slot.z, .geometryCount = 0});
+    if (HybridCapture::isActive()) {
+        HybridCapture::instance().onChunkRemoved(id, generation_);
+    }
 }
 
 void Chunks::relocateChunk(int id, int x, int y, int z) {
@@ -225,6 +232,9 @@ void Chunks::relocateChunk(int id, int x, int y, int z) {
     slot.z = z;
     clearSlot(slot);
     storePackedData(id, {.x = x, .y = y, .z = z, .geometryCount = 0});
+    if (HybridCapture::isActive()) {
+        HybridCapture::instance().onChunkRemoved(id, generation_);
+    }
 }
 
 void Chunks::queueChunkBuild(ChunkBuildTask task) {
@@ -312,6 +322,9 @@ bool Chunks::isChunkCurrent(int64_t id) {
 
 void Chunks::close() {
     std::unique_lock<std::recursive_mutex> lock(mutex_);
+    if (HybridCapture::isActive()) {
+        HybridCapture::instance().onWorldReset();
+    }
     if (chunkBuildScheduler_ != nullptr) {
         chunkBuildScheduler_->waitAllBatchesFinish();
         chunkBuildScheduler_ = nullptr;
@@ -349,6 +362,39 @@ std::vector<std::shared_ptr<Chunk1>> &Chunks::chunks() {
 
 const std::vector<uint8_t> &Chunks::occupied() {
     return occupied_;
+}
+
+uint64_t Chunks::generation() {
+    std::unique_lock<std::recursive_mutex> lock(mutex_);
+    return generation_;
+}
+
+uint64_t Chunks::snapshotOccupiedWithin(const glm::dvec3 &cameraPos,
+                                        double radiusBlocks,
+                                        std::vector<ChunkSnapshotSlot> &out) {
+    std::unique_lock<std::recursive_mutex> lock(mutex_);
+    out.clear();
+    const size_t count = std::min(chunks_.size(), occupied_.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (occupied_[i] == 0) continue;
+        const std::shared_ptr<Chunk1> &slot = chunks_[i];
+        if (slot == nullptr || slot->geometryBuffer == nullptr || slot->geometryMeta == nullptr ||
+            slot->geometryMeta->empty()) {
+            continue;
+        }
+        const glm::dvec3 low(static_cast<double>(slot->x), static_cast<double>(slot->y), static_cast<double>(slot->z));
+        const glm::dvec3 nearest = glm::clamp(cameraPos, low, low + 16.0);
+        if (glm::distance(nearest, cameraPos) > radiusBlocks) continue;
+        out.push_back(ChunkSnapshotSlot{
+            .id = static_cast<int64_t>(i),
+            .x = slot->x,
+            .y = slot->y,
+            .z = slot->z,
+            .geometryBuffer = slot->geometryBuffer,
+            .geometryMeta = slot->geometryMeta,
+        });
+    }
+    return generation_;
 }
 
 void Chunks::compactFinishedBlases(std::shared_ptr<gpu::CommandBuffer> commandBuffer) {
@@ -537,6 +583,27 @@ bool Chunks::swapIn(ChunkBuildData &data) {
     slot.positionBufferAddresses = std::make_shared<std::vector<VkDeviceAddress>>(std::move(data.positionAddresses));
     slot.materialBufferAddresses = std::make_shared<std::vector<VkDeviceAddress>>(std::move(data.materialAddresses));
     slot.geometryBuffer = data.geometryBuffer;
+    if (!data.regions.empty()) {
+        auto meta = std::make_shared<std::vector<ChunkGeometryMeta>>();
+        meta->reserve(data.regions.size());
+        for (size_t g = 0; g < data.regions.size(); ++g) {
+            const PackedRegions &r = data.regions[g];
+            const World::GeometryTypes gType =
+                g < data.geometryTypes.size() ? data.geometryTypes[g] : World::WORLD_SOLID;
+            meta->push_back(ChunkGeometryMeta{
+                .indexOffset = r.indexOffset,
+                .positionOffset = r.windy ? r.restOffset : r.positionOffset,
+                .materialOffset = r.materialOffset,
+                .vertexCount = r.vertexCount,
+                .indexCount = r.indexCount,
+                .shortIndices = r.shortIndices,
+                .compactMaterial = r.compactMaterial,
+                .wide = r.wide,
+                .geometryType = gType,
+            });
+        }
+        slot.geometryMeta = std::move(meta);
+    }
     slot.lightBuffer = data.lightBuffer;
     slot.micromap = data.blas != nullptr && data.micromapBuild != nullptr ? data.micromapBuild->micromap() : nullptr;
     slot.micromapInputs = slot.micromap != nullptr ? data.micromapInputs : nullptr;
@@ -558,6 +625,10 @@ bool Chunks::swapIn(ChunkBuildData &data) {
                               .lightCount = data.lightCount,
                               .lightBufferAddress =
                                   data.lightBuffer != nullptr ? data.lightBuffer->bufferAddress() : 0});
+    if (HybridCapture::isActive()) {
+        HybridCapture::instance().onChunkSwapIn(data.id, data.x, data.y, data.z, data.generation, data.important,
+                                                data.geometryTypes, data.vertices);
+    }
     return true;
 }
 

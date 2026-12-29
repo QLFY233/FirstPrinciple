@@ -407,7 +407,20 @@ public final class DevAutomation {
         while (next < STEPS.size() && STEPS.get(next).tick() <= worldTicks) {
             run(minecraft, STEPS.get(next++).action());
         }
+        pollHybridCapture();
         runLive(minecraft);
+    }
+
+    private static void pollHybridCapture() {
+        if (!RadianteClient.isNativeLoaded()) {
+            return;
+        }
+        var status = com.g2806.radiante.client.proxy.vulkan.HybridCaptureProxy.pollStatus();
+        if (status.code() == com.g2806.radiante.client.proxy.vulkan.HybridCaptureProxy.STATUS_DONE) {
+            RadianteClient.LOGGER.info("[DevAutomation] hybrid_capture completed: {}", status.detail());
+        } else if (status.code() == com.g2806.radiante.client.proxy.vulkan.HybridCaptureProxy.STATUS_FAILED) {
+            RadianteClient.LOGGER.error("[DevAutomation] hybrid_capture failed: {}", status.detail());
+        }
     }
 
     // RADIANTE_DEV_LIVE=<file>: every line added to that file while the game runs is one more action, for work that
@@ -703,6 +716,27 @@ public final class DevAutomation {
         }
         if (action.startsWith("photo=")) {
             runPhotoAction(minecraft, action.substring(6));
+            return;
+        }
+        if (action.startsWith("hybrid_capture=")) {
+            String spec = action.substring(15).trim();
+            if (spec.equals("cancel")) {
+                com.g2806.radiante.client.proxy.vulkan.HybridCaptureProxy.cancelCapture();
+                RadianteClient.LOGGER.info("[DevAutomation] hybrid_capture cancelled");
+                return;
+            }
+            String[] parts = spec.split(",");
+            String name = parts.length > 0 && !parts[0].isBlank() ? parts[0].trim() : "scene";
+            int radius = parts.length > 1 ? Integer.parseInt(parts[1].trim()) : 48;
+            int frames = parts.length > 2 ? Integer.parseInt(parts[2].trim()) : 180;
+            boolean ok = com.g2806.radiante.client.proxy.vulkan.HybridCaptureProxy.startCapture(name, radius, frames);
+            if (ok) {
+                RadianteClient.LOGGER.info("[DevAutomation] hybrid_capture started name={} radius={} frames={}",
+                    name, radius, frames);
+            } else {
+                RadianteClient.LOGGER.warn("[DevAutomation] hybrid_capture failed to start name={} radius={} frames={}",
+                    name, radius, frames);
+            }
             return;
         }
         if (action.equals("autotune")) {

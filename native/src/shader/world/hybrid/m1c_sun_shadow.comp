@@ -1,0 +1,155 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT uTopLevelAS;
+layout(set = 0, binding = 1) uniform sampler2D uDepthTex;
+layout(set = 0, binding = 2) uniform sampler2D uAlbedoTex;
+layout(set = 0, binding = 3) uniform sampler2D uNormalRoughnessTex;
+layout(set = 0, binding = 4) uniform usampler2D uMaterialIdTex;
+
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D uFinalImage;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D uSunVisibilityImage;
+layout(set = 0, binding = 7, rgba8) uniform writeonly image2D uNormalPreviewImage;
+layout(set = 0, binding = 8, rgba8) uniform writeonly image2D uDepthPreviewImage;
+
+layout(std430, set = 0, binding = 9) buffer RayStatsBuffer {
+    uint surfacePixels;
+    uint dispatchedRays;
+    uint occludedRays;
+    uint litRays;
+} uRayStats;
+
+layout(std140, set = 0, binding = 10) uniform LightingUniforms {
+    mat4 invViewProj;         // inverse(cameraProjMat * cameraViewMat) -> camera-relative space
+    vec4 sunDirAndIrradiance; // xyz = unit vector toward sun, w = sunIrradiance
+    vec4 params0;             // x = shadowBias, y = ambientScale, z = exposure, w = reserved
+    vec4 fogColorAndRain;     // rgb = fog/horizon color, a = rainGradient [0..1]
+    uvec4 flags;              // x = width, y = height, z = traceSunRays (1 = enabled, 0 = off), w = reserved
+} ubo;
+
+const float kMaxEncodedEmission = 16.0;
+
+shared uint sSurfacePixels;
+shared uint sDispatchedRays;
+shared uint sOccludedRays;
+shared uint sLitRays;
+
+vec3 linearToSrgb(vec3 c) {
+    vec3 clamped = max(c, vec3(0.0));
+    vec3 lo = clamped * 12.92;
+    vec3 hi = 1.055 * pow(clamped, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), clamped));
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sSurfacePixels = 0u;
+        sDispatchedRays = 0u;
+        sOccludedRays = 0u;
+        sLitRays = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uint width = ubo.flags.x;
+    uint height = ubo.flags.y;
+
+    if (px.x < int(width) && px.y < int(height)) {
+        float depth = texelFetch(uDepthTex, px, 0).r;
+        vec4 albedoSample = texelFetch(uAlbedoTex, px, 0);
+        vec4 normalRough = texelFetch(uNormalRoughnessTex, px, 0);
+        uint matId = texelFetch(uMaterialIdTex, px, 0).r;
+
+        vec2 uv = (vec2(px) + 0.5) / vec2(float(width), float(height));
+        vec2 ndcXY = uv * 2.0 - 1.0;
+
+        if (matId == 0u || depth >= 1.0) {
+            float skyT = clamp(1.0 - uv.y, 0.0, 1.0);
+            float rain = clamp(ubo.fogColorAndRain.a, 0.0, 1.0);
+            vec3 skyHorizon = mix(ubo.fogColorAndRain.rgb * 0.55, vec3(0.24, 0.27, 0.31), rain);
+            vec3 skyZenith = mix(vec3(0.08, 0.17, 0.38), vec3(0.15, 0.18, 0.22), rain);
+            vec3 skyLinear = mix(skyHorizon, skyZenith, skyT);
+            vec3 mapped = skyLinear * ubo.params0.z;
+            mapped = mapped / (1.0 + mapped);
+            imageStore(uFinalImage, px, vec4(linearToSrgb(mapped), 1.0));
+            imageStore(uSunVisibilityImage, px, vec4(0.25, 0.30, 0.40, 1.0));
+            imageStore(uNormalPreviewImage, px, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(uDepthPreviewImage, px, vec4(1.0, 1.0, 1.0, 1.0));
+        } else {
+            atomicAdd(sSurfacePixels, 1u);
+
+            // Reconstruct camera-relative position from unjittered raster depth.
+            vec4 clipPos = vec4(ndcXY, depth, 1.0);
+            vec4 camRelH = ubo.invViewProj * clipPos;
+            vec3 camRelPos = camRelH.xyz / camRelH.w;
+
+            float nLen = length(normalRough.xyz);
+            vec3 N = (nLen > 1e-6) ? (normalRough.xyz / nLen) : vec3(0.0, 1.0, 0.0);
+            vec3 albedo = albedoSample.rgb;
+            float emission = albedoSample.a * kMaxEncodedEmission;
+
+            float sLen = length(ubo.sunDirAndIrradiance.xyz);
+            vec3 sunDir = (sLen > 1e-6) ? (ubo.sunDirAndIrradiance.xyz / sLen) : vec3(0.0, 1.0, 0.0);
+            float ndotl = max(dot(N, sunDir), 0.0);
+
+            float sunVisibility = 0.0;
+            if (ubo.flags.z == 1u && ndotl > 0.0) {
+                atomicAdd(sDispatchedRays, 1u);
+
+                float bias = max(ubo.params0.x, 1e-4);
+                vec3 origin = camRelPos + N * bias;
+
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(
+                    rq,
+                    uTopLevelAS,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                    0xFFu,
+                    origin,
+                    0.001,
+                    sunDir,
+                    512.0
+                );
+                while (rayQueryProceedEXT(rq)) {
+                }
+
+                if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+                    sunVisibility = 1.0;
+                    atomicAdd(sLitRays, 1u);
+                } else {
+                    sunVisibility = 0.0;
+                    atomicAdd(sOccludedRays, 1u);
+                }
+            }
+
+            const float kInvPi = 0.31830988618;
+            float rainAtten = 1.0 - 0.65 * clamp(ubo.fogColorAndRain.a, 0.0, 1.0);
+            vec3 directSun = (albedo * kInvPi) * (ubo.sunDirAndIrradiance.w * rainAtten * ndotl * sunVisibility);
+            vec3 ambientFill = albedo * ubo.params0.y;
+            vec3 emissiveTerm = albedo * emission;
+            vec3 hdr = (directSun + ambientFill + emissiveTerm) * ubo.params0.z;
+            vec3 tonemapped = hdr / (1.0 + hdr);
+
+            imageStore(uFinalImage, px, vec4(linearToSrgb(tonemapped), 1.0));
+            imageStore(uSunVisibilityImage, px, vec4(vec3(sunVisibility), 1.0));
+            imageStore(uNormalPreviewImage, px, vec4(clamp(N * 0.5 + 0.5, 0.0, 1.0), 1.0));
+
+            float linearDist = length(camRelPos);
+            float depthVis = clamp(linearDist / 64.0, 0.0, 1.0);
+            imageStore(uDepthPreviewImage, px, vec4(vec3(depthVis), 1.0));
+        }
+    }
+
+    memoryBarrierShared();
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0u) {
+        if (sSurfacePixels > 0u) atomicAdd(uRayStats.surfacePixels, sSurfacePixels);
+        if (sDispatchedRays > 0u) atomicAdd(uRayStats.dispatchedRays, sDispatchedRays);
+        if (sOccludedRays > 0u) atomicAdd(uRayStats.occludedRays, sOccludedRays);
+        if (sLitRays > 0u) atomicAdd(uRayStats.litRays, sLitRays);
+    }
+}

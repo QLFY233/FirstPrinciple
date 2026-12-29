@@ -79,6 +79,29 @@ struct WindParams {
     float weather = 1.0f;
 };
 
+// Compact layout metadata for one packed geometry inside Chunk1::geometryBuffer, read by HybridCapture.
+struct ChunkGeometryMeta {
+    size_t indexOffset = 0;
+    size_t positionOffset = 0;
+    size_t materialOffset = 0;
+    uint32_t vertexCount = 0;
+    uint32_t indexCount = 0;
+    bool shortIndices = false;
+    bool compactMaterial = false;
+    bool wide = false;
+    World::GeometryTypes geometryType = World::WORLD_SOLID;
+};
+
+// Read-only snapshot of an occupied section slot for HybridCapture's Frame 0 export.
+struct ChunkSnapshotSlot {
+    int64_t id = 0;
+    int x = 0;
+    int y = 0;
+    int z = 0;
+    std::shared_ptr<gpu::DeviceLocalBuffer> geometryBuffer;
+    std::shared_ptr<std::vector<ChunkGeometryMeta>> geometryMeta;
+};
+
 // One slot of the section grid and what it draws.
 struct Chunk1 : public SharedObject<Chunk1> {
     int x = 0;
@@ -102,8 +125,9 @@ struct Chunk1 : public SharedObject<Chunk1> {
     std::shared_ptr<std::vector<VkDeviceAddress>> indexBufferAddresses;
     std::shared_ptr<std::vector<VkDeviceAddress>> positionBufferAddresses;
     std::shared_ptr<std::vector<VkDeviceAddress>> materialBufferAddresses;
-    // The buffer those addresses point into, and the section's lights.
+    // The buffer those addresses point into, its packed region metadata, and the section's lights.
     std::shared_ptr<gpu::DeviceLocalBuffer> geometryBuffer;
+    std::shared_ptr<std::vector<ChunkGeometryMeta>> geometryMeta;
     std::shared_ptr<gpu::DeviceLocalBuffer> lightBuffer;
     // This slot's entry in Chunks::occupied(), kept equal to (blas != nullptr).
     uint8_t *occupiedFlag = nullptr;
@@ -210,6 +234,11 @@ class Chunks : public SharedObject<Chunks> {
     // One byte per slot, set while that slot has geometry. Reading this flat array lets the per-frame walk skip the
     // empty slots (most of them, far out) without touching each chunk object.
     const std::vector<uint8_t> &occupied();
+    uint64_t generation();
+    // Snapshots occupied slots whose section AABB lies within `radiusBlocks` of `cameraPos`, returning generation_.
+    uint64_t snapshotOccupiedWithin(const glm::dvec3 &cameraPos,
+                                    double radiusBlocks,
+                                    std::vector<ChunkSnapshotSlot> &out);
     // Replaces freshly built section structures with compacted copies, recorded into `commandBuffer` ahead of the
     // TLAS build. Call under mutex(), after the scheduler has collected finished batches.
     void compactFinishedBlases(std::shared_ptr<gpu::CommandBuffer> commandBuffer);

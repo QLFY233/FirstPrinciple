@@ -86,6 +86,7 @@ common/logs/
 # --- Radiante Hybrid local workspace & artifacts ---------------------------
 # CI downloads, offline RenderLab outputs, private captures, recordings and secrets.
 hybrid-out/
+renderlab-out/
 downloads/
 results/
 captures/

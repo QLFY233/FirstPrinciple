@@ -5,6 +5,19 @@ project(prismrt LANGUAGES C CXX)
 # For the offline checks in src/tools (ctest); it builds nothing by itself.
 enable_testing()
 
+option(PRISM_BUILD_PRISM "Build the Radiante JNI/Minecraft renderer (prismrt) and upstream tools" ON)
+option(PRISM_BUILD_HYBRID_CORE "Build the JVM-free hybrid_core static library" ON)
+option(PRISM_BUILD_RENDERLAB "Build the standalone RenderLab offscreen CLI host and its CPU tests" ON)
+option(HYBRID_STATIC_MSVC_RUNTIME "Link the MSVC runtime statically (/MT) for standalone portable tools" OFF)
+
+if(PRISM_BUILD_RENDERLAB AND NOT PRISM_BUILD_HYBRID_CORE)
+    message(FATAL_ERROR "PRISM_BUILD_RENDERLAB requires PRISM_BUILD_HYBRID_CORE=ON")
+endif()
+
+if(MSVC AND HYBRID_STATIC_MSVC_RUNTIME)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 if(NOT DEFINED JAVA_PROJECT_ROOT_DIR OR "${JAVA_PROJECT_ROOT_DIR}" STREQUAL "")
     get_filename_component(JAVA_PROJECT_ROOT_DIR "${PROJECT_SOURCE_DIR}/.." ABSOLUTE)
 endif()
@@ -59,6 +72,10 @@ set(GLM_INCLUDE_DIR ${PROJECT_SOURCE_DIR}/extern/glm)
 # STB
 set(STB_INCLUDE_DIR ${PROJECT_SOURCE_DIR}/extern/stb)
 
+# nlohmann json (shared by prismrt, upstream tools, hybrid_core, and renderlab)
+add_subdirectory(extern/json EXCLUDE_FROM_ALL)
+
+if(PRISM_BUILD_PRISM)
 # tinyexpr
 add_library(tinyexpr STATIC extern/tinyexpr/tinyexpr.c)
 set_target_properties(tinyexpr PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -221,8 +238,6 @@ get_target_property(PRISM_MINIZIP_SOURCES minizip SOURCES)
 if(NOT PRISM_MINIZIP_SOURCES MATCHES "mz_strm_zlib")
     message(FATAL_ERROR "minizip-ng was configured without zlib; shader pack zips could not be extracted")
 endif()
-
-# nlohmann json
-add_subdirectory(extern/json EXCLUDE_FROM_ALL)
+endif() # PRISM_BUILD_PRISM
 
 add_subdirectory(src)

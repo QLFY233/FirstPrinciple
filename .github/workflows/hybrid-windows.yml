@@ -31,6 +31,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+          cache: 'gradle'
+
+      - name: Cache Fabric Loom metadata
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/fabric-loom
+            .gradle/loom-cache
+          key: fabric-loom-${{ runner.os }}-${{ hashFiles('gradle.properties', 'build.gradle', 'settings.gradle', 'common/build.gradle', 'fabric/build.gradle') }}
+          restore-keys: |
+            fabric-loom-${{ runner.os }}-
 
       - name: Check the upstream layout and record tools
         shell: pwsh

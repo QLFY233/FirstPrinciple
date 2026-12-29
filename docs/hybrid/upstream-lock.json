@@ -1,0 +1,58 @@
+{
+  "schema": "radiante.hybrid.upstream-lock/1",
+  "verified_date": "2026-12-29",
+  "upstream": {
+    "url": "https://github.com/Gabrieli2806/Radiante.git",
+    "branch": "mc/26.4",
+    "commit": "8dfb2a7ed42e5d85160aebf2b907ea65d414aa47"
+  },
+  "versions": {
+    "minecraft": "26.4.1",
+    "minecraft_version_label": "26.4.1",
+    "mod_id": "radiante",
+    "mod_version": "1.4.0",
+    "fabric_loader": "0.20.1",
+    "fabric_api": "0.170.0+26.4.1",
+    "loom": "1.19.7",
+    "distant_horizons": "3.4.1-26.4",
+    "voxy_mc_26_4": "unknown"
+  },
+  "ci_toolchain": {
+    "workflow": ".github/workflows/hybrid-windows.yml",
+    "runner": "windows-2025",
+    "runner_image_version": "unknown",
+    "java": "temurin 25",
+    "vulkan_sdk_version": "1.4.341.1",
+    "vulkan_installer_sha256": "unknown",
+    "dlss_tag": "v310.9.16",
+    "dlss_commit": "unknown"
+  },
+  "file_hashes_sha256": {
+    "LICENSE": "230184F60BAE2FEAF244F10A8BAC053C8FF33A183BCC365B4D8B876D2B7F4809",
+    "LICENSE-EXCEPTION.md": "A2A4148B2DE61DC9BF3FE42713C246652E1370618BF71FAE8A94B6D55C38819C",
+    "gradle.properties": "71589C4A70CAA8E9F6C4CC1C0AE7349D7F3B36DA83125691D3226B85597A3303",
+    "docs/hybrid/upstream/workflows/build.yml": "060BD0FFC5BFF671AC81D64ABFEB0F2FBA6B9F4E81D0696EB137D07496F0241E"
+  },
+  "unknown_followups": [
+    {
+      "field": "ci_toolchain.runner_image_version",
+      "task": "T02",
+      "note": "Record ImageVersion from build-info.json after first hybrid-windows.yml run."
+    },
+    {
+      "field": "ci_toolchain.vulkan_installer_sha256",
+      "task": "T02",
+      "note": "Verify Authenticode signer and pin SHA-256 after first hybrid-windows.yml run."
+    },
+    {
+      "field": "ci_toolchain.dlss_commit",
+      "task": "T02",
+      "note": "Record exact commit resolved from NVIDIA/DLSS tag v310.9.16."
+    },
+    {
+      "field": "versions.voxy_mc_26_4",
+      "task": "T03",
+      "note": "Check Voxy support, read-only data interface, and license terms for Minecraft 26.4.1 Fabric."
+    }
+  ]
+}

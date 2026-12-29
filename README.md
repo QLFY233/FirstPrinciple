@@ -1,84 +1,32 @@
-# Radiante
+# FirstPrinciple — Radiante Hybrid (Windows)
 
-**Path-traced rendering for Minecraft Java**, on Minecraft's own Vulkan backend. For Minecraft 26.4.1 and 26.3 (Fabric,
-NeoForge and Forge) and 26.2 (Fabric).
+基于 [Radiante](https://github.com/Gabrieli2806/Radiante)（`mc/26.4` / Minecraft Java 26.4.1 / Fabric）开发的 **Windows Vulkan Hybrid 生存光影渲染路径**与离线验证工具链。
 
-[Modrinth](https://modrinth.com/project/radiante) · [CurseForge](https://www.curseforge.com/minecraft/mc-mods/radiante) ·
-[Discord](https://discord.gg/DhBbAzugZ9) · [Documentation](docs/en/README.md) ·
-[Issues](https://github.com/Gabrieli2806/Radiante/issues) · Languages: **EN** · [ES](README.es.md)
+## 项目目标
 
-![Radiante with DLAA: a lush cave open to the sunrise, with sun shafts in the fog over a small pond](docs/images/scenes/hero.webp)
+在保留上游 Radiante Path Tracing（PT）与 Flux 的前提下，新增独立可选的 **Hybrid 世界渲染模块**：
 
-| Radiante off (vanilla) | Radiante on (DLAA) |
-|---|---|
-| ![A river at dusk, vanilla](docs/images/compare/river-sunset-off.webp) | ![A river at dusk with pink clouds and birches mirrored in the water](docs/images/compare/river-sunset-on.webp) |
-| ![A frog on a lily pad, vanilla](docs/images/compare/frog-off.webp) | ![Close-up of an orange frog on a lily pad, reflected in the water](docs/images/compare/frog-on.webp) |
+- **光栅主可见性 + 硬件光追光照**：光栅绘制相机第一层可见性与 G-buffer，硬件 Ray Query 与探针缓存（CSM / 分簇局部灯 / DDGI / 选择性反射）负责昂贵的离屏光照查询，每份光只计算一次。
+- **一份权威几何，两个宿主**：游戏内的 `HybridModule` 与独立无头验证器 `RenderLab` 共用同一份 `hybrid_core` 与着色器，支持脱离 Minecraft 离线回放真实区块与自动 A/B 回归。
+- **云端编译、本机运行**：编译、打包与 CPU 单测全部交给 GitHub Actions（[hybrid-windows.yml](.github/workflows/hybrid-windows.yml)），Windows 本机默认无需安装 Visual Studio / CMake / Vulkan SDK，只用显卡驱动与下载产物跑 GPU 验证。
 
-| | |
-|---|---|
-| ![A mangrove swamp in golden haze](docs/images/compare/mangrove-on.webp) | ![A turquoise lake in an old growth taiga](docs/images/compare/taiga-lake-on.webp) |
-| ![Cherry trees over a ravine, with a snowy mountain behind them](docs/images/compare/cherry-valley-on.webp) | ![Tulips and a bee with the sun low behind them](docs/images/compare/tulips-on.webp) |
+> **首发目标**：Windows 10/11 x64 · Minecraft Java 26.4.1 · Fabric · NVIDIA RTX。当前处于 **M0（云构建与上游基线）**，尚未包含 Hybrid 渲染实现或实机帧率数据。
 
-Eighteen scenes, each with Radiante off and on: **[Gallery](docs/en/gallery.md)**. Taken in Photo Mode with the Vanilla RTX
-resource pack.
+## 快速开始
 
-## Features
+1. 查看当前进度与下一步命令：[docs/hybrid/STATUS.md](docs/hybrid/STATUS.md)
+2. 确认锁定的上游提交与依赖版本：[docs/hybrid/upstream-lock.json](docs/hybrid/upstream-lock.json)
+3. 在 GitHub Actions 手动运行 **Hybrid Windows development build**（分支 `hybrid/dev`），下载 `hybrid-win64-<SHA>-<attempt>`，校验 `build-info.json` 与 JAR SHA-256 后放入独立测试实例。详细流程见 [docs/hybrid/guides/ci-and-workflow.md](docs/hybrid/guides/ci-and-workflow.md)。
 
-- **Path tracing** of the whole world: sunlight, shadows, bounced light, reflections and block lights, on
-  Windows and Linux.
-- **The Bedrock RTX look** by default, and Bedrock RTX `.mcpack` resource packs read directly. LabPBR packs too.
-- **Sky and weather:** physical sky, volumetric fog and clouds, rain with wet ground and puddles, a look of its own
-  for every biome.
-- **Upscalers:** FSR built in; DLSS (with Ray Reconstruction) from your NVIDIA driver or downloaded in game, and XeSS
-  downloaded in game. Frame generation up to 4x
-  and NVIDIA Reflex.
-- **HDR output**, motion blur and depth of field.
-- **Shader packs** to make your own path-traced look, and **presets** to save and share yours.
-- **Distant Horizons** far terrain, traced too (experimental).
-- **Android phones** that trace rays in hardware ([experimental](#android-experimental)).
-- **Light:** about 20 MB per loader. It runs on the Vulkan device Minecraft already creates.
+## 分层文档导航
 
-## Requirements
+本项目采用 4 层轻量文档结构，按需阅读，详见 [docs/hybrid/README.md](docs/hybrid/README.md)：
 
-- A GPU with Vulkan ray tracing: NVIDIA RTX 20+, AMD RX 6000+ or Intel Arc.
-- Windows 10/11 x64, or Linux x86-64 with glibc 2.35+.
-- Java 25, and Fabric (with Fabric API), NeoForge or Forge.
+- **L0 入口**：`README.md`、[AGENTS.md](AGENTS.md)（AI 协作快速入口）、[docs/hybrid/README.md](docs/hybrid/README.md)
+- **L1 实时状态**：[STATUS.md](docs/hybrid/STATUS.md) · [upstream-lock.json](docs/hybrid/upstream-lock.json) · [interfaces.md](docs/hybrid/interfaces.md)
+- **L2 专题指南**：[CI 与上游同步](docs/hybrid/guides/ci-and-workflow.md) · [架构与帧管线](docs/hybrid/guides/architecture-and-pipeline.md) · [算法材质与远景](docs/hybrid/guides/rendering-and-lod.md) · [RenderLab 与测试](docs/hybrid/guides/renderlab-and-testing.md) · [路线图与合规](docs/hybrid/guides/roadmap-and-compliance.md)
+- **L3 证据与归档**：[实验记录](docs/hybrid/experiments/README.md) · [原始设计手册 v1.0](docs/hybrid/reference/Radiante-Hybrid-Windows-v1.md) · [上游原文档](docs/hybrid/upstream/README.upstream.md)
 
-Exact versions: [Getting started](docs/en/getting-started.md).
+## 许可证
 
-## Android (experimental)
-
-The same jar runs on phones whose GPU traces rays, through a launcher that plays this Minecraft on the phone's own Vulkan
-driver. **So far it has been tried on one phone**, a Galaxy Z Fold 7 (Snapdragon 8 Elite); any other may work or not.
-
-- Phones have a ray tracer of their own, made for their GPUs. Computers do not use it, and phones do not use theirs.
-- It aims at 30 FPS or more and the look of the computer's, with fewer rays: expect more noise and a softer picture.
-- Not there: parallax, volumetric clouds, footprints, frost on glass and light patterns under water. Shader packs work in part.
-
-What it needs, and what to expect: [Android](docs/en/getting-started.md#android-experimental).
-
-## Install
-
-1. Install Fabric (with Fabric API), NeoForge or Forge for your Minecraft version.
-2. Put the Radiante jar for that loader in `mods`.
-3. Start the game and enter a world. Press `F6` for Radiante's settings.
-
-Something not working? See [Troubleshooting](docs/en/troubleshooting.md).
-
-## Documentation
-
-| For | Start here |
-|---|---|
-| Players | [Documentation](docs/en/README.md): settings, upscalers, HDR, Bedrock packs, troubleshooting |
-| Mod authors | [Making mods for Radiante](docs/en/api.md) |
-| Shader pack authors | [Making a shader pack](docs/en/shader-packs.md) |
-| Contributors | [CONTRIBUTING.md](CONTRIBUTING.md) and the [developer docs](docs/dev/README.md) |
-
-## Licence
-
-[GPL-3.0](LICENSE), with [additional permissions](LICENSE-EXCEPTION.md) for the NVIDIA and Intel runtime libraries and for shader
-packs, which keep their own licence when they use only Radiante's pack interface.
-
-Radiante is not affiliated with, endorsed by or sponsored by Mojang, Microsoft or NVIDIA. Minecraft, Minecraft Bedrock,
-Bedrock RTX and NVIDIA are trademarks of their owners; their names are used only to describe compatibility with
-their resource packs and the look radiante-pt's defaults aim for.
+沿用上游 Radiante 的 [GPL-3.0](LICENSE) 与 [第 7 条例外说明](LICENSE-EXCEPTION.md)。修改原生世界模块受 GPL-3.0 约束；厂商 SDK 与第三方资源许可分别单独审核，详见 [docs/hybrid/guides/roadmap-and-compliance.md](docs/hybrid/guides/roadmap-and-compliance.md)。

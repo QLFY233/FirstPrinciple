@@ -1,0 +1,163 @@
+# Radiante Hybrid | M0 | mc/26.4 | Windows x64 + Fabric only
+# Install as .github/workflows/hybrid-windows.yml on the default branch.
+# Run on trusted branches only. Review vendor SDK licenses before enabling.
+# This is an independent development job. Disable upstream release jobs separately.
+name: Hybrid Windows development build
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hybrid-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      SDK_VERSION: '1.4.341.1'
+      DLSS_TAG: 'v310.9.16'
+      BUILD_DIR: native/build/ci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Check the upstream layout and record tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path 'native/CMakeLists.txt') -or !(Test-Path 'gradlew.bat')) {
+            throw 'Run this workflow in the Radiante source repository.'
+          }
+          if (!(Select-String -Path 'gradle.properties' -Pattern '^minecraft_version=26\.4(\.|$)' -Quiet)) {
+            throw 'Expected mc/26.4. Review the pinned SDK versions before changing the Minecraft branch.'
+          }
+          Select-String -Path 'gradle.properties' -Pattern '^(minecraft_version|mod_version|fabric_api_version)='
+          git rev-parse HEAD
+          cmake --version
+          python --version
+          java -version
+
+      - name: Install Vulkan tools on the ephemeral runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:SDK_VERSION
+          $root = "C:\VulkanSDK\$version"
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
+          $url = "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $signature = Get-AuthenticodeSignature -FilePath $installer
+          if ($signature.Status -ne 'Valid') { throw "SDK signature problem: $($signature.Status)" }
+          Write-Host $signature.SignerCertificate.Subject
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash
+          "VULKAN_INSTALLER_SHA256=$hash" >> $env:GITHUB_ENV
+          $argsList = @('--root', $root, '--accept-licenses', '--default-answer', '--confirm-command', 'install')
+          $process = Start-Process -FilePath $installer -ArgumentList $argsList -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "SDK installer exit $($process.ExitCode)" }
+          if (!(Test-Path "$root\Bin\glslangValidator.exe")) { throw 'Vulkan tools missing' }
+          "VULKAN_SDK=$root" >> $env:GITHUB_ENV
+          "$root\Bin" >> $env:GITHUB_PATH
+
+      - name: Stage NGX link libraries only
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          git clone --branch "$DLSS_TAG" --depth 1 https://github.com/NVIDIA/DLSS.git "$tmp/sdk"
+          echo "DLSS_COMMIT=$(git -C "$tmp/sdk" rev-parse HEAD)" >> "$GITHUB_ENV"
+          mkdir -p native/extern/DLSS/lib
+          cp -R "$tmp/sdk/lib/Windows_x86_64" native/extern/DLSS/lib/
+          test -d native/extern/DLSS/lib/Windows_x86_64
+
+      - name: Build and install Windows native resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S native -B "$BUILD_DIR" -A x64 \
+            -DPRISM_ENABLE_NRD=ON -DUSE_AMD=ON \
+            -DPRISM_SPIRV_BUNDLE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build "$BUILD_DIR" --config Release --target INSTALL --parallel 3
+          test -s common/src/main/resources/radiante-native/prismrt.dll
+
+      - name: Run native CPU tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build "$BUILD_DIR" --config Release --target native_tests --parallel 3
+          ctest --test-dir "$BUILD_DIR" -C Release --no-tests=error --output-on-failure
+
+      - name: Run common tests and package Fabric
+        shell: pwsh
+        run: |
+          .\gradlew.bat :common:test :fabric:build --no-daemon --stacktrace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the actual packaged renderer and create metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, lzma, os, pathlib, platform, shutil, zipfile
+          P = pathlib.Path
+          dist = P("hybrid-out")
+          dist.mkdir(exist_ok=False)
+          root = "radiante-native/"
+          dll = root + "prismrt.dll"
+          binary = P("common/src/main/resources",dll).read_bytes()
+          digest = lambda data: hashlib.sha256(data).hexdigest()
+          candidates = []
+          for path in sorted(P("fabric/build/libs").glob("*.jar")):
+              with zipfile.ZipFile(path) as jar:
+                  entries = set(jar.namelist())
+                  if "fabric.mod.json" not in entries:
+                      continue
+                  if not {dll, dll+".xz"}.intersection(entries):
+                      continue
+                  if dll+".xz" in entries:
+                      packed = lzma.decompress(jar.read(dll+".xz"))
+                      manifest = jar.read(root+"natives.sha256").decode("utf-8").splitlines()
+                      if [digest(binary), "prismrt.dll"] not in [line.split() for line in manifest]:
+                          raise SystemExit("natives.sha256 does not list the installed DLL")
+                  else:
+                      packed = jar.read(dll)
+                  if packed != binary or (dll in entries and jar.read(dll) != binary):
+                      raise SystemExit("Stale packaged renderer in " + str(path))
+                  mod = json.loads(jar.read("fabric.mod.json"))
+                  candidates.append((path, mod))
+          if len(candidates) != 1:
+              raise SystemExit("Expected one runnable Fabric jar, found " + str([str(p) for p,_ in candidates]))
+          jar, mod = candidates[0]
+          shutil.copy2(jar, dist/jar.name)
+          props = dict(line.split("=",1) for line in P("gradle.properties").read_text(encoding="utf-8").splitlines()
+                       if line.startswith(("minecraft_version=", "mod_version=", "fabric_api_version=")))
+          info = {k:os.environ.get(k) for k in ("GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_RUN_ID",
+                  "GITHUB_RUN_ATTEMPT", "ImageVersion", "SDK_VERSION", "VULKAN_INSTALLER_SHA256",
+                  "DLSS_TAG", "DLSS_COMMIT")}
+          info.update(props)
+          info.update(artifact=jar.name, jar_sha256=digest(jar.read_bytes()), dll_sha256=digest(binary),
+                      mod_id=mod.get("id"), mod_build=mod.get("version"), host=platform.platform(),
+                      target="windows-x64-fabric", gpu_test="not_run", game_test="not_run")
+          (dist/"build-info.json").write_text(json.dumps(info,indent=2)+"\n",encoding="utf-8")
+          (dist/"SHA256SUMS").write_text(info["jar_sha256"]+"  "+jar.name+"\n",encoding="utf-8")
+          print(json.dumps(info,indent=2))
+          PY
+
+      - name: Upload development artifact to this run
+        uses: actions/upload-artifact@v7
+        with:
+          name: hybrid-win64-${{ github.sha }}-${{ github.run_attempt }}
+          path: hybrid-out/
+          if-no-files-found: error
+          retention-days: 5
+

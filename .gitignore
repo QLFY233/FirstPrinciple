@@ -82,3 +82,20 @@ __pycache__/
 
 # The log the tests write when they load the mod's classes.
 common/logs/
+
+# --- Radiante Hybrid local workspace & artifacts ---------------------------
+# CI downloads, offline RenderLab outputs, private captures, recordings and secrets.
+hybrid-out/
+downloads/
+results/
+captures/
+*.rlscene/
+!tests/hybrid/**/*.rlscene/
+.env
+.env.*
+*.secret
+*.mp4
+*.mkv
+*.avi
+*.exr
+

@@ -890,7 +890,7 @@ HybridRenderResult renderHybridM1b(const HybridRenderConfig &config) {
     rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
     rasterizer.cullMode = VK_CULL_MODE_BACK_BIT;
-    rasterizer.frontFace = VK_FRONT_FACE_CLOCKWISE; // Matches proj[1][1] *= -1.0f
+    rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; // Outward CCW world faces remain CCW in Vulkan FB after proj[1][1] *= -1.0f
     rasterizer.lineWidth = 1.0f;
 
     VkPipelineMultisampleStateCreateInfo multisample{};

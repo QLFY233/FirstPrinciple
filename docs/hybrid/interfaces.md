@@ -1,7 +1,6 @@
 # 模块与渲染接口契约（L1 实时记录）
 
-> 基线提交：`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（`mc/26.4`）。
-> 区分 **已核实（上游现状）** 与 **拟建（Hybrid 目标）**；代码变更时同步更新本表。
+> 基线提交：`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（`mc/26.4`）；语义已于 `2026-12-29` 对齐上游着色器与 Java 管线逐行核实。
 
 ## 1. 上游世界模块清单（已核实）
 
@@ -9,46 +8,42 @@
 
 | C++ 模块类 | 模块名（YAML / `NAME`） | 输入图像数 | 输出图像数 | 备注 |
 |---|---|---:|---:|---|
-| `RayTracingModule` | `render_pipeline.module.ray_tracing.name` | 0 | 16 | 属性 `tracer` 区分 `pt` / `flux` |
-| `NrdModule` | `render_pipeline.module.nrd.name` | 15 | 1 | PT 降噪器；Flux 不经过 NRD |
-| `TemporalAccumulationModule` | `render_pipeline.module.temporal_accumulation.name` | 3 | 1 | `RT_NRD` 原生分辨率路径使用 |
-| `DLSSModule` | `render_pipeline.module.dlss.name` | 8 | 4 | `ray_reconstruction=true` 为 RR，否则 SR |
-| `FSRUpscalerModule` | `render_pipeline.module.fsr_upscaler.name` | 5 | 4 | 内置 FSR 上采样 + 3 个引导图放大 |
+| `RayTracingModule` | `render_pipeline.module.ray_tracing.name` | 0 | 16 | 属性 `tracer` 区分 `pt` / `flux`（Flux 非独立 C++ 模块） |
+| `HybridModule`（M2 拟建） | `render_pipeline.module.hybrid.name` | 0 | 5 | 独立 `WorldModule`，借用 `WorldPrepare` / `Chunks` / `Textures` |
+| `NrdModule` | `render_pipeline.module.nrd.name` | 15 | 1 | PT 降噪器；Flux / Hybrid 不经过 NRD |
+| `TemporalAccumulationModule` | `render_pipeline.module.temporal_accumulation.name` | 3 | 1 | `RT_NRD` 原生分辨率路径使用（PT） |
+| `DLSSModule` | `render_pipeline.module.dlss.name` | 8 | 4 | `ray_reconstruction=true` 为 RR，否则 SR（Hybrid 仅接 SR） |
+| `FSRUpscalerModule` | `render_pipeline.module.fsr_upscaler.name` | 5 | 4 | 内置 FSR3 上采样 + 3 个引导图放大 |
 | `XessSrModule` | `render_pipeline.module.xess_sr.name` | 5 | 4 | XeSS SR + 3 个引导图放大 |
-| `ToneMappingModule` | `render_pipeline.module.tone_mapping.name` | 1 | 1 | 自动曝光、色调映射、Bloom |
-| `PostRenderModule` | `render_pipeline.module.post_render.name` | 5 | 1 | 最终输出 `post_rendered`（含星空/后处理） |
+| `ToneMappingModule` | `render_pipeline.module.tone_mapping.name` | 1 | 1 | 自动曝光、色调映射、Bloom（无 `shaderPack` 时安全退化） |
+| `PostRenderModule` | `render_pipeline.module.post_render.name` | 5 | 1 | 最终输出 `post_rendered`（无 `shaderPack` 时安全执行复制与深度写出） |
 
-## 2. 上游核心图像输出与下游消费者（已核实）
+## 2. 上游核心图像输出与下游消费者（已逐行核实）
 
-以下基于 `ray_tracing.yaml`、`dlss.yaml`、`fsr_upscaler.yaml`、`xess_sr.yaml`、`tone_mapping.yaml`、`post_render.yaml` 与 `PresetAssembly.java` 核对；**语义与单位细节待 M2 进入着色器逐行核实（标 `TBD-M2`）**。
+以下语义已逐行核实自 `RadianteRenderer.java`、`buffers.cpp`、`motion.comp`、`linear_to_device_depth.comp`、`color_to_depth.frag`、`mc_depth.comp`、`dlss_wrapper.cpp` 与 `fsr_upscaler_module.cpp`：
 
-| 图像名（`ray_tracing.yaml`） | 格式 | 下游消费者 | 单位与语义说明 |
+| 图像名 | 格式 | 下游消费者 | 已核实单位与精确语义 |
 |---|---|---|---|
-| `radiance` | `R16G16B16A16_SFLOAT` | `DLSS.radiance` / `FSR.color` / `XeSS.color` / `ToneMapping.denoised_radiance` / `PostRender.hdr_input` | 线性 HDR 辐亮度；预曝光状态 `TBD-M2` |
-| `linear_depth` | `R16_SFLOAT` | `DLSS.linear_depth` / `FSR.depth` / `XeSS.depth` / `NRD.linear_depth` | 视空间线性深度或射线距离 `TBD-M2`（严禁与 `first_hit_depth` 混用） |
-| `first_hit_depth` | `R16_SFLOAT` | `DLSS/FSR/XeSS/PostRender.first_hit_depth`、`NRD.diffuseHitDepthImage` | 主交点深度，单位与背景哨兵值 `TBD-M2` |
-| `motion_vector` | `R16G16_SFLOAT` | `DLSS/FSR/XeSS/NRD/PostRender.motion_vector`、`TA.motion` | 方向、像素/UV 单位及抖动剥离约定 `TBD-M2` |
-| `normal_roughness` | `R16G16B16A16_SFLOAT` | `DLSS/FSR/XeSS/NRD/PostRender/TA.normal_roughness` | 法线空间（世界/视图）与粗糙度编码（`r` 或 `alpha`）`TBD-M2` |
-| `diffuse_albedo_metallic` | `R8G8B8A8_UNORM` | `DLSS`（RR）/ `NRD.diffuse_albedo` | 漫反射反照率 + 金属度通道 `TBD-M2` |
-| `specular_albedo` | `R8G8B8A8_UNORM` | `DLSS`（RR）/ `NRD.specular_albedo` | 镜面反照率 / F0 `TBD-M2` |
-| `specular_hit_depth` | `R16_SFLOAT` | `DLSS`（RR）/ `NRD.specularHitDepthImage` | 反射命中距离 `TBD-M2` |
-| `first_hit_*` / `fog_*`（8 张） | `R16G16B16A16_SFLOAT` | 仅 `NRD` 路径消费 | Flux 路径不连接这组 NRD 分量图 |
+| `radiance` | `R16G16B16A16_SFLOAT` | `DLSS.radiance` / `FSR.color` / `XeSS.color` / `ToneMapping.denoised_radiance` / `PostRender.hdr_input` | 线性 HDR 辐亮度（未色调映射，`preExposure = 1.0`，`alpha = 1.0`） |
+| `linear_depth` | `R16_SFLOAT` | `DLSS.linear_depth` / `FSR.depth` / `XeSS.depth` / `NRD.linear_depth` | **正值 `+Z`** 视空间线性深度：`(worldUBO.cameraEffectedViewMat * vec4(camRelPos, 1.0)).z`（因 `toRendererView` 绕 Y 轴旋转 180° 使视空间朝向 `+Z`）；天空哨兵 = `INF_DISTANCE`（`65504.0`） |
+| `first_hit_depth` | `R16_SFLOAT` | `DLSS/FSR/XeSS/PostRender.first_hit_depth`、`McDepthWriter`、`FG` | **正值 `+Z`** 首命中线性深度（不透明光栅主可见性与 `linear_depth` 一致）；天空哨兵 = `65504.0`；`PostRender` / `McDepthWriter` 用其写原版方块选框深度 |
+| `motion_vector` | `R16G16_SFLOAT` | `DLSS/FSR/XeSS/NRD/PostRender.motion_vector`、`FG` | **渲染分辨率像素单位**，`prevPixel - currPixel`：`prevClip = (lastWorldUBO.cameraProjMat * lastWorldUBO.cameraEffectedViewMat) * vec4(prevCamRelPos, 1.0)`（需注意 `toRendererView` 符号），`motion = prevPx - currPixelCenter`；FSR (`scale=1`) 与 DLSS (`InMVScale=1`) 统一消费，且 `InJitterOffset = -worldUBO.cameraJitter` |
+| `normal_roughness` | `R16G16B16A16_SFLOAT` | `DLSS/FSR/XeSS/NRD/PostRender.normal_roughness` | `xyz` = 单位世界/相机相对着色法线，`w` = 感知粗糙度 `[0..1]`；天空 = `vec4(0.0)` |
+| `diffuse_albedo_metallic` / `specular_albedo` / `specular_hit_depth` | `RGBA8` / `RGBA8` / `R16F` | 仅 `DLSS`（RR）/ `NRD` | Hybrid 仅使用 DLSS SR（`ray_reconstruction=false`），需在 `PipelineBuild.mayStayOpen()` 与 `DLSSModule` 1×1 占位分支放行 |
 
-> **关键观察**：`PresetAssembly.assembleFluxInternal()` 已经展示了无 NRD 的最小下游接法：主世界模块只需产出 `radiance`、`linear_depth`、`first_hit_depth`、`motion_vector`、`normal_roughness`，即可接入 `ToneMapping` + `PostRender`（原生）或 `DLSS SR` / `FSR` / `XeSS`。这是 Hybrid M2 接入上游最干净的对照样板。
+### 上游相机矩阵关键约定（M1c 实测核实）
 
-## 3. Hybrid 拟建契约（M1–M2 目标，尚未实现）
+- `RadianteRenderer.toRendererView(mcView)` 对 MC 标准 `-Z` 前向视图矩阵左乘了 `diag(-1, 1, -1)` 存入 `WorldUBO.cameraViewMat` / `cameraEffectedViewMat`（使上游光追视空间沿 `+Z` 前向）。
+- `Buffers::setAndUploadWorldUniformBuffer` 仅对 MC 投影矩阵左乘 `glToVulkan`（`Y` 翻转、`Z` 映至 `[0, 1]`），因此 `WorldUBO.cameraProjMat` 仍期望标准 `-Z` 前向视空间！
+- **结论**：标准光栅管线（`HybridModule` G-buffer 与 `HybridCapture` `.rlscene` 导出）必须对 `WorldUBO.cameraEffectedViewMat` 左乘 `diag(-1, 1, -1)` 还原为标准 `-Z` 视图矩阵再与 `cameraProjMat` 相乘；写出 `linear_depth` / `first_hit_depth` 时取 `-z_raster = +z_radiante`（正值）。
 
-| 拟建模块 / 位置 | 职责 | 约束 |
+## 3. Hybrid 模块布局与契约
+
+| 模块 / 位置 | 职责 | 状态 |
 |---|---|---|
-| `native/src/hybrid_core/` | 共享渲染核心（场景视图、帧规划、光栅/计算管线、历史管理、计时） | 不依赖 JVM、Minecraft、窗口、交换链 |
-| `native/src/shader/world/hybrid/` | 光栅、光照、DDGI、反射、调试输出着色器 | 游戏与 RenderLab 共用同一套着色器与材质解码 |
-| `native/src/tools/renderlab/` | Windows 独立离屏 CLI 宿主（`doctor`/`validate`/`render`/`replay`/`compare`/`bench`） | 链接 `hybrid_core`，不依赖开发工具链 |
-| `native/src/prism/render/modules/world/hybrid/` | `HybridModule`（薄宿主适配器） | 借用上游设备、队列、区块/实体几何与 AS，不另建设备 |
-| `common/src/main/resources/modules/hybrid.yaml` | Java/YAML 模块声明 | 只声明实际产出的图像与运行时参数 |
-
-### Hybrid 内部统一约定（拟建）
-
-- **世界尺度**：`1 unit = 1 block`（光学距离初始 `1 block = 1 m`），GPU 使用相机相对坐标，CPU 保留双精度/整数原点。
-- **坐标与纹理**：纹理原点左上（`top-left`）；内部 `velocity = prevUnjitteredUV - currUnjitteredUV`（进入下游前按消费方要求显式转换）。
-- **G-buffer 起步格式（32 B/px）**：`depth (D32_SFLOAT)`、`baseColor (RGBA8_UNORM)`、`normal (RG16_SNORM, octahedral)`、`surface (RGBA8_UNORM)`、`materialId (R32_UINT)`、`velocity (RG16_SFLOAT)`、`emission (RGBA16_SFLOAT)`。
-- **预设与测试约束**：新增世界模块后必须同步通过上游 Java 单测 `ModuleLayoutTest`、`PresetAssemblyTest`、`MixinTargetsTest`。
+| `native/src/hybrid_core/` | 共享无 JVM 渲染核心（`rlscene_format.hpp`、`rlscene`、`replay_renderer`、`frame_contract.hpp`、计时/对比） | M1a–M1c 已落地，M2 链接入 `prismrt` |
+| `native/src/shader/world/hybrid/` | 光栅、光照、阴影、DDGI、反射与公共 GLSL（`common/hybrid_lighting.glsl`） | M1a–M1c 已落地，M2 接入游戏内与 RenderLab 共用 |
+| `native/src/tools/renderlab/` | Windows 独立离屏 CLI（`doctor`/`validate`/`generate-fixture`/`render`/`replay`/`compare`） | M1a–M1c 已验收 |
+| `native/src/prism/render/hybrid_capture.{hpp,cpp}` | 真实 MC 区块/纹理/相机 `.rlscene` v1 抓取导出器（`DevAutomation` + `/radiante hybrid capture`） | M1c 已验收（M2 同步修 `diag(-1,1,-1)` 视图矩阵） |
+| `native/src/prism/render/modules/world/hybrid/` | `HybridModule`（薄宿主适配器，零拷贝 BDA 拉取 `Chunk1::geometryBuffer`，拥有 `WorldPrepare`） | M2 实现中 |
+| `common/src/main/resources/modules/hybrid.yaml` | `HybridModule` 声明（0 输入，5 输出，3 运行时属性：`use_jitter`/`sun_shadow_mode`/`debug_view`） | M2 实现中 |

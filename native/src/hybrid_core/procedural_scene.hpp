@@ -1,0 +1,92 @@
+#pragma once
+
+#include <glm/glm.hpp>
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace hybrid_core {
+
+// Tightly packed shared vertex layout consumed by BOTH Raster G-buffer vertex input
+// and VK_KHR_acceleration_structure triangle BLAS build (position at offset 0, stride 48).
+struct HybridVertex {
+    float position[3];
+    float normal[3];
+    float baseColor[3];
+    float roughness;
+    uint32_t materialId;
+    uint32_t flags;
+};
+
+static_assert(sizeof(HybridVertex) == 48, "HybridVertex must remain 48 bytes tightly packed");
+
+struct HybridCamera {
+    glm::vec3 eye{0.0f, 0.0f, 3.0f};
+    glm::vec3 target{0.0f, 0.0f, 0.0f};
+    glm::vec3 up{0.0f, 1.0f, 0.0f};
+    float fovYDeg = 50.0f;
+    float nearPlane = 0.1f;
+    float farPlane = 100.0f;
+};
+
+struct HybridCameraMatrices {
+    glm::mat4 view{1.0f};
+    glm::mat4 proj{1.0f};
+    glm::mat4 viewProj{1.0f};
+    glm::mat4 invViewProj{1.0f};
+};
+
+// Runtime-overridable parameters for M1b (--config <json> and --set key=value).
+struct HybridSceneParams {
+    std::string sunMode = "ray_query"; // "ray_query" | "off"
+    float sunAzimuthDeg = 38.0f;
+    float sunElevationDeg = 34.0f;
+    float sunIrradiance = 3.2f;
+    float sunBias = 0.005f;
+    float ambientScale = 0.12f;
+    float exposure = 1.0f;
+    bool wallPresent = true;
+    bool pillarPresent = true;
+};
+
+struct ProceduralSceneData {
+    std::string name;
+    HybridCamera camera;
+    std::vector<HybridVertex> vertices;
+    std::vector<uint32_t> indices;
+    bool hasAnalyticalCenterRef = false;
+    float analyticalCenterViewZ = 0.0f;
+    float analyticalCenterDepthNdc = 0.0f;
+    uint32_t analyticalCenterMaterialId = 0;
+};
+
+// Builds Vulkan right-handed [0, 1] depth camera matrices with top-left framebuffer origin (proj[1][1] flipped).
+HybridCameraMatrices buildCameraMatrices(const HybridCamera &cam, uint32_t width, uint32_t height);
+
+// Computes analytical Vulkan NDC depth [0, 1] for a positive view-space distance zView.
+float analyticalDepthNdc(float zView, float nearPlane, float farPlane);
+
+// Computes unit sun direction vector (pointing from surface toward sun) from azimuth and elevation degrees.
+glm::vec3 sunDirectionFromAngles(float azimuthDeg, float elevationDeg);
+
+// Builds shared procedural geometry for supported M1b scenes ("single-block" or "room").
+bool buildProceduralScene(const std::string &sceneName,
+                          const HybridSceneParams &params,
+                          ProceduralSceneData &outScene,
+                          std::string &errorOut);
+
+// Applies a single typed "key=value" override to HybridSceneParams. Rejects unknown keys or invalid values.
+bool applySceneParamOverride(HybridSceneParams &params,
+                             const std::string &keyValue,
+                             std::string &errorOut);
+
+// Loads HybridSceneParams overrides from a JSON object file.
+bool loadSceneParamsJsonFile(const std::string &jsonPath,
+                             HybridSceneParams &params,
+                             std::string &errorOut);
+
+nlohmann::json toJson(const HybridSceneParams &params);
+
+} // namespace hybrid_core

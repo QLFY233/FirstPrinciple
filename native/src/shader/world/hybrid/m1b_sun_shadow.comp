@@ -1,0 +1,127 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT uTopLevelAS;
+layout(set = 0, binding = 1) uniform sampler2D uDepthTex;
+layout(set = 0, binding = 2) uniform sampler2D uAlbedoTex;
+layout(set = 0, binding = 3) uniform sampler2D uNormalRoughnessTex;
+layout(set = 0, binding = 4) uniform usampler2D uMaterialIdTex;
+
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D uFinalImage;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D uSunVisibilityImage;
+layout(set = 0, binding = 7, rgba8) uniform writeonly image2D uNormalPreviewImage;
+layout(set = 0, binding = 8, rgba8) uniform writeonly image2D uDepthPreviewImage;
+
+layout(std430, set = 0, binding = 9) buffer RayStatsBuffer {
+    uint surfacePixels;
+    uint dispatchedRays;
+    uint occludedRays;
+    uint litRays;
+} uRayStats;
+
+layout(std140, set = 0, binding = 10) uniform LightingUniforms {
+    mat4 invViewProj;
+    vec4 cameraPosAndNear;    // xyz = camera eye, w = nearPlane
+    vec4 sunDirAndIrradiance; // xyz = unit vector toward sun, w = sunIrradiance
+    vec4 params0;             // x = shadowBias, y = ambientScale, z = exposure, w = farPlane
+    uvec4 flags;              // x = width, y = height, z = sunMode (1 = ray_query, 0 = off), w = reserved
+} ubo;
+
+vec3 linearToSrgb(vec3 c) {
+    vec3 clamped = max(c, vec3(0.0));
+    vec3 lo = clamped * 12.92;
+    vec3 hi = 1.055 * pow(clamped, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), clamped));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uint width = ubo.flags.x;
+    uint height = ubo.flags.y;
+    if (px.x >= int(width) || px.y >= int(height)) {
+        return;
+    }
+
+    float depth = texelFetch(uDepthTex, px, 0).r;
+    vec4 albedoSample = texelFetch(uAlbedoTex, px, 0);
+    vec4 normalRough = texelFetch(uNormalRoughnessTex, px, 0);
+    uint matId = texelFetch(uMaterialIdTex, px, 0).r;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(float(width), float(height));
+    vec2 ndcXY = uv * 2.0 - 1.0;
+
+    if (matId == 0u || depth >= 1.0) {
+        // Sky pixel: no shadow ray dispatched.
+        float skyT = clamp(1.0 - uv.y, 0.0, 1.0);
+        vec3 skyLinear = mix(vec3(0.32, 0.45, 0.65), vec3(0.08, 0.17, 0.38), skyT);
+        vec3 mapped = skyLinear * ubo.params0.z;
+        mapped = mapped / (1.0 + mapped);
+        imageStore(uFinalImage, px, vec4(linearToSrgb(mapped), 1.0));
+        imageStore(uSunVisibilityImage, px, vec4(0.25, 0.30, 0.40, 1.0));
+        imageStore(uNormalPreviewImage, px, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(uDepthPreviewImage, px, vec4(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+
+    atomicAdd(uRayStats.surfacePixels, 1u);
+
+    // Reconstruct world-space position from unjittered raster depth.
+    vec4 clipPos = vec4(ndcXY, depth, 1.0);
+    vec4 worldH = ubo.invViewProj * clipPos;
+    vec3 worldPos = worldH.xyz / worldH.w;
+
+    vec3 N = normalize(normalRough.xyz);
+    vec3 albedo = albedoSample.rgb;
+    vec3 sunDir = normalize(ubo.sunDirAndIrradiance.xyz);
+    float ndotl = max(dot(N, sunDir), 0.0);
+
+    float sunVisibility = 0.0;
+    if (ubo.flags.z == 1u && ndotl > 0.0) {
+        atomicAdd(uRayStats.dispatchedRays, 1u);
+
+        float bias = max(ubo.params0.x, 1e-4);
+        vec3 origin = worldPos + N * bias;
+
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq,
+            uTopLevelAS,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+            0xFFu,
+            origin,
+            0.001,
+            sunDir,
+            200.0
+        );
+        while (rayQueryProceedEXT(rq)) {
+        }
+
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            sunVisibility = 1.0;
+            atomicAdd(uRayStats.litRays, 1u);
+        } else {
+            sunVisibility = 0.0;
+            atomicAdd(uRayStats.occludedRays, 1u);
+        }
+    }
+
+    // Single-ownership linear HDR lighting: Lambert direct sun + constant ambient fill.
+    const float kInvPi = 0.31830988618;
+    vec3 directSun = (albedo * kInvPi) * (ubo.sunDirAndIrradiance.w * ndotl * sunVisibility);
+    vec3 ambientFill = albedo * ubo.params0.y;
+    vec3 hdr = (directSun + ambientFill) * ubo.params0.z;
+    vec3 tonemapped = hdr / (1.0 + hdr);
+
+    imageStore(uFinalImage, px, vec4(linearToSrgb(tonemapped), 1.0));
+    imageStore(uSunVisibilityImage, px, vec4(vec3(sunVisibility), 1.0));
+    imageStore(uNormalPreviewImage, px, vec4(clamp(N * 0.5 + 0.5, 0.0, 1.0), 1.0));
+
+    // Linearize depth for human-readable grayscale preview.
+    float zNear = ubo.cameraPosAndNear.w;
+    float zFar = ubo.params0.w;
+    float linearDist = (zNear * zFar) / max(zFar - depth * (zFar - zNear), 1e-5);
+    float depthVis = clamp(linearDist / 20.0, 0.0, 1.0);
+    imageStore(uDepthPreviewImage, px, vec4(vec3(depthVis), 1.0));
+}

@@ -99,6 +99,9 @@ jobs:
           test -s "$BUILD_DIR/src/tools/renderlab/Release/renderlab.exe"
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1a_triangle_vert.spv"
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1a_triangle_frag.spv"
+          test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1b_gbuffer_vert.spv"
+          test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1b_gbuffer_frag.spv"
+          test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1b_sun_shadow_comp.spv"
 
       - name: Run hybrid_core L0 CPU unit tests
         shell: bash

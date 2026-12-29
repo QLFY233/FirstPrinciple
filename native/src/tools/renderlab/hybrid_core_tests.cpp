@@ -1,6 +1,10 @@
+#include "hybrid_core/compare.hpp"
 #include "hybrid_core/image_io.hpp"
 #include "hybrid_core/metrics.hpp"
+#include "hybrid_core/procedural_scene.hpp"
 #include "hybrid_core/types.hpp"
+
+#include <glm/glm.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -241,6 +245,161 @@ void testImageStatsAndPngWrite() {
     std::filesystem::remove(tmpPng, ec);
 }
 
+void testProceduralScenesAndCameraRoundTrip() {
+    // 1. S00 single-block analytical camera projection & inverse projection round-trip.
+    {
+        hybrid_core::HybridSceneParams params{};
+        hybrid_core::ProceduralSceneData scene{};
+        std::string err;
+        CHECK_MSG(hybrid_core::buildProceduralScene("single-block", params, scene, err), err);
+        CHECK(scene.hasAnalyticalCenterRef);
+        CHECK(scene.vertices.size() == 48); // 2 boxes * 24 vertices
+        CHECK(scene.indices.size() == 72);  // 2 boxes * 36 indices
+        for (uint32_t idx : scene.indices) {
+            CHECK(idx < scene.vertices.size());
+        }
+
+        const auto mats = hybrid_core::buildCameraMatrices(scene.camera, 1280, 720);
+        const glm::vec3 frontCenter(0.0f, 0.0f, 0.5f);
+        const glm::vec4 clip = mats.viewProj * glm::vec4(frontCenter, 1.0f);
+        const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+        CHECK(std::fabs(ndc.x) < 1e-6f);
+        CHECK(std::fabs(ndc.y) < 1e-6f);
+        CHECK(std::fabs(ndc.z - scene.analyticalCenterDepthNdc) < 1e-5f);
+
+        const glm::vec4 recoveredH = mats.invViewProj * glm::vec4(ndc, 1.0f);
+        const glm::vec3 recovered = glm::vec3(recoveredH) / recoveredH.w;
+        CHECK(glm::length(recovered - frontCenter) < 1e-4f);
+    }
+
+    // 2. Room scene: wall.present & pillar.present toggle geometry; pillar sits strictly behind camera eye.
+    {
+        hybrid_core::HybridSceneParams fullParams{};
+        hybrid_core::ProceduralSceneData fullRoom{};
+        std::string err;
+        CHECK_MSG(hybrid_core::buildProceduralScene("room", fullParams, fullRoom, err), err);
+        CHECK(fullRoom.vertices.size() == 6 * 24);
+
+        auto noWallParams = fullParams;
+        noWallParams.wallPresent = false;
+        hybrid_core::ProceduralSceneData noWallRoom{};
+        CHECK_MSG(hybrid_core::buildProceduralScene("room", noWallParams, noWallRoom, err), err);
+        CHECK(noWallRoom.vertices.size() == 5 * 24);
+
+        // Verify all pillar vertices (materialId == 6) are strictly behind camera.eye.z.
+        int pillarVertCount = 0;
+        for (const auto &v : fullRoom.vertices) {
+            const float nLen = std::sqrt(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]);
+            CHECK(std::fabs(nLen - 1.0f) < 1e-5f);
+            if (v.materialId == 6u) {
+                ++pillarVertCount;
+                CHECK(v.position[2] > fullRoom.camera.eye.z);
+            }
+        }
+        CHECK(pillarVertCount == 24);
+    }
+}
+
+void testConfigOverridesAndValidation() {
+    hybrid_core::HybridSceneParams params{};
+    std::string err;
+    CHECK(hybrid_core::applySceneParamOverride(params, "sun.mode=off", err));
+    CHECK(params.sunMode == "off");
+    CHECK(hybrid_core::applySceneParamOverride(params, "wall.present=false", err));
+    CHECK(!params.wallPresent);
+    CHECK(hybrid_core::applySceneParamOverride(params, "pillar.present=0", err));
+    CHECK(!params.pillarPresent);
+    CHECK(hybrid_core::applySceneParamOverride(params, "sun.azimuth_deg=45.5", err));
+    CHECK(std::fabs(params.sunAzimuthDeg - 45.5f) < 1e-5f);
+
+    // Unknown keys and bad values must fail loudly.
+    CHECK(!hybrid_core::applySceneParamOverride(params, "unknown.key=1", err));
+    CHECK(!hybrid_core::applySceneParamOverride(params, "sun.mode=magic", err));
+    CHECK(!hybrid_core::applySceneParamOverride(params, "exposure=-1.0", err));
+}
+
+void testCompareEngineAndRegressionRejection() {
+    const auto baseTmp = std::filesystem::temp_directory_path() / "radiante_hybrid_compare_test";
+    std::error_code ec;
+    std::filesystem::remove_all(baseTmp, ec);
+    const auto dirA = baseTmp / "A";
+    const auto dirB = baseTmp / "B";
+    const auto dirOut = baseTmp / "diff";
+    std::filesystem::create_directories(dirA, ec);
+    std::filesystem::create_directories(dirB, ec);
+
+    constexpr uint32_t kW = 8, kH = 8;
+    std::vector<uint8_t> imgA(kW * kH * 4, 100);
+    std::vector<uint8_t> imgB = imgA;
+    std::vector<uint8_t> sunA(kW * kH * 4, 255);
+    std::vector<uint8_t> sunB = sunA;
+    for (size_t i = 0; i < (kW * kH) / 2; ++i) {
+        sunB[i * 4 + 0] = 0;
+        sunB[i * 4 + 1] = 0;
+        sunB[i * 4 + 2] = 0;
+        imgB[i * 4 + 0] = 20;
+    }
+
+    std::vector<float> depthA(kW * kH, 0.5f);
+    std::vector<uint32_t> matA(kW * kH, 2u);
+
+    std::string err;
+    CHECK(hybrid_core::writePngRgba8((dirA / "final.png").string(), kW, kH, imgA.data(), err));
+    CHECK(hybrid_core::writePngRgba8((dirB / "final.png").string(), kW, kH, imgB.data(), err));
+    CHECK(hybrid_core::writePngRgba8((dirA / "sun-visibility.png").string(), kW, kH, sunA.data(), err));
+    CHECK(hybrid_core::writePngRgba8((dirB / "sun-visibility.png").string(), kW, kH, sunB.data(), err));
+
+    auto writeBin = [](const std::filesystem::path &p, const void *ptr, size_t n) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char *>(ptr), static_cast<std::streamsize>(n));
+    };
+    writeBin(dirA / "depth.bin", depthA.data(), depthA.size() * sizeof(float));
+    writeBin(dirB / "depth.bin", depthA.data(), depthA.size() * sizeof(float));
+    writeBin(dirA / "material-id.bin", matA.data(), matA.size() * sizeof(uint32_t));
+    writeBin(dirB / "material-id.bin", matA.data(), matA.size() * sizeof(uint32_t));
+
+    // 1. Standard regression on A vs B (which differ in lighting) MUST fail with ExitCode::VisualRegression (5).
+    {
+        hybrid_core::CompareOptions opt{};
+        opt.referenceDir = dirA.string();
+        opt.candidateDir = dirB.string();
+        opt.outDir = dirOut.string();
+        opt.profile = "regression";
+        const auto res = hybrid_core::compareRenderDirectories(opt);
+        CHECK(res.exitCode == hybrid_core::ExitCode::VisualRegression);
+        CHECK(std::filesystem::exists(dirOut / "diff.png"));
+        CHECK(std::filesystem::exists(dirOut / "metrics.json"));
+    }
+
+    // 2. Same-geometry + shadow-diff contract MUST pass (depth & materialId match, shadows differ).
+    {
+        hybrid_core::CompareOptions opt{};
+        opt.referenceDir = dirA.string();
+        opt.candidateDir = dirB.string();
+        opt.profile = "regression";
+        opt.expectSameGeometry = true;
+        opt.expectShadowDiff = true;
+        const auto res = hybrid_core::compareRenderDirectories(opt);
+        CHECK(res.exitCode == hybrid_core::ExitCode::Ok);
+        CHECK(res.depthDiff.maxAbsDiff == 0.0);
+        CHECK(res.materialDiff.mismatchedPixels == 0);
+        CHECK(res.sunVisDiff.changedPixelRatio > 0.4);
+    }
+
+    // 3. Self-comparison A vs A MUST pass with zero diff.
+    {
+        hybrid_core::CompareOptions opt{};
+        opt.referenceDir = dirA.string();
+        opt.candidateDir = dirA.string();
+        opt.profile = "regression";
+        const auto res = hybrid_core::compareRenderDirectories(opt);
+        CHECK(res.exitCode == hybrid_core::ExitCode::Ok);
+        CHECK(res.finalDiff.changedPixels == 0);
+    }
+
+    std::filesystem::remove_all(baseTmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -249,6 +408,9 @@ int main() {
     testTimestampConversion();
     testCapabilityEvaluationAndBlockedPolicy();
     testImageStatsAndPngWrite();
+    testProceduralScenesAndCameraRoundTrip();
+    testConfigOverridesAndValidation();
+    testCompareEngineAndRegressionRejection();
 
     if (gFailures != 0) {
         std::cerr << "hybrid_core_tests: " << gFailures << " failure(s)\n";

@@ -14,6 +14,9 @@ file(MAKE_DIRECTORY "${HYBRID_SHADER_OUT_DIR}")
 set(HYBRID_SHADER_SOURCES
     "${HYBRID_SHADER_SRC_DIR}/m1a_triangle.vert"
     "${HYBRID_SHADER_SRC_DIR}/m1a_triangle.frag"
+    "${HYBRID_SHADER_SRC_DIR}/m1b_gbuffer.vert"
+    "${HYBRID_SHADER_SRC_DIR}/m1b_gbuffer.frag"
+    "${HYBRID_SHADER_SRC_DIR}/m1b_sun_shadow.comp"
 )
 
 set(HYBRID_SHADER_OUTPUTS "")
@@ -40,6 +43,9 @@ set(HYBRID_CORE_SOURCES
     image_io.cpp
     vulkan_doctor.cpp
     offscreen_renderer.cpp
+    procedural_scene.cpp
+    compare.cpp
+    m1b_renderer.cpp
 )
 
 add_library(hybrid_core STATIC ${HYBRID_CORE_SOURCES})

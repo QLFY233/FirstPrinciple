@@ -224,7 +224,7 @@ bool unpackSectionFromGpuBytes(const uint8_t *buf,
                                                      : static_cast<size_t>(meta.vertexCount) * sizeof(MaterialVertex);
 
         if (meta.indexOffset > bufSize || idxBytes > bufSize - meta.indexOffset) return false;
-        if (meta.positionOffset > bufSize || posBytes > bufSize - meta.positionOffset) return false;
+        if (meta.restPositionOffset > bufSize || posBytes > bufSize - meta.restPositionOffset) return false;
         if (meta.materialOffset > bufSize || matBytes > bufSize - meta.materialOffset) return false;
 
         const uint32_t baseVertex = static_cast<uint32_t>(outVertices.size());
@@ -247,7 +247,7 @@ bool unpackSectionFromGpuBytes(const uint8_t *buf,
 
         uint32_t submeshAlphaMode = kAlphaModeOpaque;
         bool alphaSet = false;
-        const uint8_t *posPtr = buf + meta.positionOffset;
+        const uint8_t *posPtr = buf + meta.restPositionOffset;
 
         for (uint32_t v = 0; v < meta.vertexCount; ++v) {
             glm::vec3 pos(0.0f);

@@ -3,6 +3,7 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
+#include "util/wind.glsl"
 #include "world/hybrid/common/hybrid_material.glsl"
 
 // Zero-copy BDA vertex pulling directly from Radiante's Chunk1::geometryBuffer.
@@ -34,6 +35,9 @@ layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
     uint pad0;
     uint pad1;
     uint pad2;
+    vec4 wrappedCameraPos;       // xyz = floorMod(cameraPos, 4096), w = 0
+    vec4 currWind;               // x = windTime, y = windStrength, z = windWeather, w = 0
+    vec4 prevWind;               // x = prevTime, y = prevStrength, z = prevWeather, w = historyInvalid
 } frameUBO;
 
 layout(push_constant) uniform HybridDrawPushConstants {
@@ -54,6 +58,8 @@ layout(location = 5) flat out uint outMaterialId;
 layout(location = 6) flat out uint outPackedFlags;
 layout(location = 7) out float outRoughness;
 layout(location = 8) out float outEmission;
+layout(location = 9) out vec3 outPrevCamRelPos;
+layout(location = 10) out float outWindWeight;
 
 // Bit definitions matching native/src/shader/util/vertex.glsl & gpu::Vertex::*
 const uint kUseColorLayerBit = 1u << 0u;
@@ -74,6 +80,7 @@ const uint kGlowLightSurfaceBit = 1u << 31u;
 const uint kDrawFlagShortIndices = 1u << 0u;
 const uint kDrawFlagWidePos = 1u << 1u;
 const uint kDrawFlagCompactMat = 1u << 2u;
+const uint kDrawFlagWindy = 1u << 3u;
 
 const uint kAlphaModeCutout = 1u;
 const uint kAlphaModeTransparent = 2u;
@@ -106,9 +113,12 @@ void main() {
 
     // 2. Pull local section position (float3+wind when widePos is set, else 4 x half packed in 2 uint32 words).
     vec3 localPos;
+    float windCode = 0.0;
     if ((pc.flags & kDrawFlagWidePos) != 0u) {
         PosWideBuffer posBuf = PosWideBuffer(pc.posAddr);
-        localPos = posBuf.v[vIdx].xyz;
+        vec4 p = posBuf.v[vIdx];
+        localPos = p.xyz;
+        windCode = p.w;
     } else {
         UintBuffer posBuf = UintBuffer(pc.posAddr);
         vec2 xy = unpackHalf2x16(posBuf.w[vIdx * 2u]);
@@ -149,7 +159,31 @@ void main() {
     vec3 camRelPos = localPos + pc.sectionOffsetCamRel.xyz;
     gl_Position = frameUBO.rasterViewProj * vec4(camRelPos, 1.0);
 
+    // Reconstruct previous-frame camera-relative position for swaying foliage using exact 2-step wind_motion.glsl.
+    vec3 prevCamRelPos = camRelPos + frameUBO.cameraDelta.xyz;
+    float windFlag = 0.0;
+    if ((pc.flags & kDrawFlagWindy) != 0u && windCode > 0.0 &&
+        (frameUBO.currWind.y > 0.0 || frameUBO.prevWind.y > 0.0)) {
+        windFlag = 1.0;
+        vec3 wrappedP = frameUBO.wrappedCameraPos.xyz + camRelPos;
+        wrappedP.xz -= floor(wrappedP.xz / WIND_PERIOD) * WIND_PERIOD;
+        vec3 nowOff = windOffset(wrappedP, windCode, frameUBO.currWind.x, frameUBO.currWind.y, frameUBO.currWind.z) *
+                      windFadeAt(camRelPos, wrappedP, windCode);
+        vec3 restWrapped = wrappedP - nowOff;
+        restWrapped.xz -= floor(restWrapped.xz / WIND_PERIOD) * WIND_PERIOD;
+        vec3 restCamRel = camRelPos - nowOff;
+        nowOff = windOffset(restWrapped, windCode, frameUBO.currWind.x, frameUBO.currWind.y, frameUBO.currWind.z) *
+                 windFadeAt(restCamRel, restWrapped, windCode);
+        vec3 restFromPrevCam = restCamRel + frameUBO.cameraDelta.xyz;
+        vec3 prevOff =
+            windOffset(restWrapped, windCode, frameUBO.prevWind.x, frameUBO.prevWind.y, frameUBO.prevWind.z) *
+            windFadeAt(restFromPrevCam, restWrapped, windCode);
+        prevCamRelPos = camRelPos + frameUBO.cameraDelta.xyz - (nowOff - prevOff);
+    }
+
     outCamRelPos = camRelPos;
+    outPrevCamRelPos = prevCamRelPos;
+    outWindWeight = windFlag;
     outNormal = ((packedData & kUseNormBit) != 0u) ? decodeOctNormal(packedNormal) : vec3(0.0);
     outUv = vec2(uvU, uvV);
     outColor = unpackUnorm4x8(packedColor);

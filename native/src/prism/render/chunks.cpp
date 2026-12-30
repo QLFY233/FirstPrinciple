@@ -592,13 +592,15 @@ bool Chunks::swapIn(ChunkBuildData &data) {
                 g < data.geometryTypes.size() ? data.geometryTypes[g] : World::WORLD_SOLID;
             meta->push_back(ChunkGeometryMeta{
                 .indexOffset = r.indexOffset,
-                .positionOffset = r.windy ? r.restOffset : r.positionOffset,
+                .positionOffset = r.positionOffset,
+                .restPositionOffset = r.windy ? r.restOffset : r.positionOffset,
                 .materialOffset = r.materialOffset,
                 .vertexCount = r.vertexCount,
                 .indexCount = r.indexCount,
                 .shortIndices = r.shortIndices,
                 .compactMaterial = r.compactMaterial,
                 .wide = r.wide,
+                .windy = r.windy,
                 .geometryType = gType,
             });
         }

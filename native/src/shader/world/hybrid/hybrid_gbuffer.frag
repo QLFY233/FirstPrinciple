@@ -28,6 +28,9 @@ layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
     uint pad0;
     uint pad1;
     uint pad2;
+    vec4 wrappedCameraPos;
+    vec4 currWind;
+    vec4 prevWind;
 } frameUBO;
 
 layout(std430, set = 0, binding = 3) readonly buffer TextureMappingBuffer {
@@ -43,6 +46,8 @@ layout(location = 5) flat in uint inMaterialId;
 layout(location = 6) flat in uint inPackedFlags;
 layout(location = 7) in float inRoughness;
 layout(location = 8) in float inEmission;
+layout(location = 9) in vec3 inPrevCamRelPos;
+layout(location = 10) in float inWindWeight;
 
 // Internal Hybrid G-buffer attachments:
 // 0: albedoEmission  (R8G8B8A8_UNORM, linear albedo rgb + sqrt-encoded emission [0..16] in a)
@@ -66,7 +71,11 @@ void main() {
     vec2 duv2 = dFdy(inUv);
 
     vec4 texel = useTexture ? texture(uTextures[nonuniformEXT(inTextureId)], inUv) : vec4(1.0);
-    float alpha = useTexture ? texel.a : 1.0;
+    // Align raster cutout alpha 1:1 with RT cutout by evaluating ALPHA_MODE_CUTOUT alpha at LOD 0.
+    float alpha = useTexture ? ((alphaMode == ALPHA_MODE_CUTOUT)
+                                    ? textureLod(uTextures[nonuniformEXT(inTextureId)], inUv, 0.0).a
+                                    : texel.a)
+                             : 1.0;
     if (useColor) {
         alpha *= inColor.a;
     }
@@ -125,13 +134,50 @@ void main() {
     if (dot(N, viewDir) < 0.0) {
         N = -N;
     }
+    // Gently lift double-sided crossed plant normals toward +Y so blades catch sunlight evenly from both sides.
+    if ((inPackedFlags & HYBRID_SURF_PLANT) != 0u) {
+        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.35));
+    }
 
     HybridDecodedMaterial mat = hybridDecodeMaterial(
         linearRgb, alpha, texSpecular, texNormal, texRawMer, hasSpecularTex, hasNormalTex, hasRawMerTex, inEmission,
         inPackedFlags, inMaterialId, inRoughness, frameUBO.skyType, N, viewDir, dp1, dp2, duv1, duv2);
 
+    vec2 dynMotion = vec2(0.0);
+    uint extraFlags = 0u;
+    if (inWindWeight > 0.0) {
+        extraFlags = HYBRID_MAT_FLAG_DYNAMIC_MOTION;
+        if ((frameUBO.flags & 1u) == 0u || frameUBO.prevWind.w > 0.5) {
+            // Wind discontinuity / reset: emit large outlier motion to reject stale temporal history.
+            dynMotion = vec2(16384.0);
+        } else {
+            vec2 resolution = frameUBO.jitterAndScreen.zw;
+            vec2 currSampleCenter = gl_FragCoord.xy + frameUBO.jitterAndScreen.xy;
+            vec4 prevClip = frameUBO.prevRasterViewProj * vec4(inPrevCamRelPos, 1.0);
+            if (prevClip.w > 1e-4) {
+                vec2 prevPx = (prevClip.xy / prevClip.w * 0.5 + 0.5) * resolution;
+                vec2 rawMotion = prevPx - currSampleCenter;
+                // Compare against rigid-camera motion to reject extreme wind-jump outliers without rejecting fast pans.
+                vec4 rigidClip = frameUBO.prevRasterViewProj * vec4(inCamRelPos + frameUBO.cameraDelta.xyz, 1.0);
+                float windDeltaPx = 0.0;
+                if (rigidClip.w > 1e-4) {
+                    vec2 rigidPx = (rigidClip.xy / rigidClip.w * 0.5 + 0.5) * resolution;
+                    windDeltaPx = distance(prevPx, rigidPx);
+                }
+                float maxDim = max(resolution.x, resolution.y);
+                if (any(isnan(rawMotion)) || any(isinf(rawMotion)) || windDeltaPx > maxDim * 0.08) {
+                    dynMotion = vec2(16384.0);
+                } else {
+                    dynMotion = clamp(rawMotion, vec2(-16384.0), vec2(16384.0));
+                }
+            } else {
+                dynMotion = vec2(16384.0);
+            }
+        }
+    }
+
     outAlbedoEmission = vec4(mat.albedo, hybridEncodeEmission(mat.emission));
     outNormalRoughness = vec4(mat.normal, mat.roughness);
-    outMaterialId = hybridPackMaterialWord(mat.materialId, mat.metallic, 0u);
-    outDynamicMotion = vec2(0.0);
+    outMaterialId = hybridPackMaterialWord(mat.materialId, mat.metallic, extraFlags);
+    outDynamicMotion = dynMotion;
 }

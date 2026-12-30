@@ -79,16 +79,18 @@ struct WindParams {
     float weather = 1.0f;
 };
 
-// Compact layout metadata for one packed geometry inside Chunk1::geometryBuffer, read by HybridCapture.
+// Compact layout metadata for one packed geometry inside Chunk1::geometryBuffer, read by HybridModule and HybridCapture.
 struct ChunkGeometryMeta {
     size_t indexOffset = 0;
-    size_t positionOffset = 0;
+    size_t positionOffset = 0;     // live position region (wind-displaced in place when windy == true)
+    size_t restPositionOffset = 0; // static rest position region (used by HybridCapture)
     size_t materialOffset = 0;
     uint32_t vertexCount = 0;
     uint32_t indexCount = 0;
     bool shortIndices = false;
     bool compactMaterial = false;
     bool wide = false;
+    bool windy = false;
     World::GeometryTypes geometryType = World::WORLD_SOLID;
 };
 

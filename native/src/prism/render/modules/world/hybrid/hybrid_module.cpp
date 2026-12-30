@@ -12,6 +12,7 @@
 #include "prism/util/logging.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <mutex>
 #include <optional>
@@ -34,6 +35,13 @@ constexpr float kDefaultMaxShadowDistance = 512.0f;
 constexpr uint32_t kDrawFlagShortIndices = 1u << 0u;
 constexpr uint32_t kDrawFlagWidePos = 1u << 1u;
 constexpr uint32_t kDrawFlagCompactMat = 1u << 2u;
+constexpr uint32_t kDrawFlagWindy = 1u << 3u;
+
+constexpr double kWindPeriod = 4096.0;
+
+float wrapWindCoord(double v) noexcept {
+    return static_cast<float>(v - std::floor(v / kWindPeriod) * kWindPeriod);
+}
 
 // Matches TLAS instance mask constants in common/mapping.hpp.
 constexpr int kMaskWorld = 1;
@@ -68,8 +76,11 @@ struct HybridFrameUniforms {
     uint32_t pad0;
     uint32_t pad1;
     uint32_t pad2;
+    glm::vec4 wrappedCameraPos; // xyz = wrapped into [0, 4096) in double on CPU, w = 0
+    glm::vec4 currWind;         // x = windTime, y = windStrength, z = windWeather, w = 0
+    glm::vec4 prevWind;         // x = prevWindTime, y = prevWindStrength, z = prevWindWeather, w = historyInvalid
 };
-static_assert(sizeof(HybridFrameUniforms) == 512, "HybridFrameUniforms must match hybrid_gbuffer.vert");
+static_assert(sizeof(HybridFrameUniforms) == 560, "HybridFrameUniforms must match hybrid_gbuffer.vert");
 
 // Matches hybrid_gbuffer.vert & hybrid_entity_gbuffer.vert HybridDrawPushConstants.
 struct HybridDrawPushConstants {
@@ -97,7 +108,7 @@ struct HybridLightingUniforms {
     uint32_t debugView;
     uint32_t hasTlas;
     uint32_t hasPrevCamera;
-    uint32_t pad0;
+    uint32_t hasGeometryTables;
     uint32_t pad1;
 };
 static_assert(sizeof(HybridLightingUniforms) == 320, "HybridLightingUniforms must match hybrid_lighting.comp");
@@ -195,6 +206,20 @@ std::shared_ptr<gpu::DescriptorTable> makeLightingDescriptorTable(const std::sha
         .binding = 14,
         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
+    for (uint32_t b = 15; b <= 18; ++b) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 19,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = kMaxBindlessTextures,
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
     });
 
@@ -330,6 +355,9 @@ void HybridModule::build() {
     prevHandRasterViewProj_ = glm::mat4(1.0f);
     prevCameraView_ = glm::mat4(1.0f);
     prevCameraPos_ = glm::dvec3(0.0);
+    prevWindTime_ = 0.0f;
+    prevWindStrength_ = 0.0f;
+    prevWindWeather_ = 1.0f;
 
     worldPrepare_->build();
     gbufferSampler_ = gpu::Sampler::create(device, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -367,19 +395,26 @@ void HybridModule::bindTexture(std::shared_ptr<gpu::Sampler> sampler,
         return;
     }
     for (const Frame &frame : frames_) {
-        if (frame.gbufferTable == nullptr) continue;
-        frame.gbufferTable->bindSamplerImage(sampler, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0,
-                                             static_cast<uint32_t>(index));
+        if (frame.gbufferTable != nullptr) {
+            frame.gbufferTable->bindSamplerImage(sampler, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0,
+                                                 static_cast<uint32_t>(index));
+        }
+        if (frame.lightingTable != nullptr) {
+            frame.lightingTable->bindSamplerImage(sampler, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 19,
+                                                  static_cast<uint32_t>(index));
+        }
     }
 }
 
 void HybridModule::preClose() {
     contexts_.clear();
     gbufferPipeline_ = nullptr;
+    windyGBufferPipeline_ = nullptr;
     entityGBufferPipeline_ = nullptr;
     handGBufferPipeline_ = nullptr;
     lightingPipeline_ = nullptr;
     gbufferRenderPass_ = nullptr;
+    defaultDummySsbo_ = nullptr;
     defaultTextureMappingBuffer_ = nullptr;
     gbufferSampler_ = nullptr;
     frames_.clear();
@@ -456,6 +491,11 @@ void HybridModule::createFrameResources(Framework &framework) {
         defaultTextureMappingBuffer_->uploadToBuffer(emptyMap.data(),
                                                      emptyMap.size() * sizeof(gpu::Data::TextureMapEntry), 0);
     }
+    defaultDummySsbo_ = gpu::HostVisibleBuffer::create(vma, device, 64u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    {
+        const std::array<uint64_t, 8> zeros{};
+        defaultDummySsbo_->uploadToBuffer(zeros.data(), sizeof(zeros), 0);
+    }
 
     for (Frame &frame : frames_) {
         frame.albedoEmission = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
@@ -506,7 +546,12 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindImage(frame.outputs[MotionVector], VK_IMAGE_LAYOUT_GENERAL, 0, 8)
             ->bindImage(frame.outputs[NormalRoughness], VK_IMAGE_LAYOUT_GENERAL, 0, 9)
             ->bindBuffer(frame.lightingUbo, 0, 13)
-            ->bindSamplerImage(gbufferSampler_, frame.dynamicMotion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 14, 0);
+            ->bindSamplerImage(gbufferSampler_, frame.dynamicMotion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 14, 0)
+            ->bindBuffer(defaultDummySsbo_, 0, 15)
+            ->bindBuffer(defaultDummySsbo_, 0, 16)
+            ->bindBuffer(defaultDummySsbo_, 0, 17)
+            ->bindBuffer(defaultDummySsbo_, 0, 18);
+        frame.boundGeometryTables.fill(defaultDummySsbo_->vkBuffer());
     }
 }
 
@@ -579,6 +624,28 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .definePipelineLayout(frames_.front().gbufferTable)
             .build(device);
 
+    // Windy chunk geometries enable attachment 3 (dynamicMotion) writes so swaying foliage supplies exact
+    // per-pixel wind motion vectors without adding write bandwidth to static terrain.
+    windyGBufferPipeline_ =
+        gpu::GraphicsPipelineBuilder{}
+            .defineRenderPass(gbufferRenderPass_, 0)
+            .beginShaderStage()
+            .defineShaderStage(vertShader, VK_SHADER_STAGE_VERTEX_BIT)
+            .defineShaderStage(fragShader, VK_SHADER_STAGE_FRAGMENT_BIT)
+            .endShaderStage()
+            .defineVertexInputState<void>()
+            .defineViewportScissorState(makeViewport(0.0f, 0.5f))
+            .defineRasterizationState(raster)
+            .defineDepthStencilState(reverseZDepth)
+            .beginColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .endColorBlendAttachmentState()
+            .definePipelineLayout(frames_.front().gbufferTable)
+            .build(device);
+
     entityGBufferPipeline_ =
         gpu::GraphicsPipelineBuilder{}
             .defineRenderPass(gbufferRenderPass_, 0)
@@ -632,8 +699,8 @@ void HybridModule::render(HybridModuleContext &context) {
     auto buffers = Renderer::instance().buffers();
     auto chunks = world != nullptr ? world->chunks() : nullptr;
     if (framework == nullptr || world == nullptr || buffers == nullptr || chunks == nullptr ||
-        context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr || entityGBufferPipeline_ == nullptr ||
-        handGBufferPipeline_ == nullptr || lightingPipeline_ == nullptr) {
+        context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr || windyGBufferPipeline_ == nullptr ||
+        entityGBufferPipeline_ == nullptr || handGBufferPipeline_ == nullptr || lightingPipeline_ == nullptr) {
         return;
     }
 
@@ -694,6 +761,11 @@ void HybridModule::render(HybridModuleContext &context) {
     const glm::dvec3 cameraPos(worldUbo.cameraPos.x, worldUbo.cameraPos.y, worldUbo.cameraPos.z);
     const glm::vec3 cameraDelta = hasPrevCamera_ ? glm::vec3(cameraPos - prevCameraPos_) : glm::vec3(0.0f);
 
+    const bool windHistoryInvalid = !hasPrevCamera_ ||
+                                    std::abs(worldUbo.windTime - prevWindTime_) > 2.0f ||
+                                    std::abs(worldUbo.windStrength - prevWindStrength_) > 0.25f ||
+                                    glm::length(cameraDelta) > 16.0f;
+
     HybridFrameUniforms frameUniforms{};
     frameUniforms.rasterViewProj = rasterViewProj;
     frameUniforms.rasterView = rasterView;
@@ -710,6 +782,13 @@ void HybridModule::render(HybridModuleContext &context) {
     frameUniforms.flags = hasPrevCamera_ ? 1u : 0u;
     frameUniforms.overlayTextureID = worldUbo.overlayTextureID;
     frameUniforms.skyType = worldUbo.skyType;
+    frameUniforms.wrappedCameraPos =
+        glm::vec4(wrapWindCoord(cameraPos.x), static_cast<float>(cameraPos.y), wrapWindCoord(cameraPos.z), 0.0f);
+    frameUniforms.currWind = glm::vec4(worldUbo.windTime, worldUbo.windStrength, worldUbo.windWeather, 0.0f);
+    frameUniforms.prevWind = glm::vec4(hasPrevCamera_ ? prevWindTime_ : worldUbo.windTime,
+                                       hasPrevCamera_ ? prevWindStrength_ : worldUbo.windStrength,
+                                       hasPrevCamera_ ? prevWindWeather_ : worldUbo.windWeather,
+                                       windHistoryInvalid ? 1.0f : 0.0f);
     frame.gbufferFrameUbo->uploadToBuffer(&frameUniforms);
 
     const auto texMapBuf = buffers->textureMappingBuffer();
@@ -720,6 +799,13 @@ void HybridModule::render(HybridModuleContext &context) {
     }
 
     const bool hasTlas = context.worldPrepareContext->tlas != nullptr;
+    const auto &blasOffsetsBuf = context.worldPrepareContext->table(WorldPrepareContext::Table::BlasOffsets);
+    const auto &indexAddrsBuf = context.worldPrepareContext->table(WorldPrepareContext::Table::IndexAddresses);
+    const auto &materialAddrsBuf = context.worldPrepareContext->table(WorldPrepareContext::Table::MaterialAddresses);
+    const auto &positionAddrsBuf = context.worldPrepareContext->table(WorldPrepareContext::Table::PositionAddresses);
+    const bool hasGeometryTables = hasTlas && blasOffsetsBuf != nullptr && indexAddrsBuf != nullptr &&
+                                   materialAddrsBuf != nullptr && positionAddrsBuf != nullptr;
+
     HybridLightingUniforms lightingUniforms{};
     lightingUniforms.rasterViewProjInv = rasterViewProjInv;
     lightingUniforms.handRasterViewProjInv = handRasterViewProjInv;
@@ -734,6 +820,7 @@ void HybridModule::render(HybridModuleContext &context) {
     lightingUniforms.debugView = debugView_.load(std::memory_order_relaxed);
     lightingUniforms.hasTlas = hasTlas ? 1u : 0u;
     lightingUniforms.hasPrevCamera = hasPrevCamera_ ? 1u : 0u;
+    lightingUniforms.hasGeometryTables = hasGeometryTables ? 1u : 0u;
     frame.lightingUbo->uploadToBuffer(&lightingUniforms);
 
     // 2b. Gather world entities, block entities, dropped items, sign text, and first-person hands into the draw SSBO.
@@ -878,6 +965,7 @@ void HybridModule::render(HybridModuleContext &context) {
 
     const hybrid_core::HybridFrustum frustum = hybrid_core::HybridFrustum::extractVulkan(unjitteredViewProj);
     const VkPipelineLayout gbufferLayout = frame.gbufferTable->vkPipelineLayout();
+    windyChunkCmds_.clear();
     {
         std::unique_lock<std::recursive_mutex> chunksLock(chunks->mutex());
         const auto &slots = chunks->chunks();
@@ -929,6 +1017,20 @@ void HybridModule::render(HybridModuleContext &context) {
                 if (meta.wide) flags |= kDrawFlagWidePos;
                 if (meta.compactMaterial) flags |= kDrawFlagCompactMat;
 
+                if (meta.windy && (worldUbo.windStrength > 0.0f || prevWindStrength_ > 0.0f)) {
+                    flags |= kDrawFlagWindy;
+                    windyChunkCmds_.push_back(WindyChunkDrawCmd{
+                        .indexAddr = baseAddr + meta.indexOffset,
+                        .posAddr = baseAddr + meta.positionOffset,
+                        .matAddr = baseAddr + meta.materialOffset,
+                        .flags = flags,
+                        .sectionSlot = static_cast<uint32_t>(i),
+                        .indexCount = meta.indexCount,
+                        .sectionOffsetCamRel = glm::vec4(relX, relY, relZ, 0.0f),
+                    });
+                    continue;
+                }
+
                 const HybridDrawPushConstants pc{
                     .indexAddr = baseAddr + meta.indexOffset,
                     .posAddr = baseAddr + meta.positionOffset,
@@ -940,6 +1042,23 @@ void HybridModule::render(HybridModuleContext &context) {
                 vkCmdPushConstants(vkCmd, gbufferLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
                 vkCmdDraw(vkCmd, meta.indexCount, 1u, 0u, 0u);
             }
+        }
+    }
+
+    // 3a2. Windy foliage chunk geometries (dynamicMotion write enabled for swaying leaves & plants).
+    if (!windyChunkCmds_.empty()) {
+        cmd->bindGraphicsPipeline(windyGBufferPipeline_);
+        for (const WindyChunkDrawCmd &draw : windyChunkCmds_) {
+            const HybridDrawPushConstants pc{
+                .indexAddr = draw.indexAddr,
+                .posAddr = draw.posAddr,
+                .matAddr = draw.matAddr,
+                .flags = draw.flags,
+                .sectionSlot = draw.sectionSlot,
+                .sectionOffsetCamRel = draw.sectionOffsetCamRel,
+            };
+            vkCmdPushConstants(vkCmd, gbufferLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            vkCmdDraw(vkCmd, draw.indexCount, 1u, 0u, 0u);
         }
     }
 
@@ -1001,6 +1120,23 @@ void HybridModule::render(HybridModuleContext &context) {
         ->bindBuffer(lastWorldUniformBuf, 0, 11)
         ->bindBuffer(skyUniformBuf, 0, 12);
 
+    const std::array<std::shared_ptr<gpu::Buffer>, 4> geomTables{
+        hasGeometryTables ? std::static_pointer_cast<gpu::Buffer>(blasOffsetsBuf)
+                          : std::static_pointer_cast<gpu::Buffer>(defaultDummySsbo_),
+        hasGeometryTables ? std::static_pointer_cast<gpu::Buffer>(indexAddrsBuf)
+                          : std::static_pointer_cast<gpu::Buffer>(defaultDummySsbo_),
+        hasGeometryTables ? std::static_pointer_cast<gpu::Buffer>(materialAddrsBuf)
+                          : std::static_pointer_cast<gpu::Buffer>(defaultDummySsbo_),
+        hasGeometryTables ? std::static_pointer_cast<gpu::Buffer>(positionAddrsBuf)
+                          : std::static_pointer_cast<gpu::Buffer>(defaultDummySsbo_),
+    };
+    for (uint32_t t = 0; t < 4u; ++t) {
+        if (geomTables[t] != nullptr && frame.boundGeometryTables[t] != geomTables[t]->vkBuffer()) {
+            frame.lightingTable->bindBuffer(geomTables[t], 0, 15u + t);
+            frame.boundGeometryTables[t] = geomTables[t]->vkBuffer();
+        }
+    }
+
     cmd->bindDescriptorTable(frame.lightingTable, VK_PIPELINE_BIND_POINT_COMPUTE)
         ->bindComputePipeline(lightingPipeline_);
     vkCmdDispatch(vkCmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
@@ -1010,6 +1146,9 @@ void HybridModule::render(HybridModuleContext &context) {
     prevHandRasterViewProj_ = unjitteredHandViewProj;
     prevCameraView_ = worldUbo.cameraViewMat;
     prevCameraPos_ = cameraPos;
+    prevWindTime_ = worldUbo.windTime;
+    prevWindStrength_ = worldUbo.windStrength;
+    prevWindWeather_ = worldUbo.windWeather;
     hasPrevCamera_ = true;
 }
 

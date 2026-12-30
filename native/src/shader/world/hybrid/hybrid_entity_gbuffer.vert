@@ -34,6 +34,9 @@ layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
     uint pad0;
     uint pad1;
     uint pad2;
+    vec4 wrappedCameraPos;
+    vec4 currWind;
+    vec4 prevWind;
 } frameUBO;
 
 struct HybridEntityDraw {

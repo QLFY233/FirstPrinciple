@@ -85,6 +85,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         std::shared_ptr<gpu::DescriptorTable> gbufferTable;
         std::shared_ptr<gpu::DescriptorTable> lightingTable;
         VkBuffer boundTextureMappingBuffer = VK_NULL_HANDLE;
+        std::array<VkBuffer, 4> boundGeometryTables{};
     };
 
     // Matches hybrid_entity_gbuffer.vert HybridEntityDraw (std430, 144 bytes).
@@ -109,6 +110,16 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         uint32_t indexCount = 0;
     };
 
+    struct WindyChunkDrawCmd {
+        uint64_t indexAddr = 0;
+        uint64_t posAddr = 0;
+        uint64_t matAddr = 0;
+        uint32_t flags = 0;
+        uint32_t sectionSlot = 0;
+        uint32_t indexCount = 0;
+        glm::vec4 sectionOffsetCamRel{0.0f};
+    };
+
     void createRenderPass(const std::shared_ptr<gpu::Device> &device);
     void createFrameResources(Framework &framework);
     void createPipelines(const std::shared_ptr<gpu::Device> &device);
@@ -125,17 +136,23 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     glm::mat4 prevHandRasterViewProj_{1.0f};
     glm::mat4 prevCameraView_{1.0f};
     glm::dvec3 prevCameraPos_{0.0};
+    float prevWindTime_ = 0.0f;
+    float prevWindStrength_ = 0.0f;
+    float prevWindWeather_ = 1.0f;
     bool hasPrevCamera_ = false;
 
     std::shared_ptr<WorldPrepare> worldPrepare_;
     std::shared_ptr<gpu::Sampler> gbufferSampler_;
     std::shared_ptr<gpu::HostVisibleBuffer> defaultTextureMappingBuffer_;
+    std::shared_ptr<gpu::HostVisibleBuffer> defaultDummySsbo_;
     std::shared_ptr<gpu::RenderPass> gbufferRenderPass_;
     std::shared_ptr<gpu::GraphicsPipeline> gbufferPipeline_;
+    std::shared_ptr<gpu::GraphicsPipeline> windyGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> entityGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> handGBufferPipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
 
+    std::vector<WindyChunkDrawCmd> windyChunkCmds_;
     std::vector<EntityDrawRecord> entityDrawsCpu_;
     std::vector<EntityDrawCmd> worldEntityCmds_;
     std::vector<EntityDrawCmd> handEntityCmds_;

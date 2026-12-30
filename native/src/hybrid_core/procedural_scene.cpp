@@ -1,5 +1,8 @@
 #include "hybrid_core/procedural_scene.hpp"
 
+#include "hybrid_core/frame_contract.hpp"
+#include "hybrid_core/local_light_contract.hpp"
+
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
@@ -279,6 +282,30 @@ bool applySceneParamOverride(HybridSceneParams &params,
         }
         return true;
     }
+    if (key == "debug.view") {
+        HybridDebugView parsed = HybridDebugView::Off;
+        if (!parseHybridDebugView(val, parsed)) {
+            errorOut = "Invalid value for debug.view: '" + val + "'.";
+            return false;
+        }
+        params.debugView = val;
+        return true;
+    }
+    if (key == "local_light.max_rays") {
+        try {
+            size_t pos = 0;
+            const unsigned long v = std::stoul(val, &pos, 10);
+            if (pos != val.size() || v > kHybridClusterMaxLights) {
+                errorOut = "Invalid local_light.max_rays (must be integer in [0, 8]): '" + val + "'.";
+                return false;
+            }
+            params.maxLocalRaysPerPx = static_cast<uint32_t>(v);
+            return true;
+        } catch (...) {
+            errorOut = "Invalid integer for local_light.max_rays: '" + val + "'.";
+            return false;
+        }
+    }
 
     errorOut = "Unknown config parameter key: '" + key + "'.";
     return false;
@@ -334,6 +361,8 @@ nlohmann::json toJson(const HybridSceneParams &params) {
         {"exposure", params.exposure},
         {"wall.present", params.wallPresent},
         {"pillar.present", params.pillarPresent},
+        {"debug.view", params.debugView},
+        {"local_light.max_rays", params.maxLocalRaysPerPx},
     };
 }
 

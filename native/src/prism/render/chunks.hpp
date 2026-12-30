@@ -2,6 +2,7 @@
 
 #include "common/shared.hpp"
 #include "common/singleton.hpp"
+#include "hybrid_core/local_light_contract.hpp"
 #include "prism/all_extern.hpp"
 #include "prism/gpu/gpu.hpp"
 #include "prism/render/emission.hpp"
@@ -104,6 +105,31 @@ struct ChunkSnapshotSlot {
     std::shared_ptr<std::vector<ChunkGeometryMeta>> geometryMeta;
 };
 
+// Reduced per-section local light proxy built for Radiante Hybrid (never touches PT/Flux Chunk1::lightBuffer).
+struct HybridChunkLight {
+    glm::vec3 localPos{0.0f};      // section-local position relative to (Chunk1::x, y, z)
+    float maxRange = 16.0f;        // influence radius in blocks
+    glm::vec3 radiance{0.0f};      // base linear luminous intensity at default emissionBrightness (0.12)
+    float emitRadius = 0.115f;     // emitter radius in blocks (>= 0.03)
+    glm::vec3 dir{0.0f};           // unit emission normal / beam axis (zero for omni)
+    float shapeParam = 0.0f;       // beam sharpness or shape parameter
+    glm::ivec3 worldBlockPos{0};   // absolute world block coordinate (or lava 4x4 tile origin)
+    uint8_t faceDir = 6u;          // 0..5 = +X/-X/+Y/-Y/+Z/-Z, 6 = omni/point
+    uint64_t stableId = 1ull;      // 64-bit world-space stable ID via hybridBlockLightStableId
+    hybrid_core::HybridLocalLightKind kind = hybrid_core::HybridLocalLightKind::BlockFaceProxy;
+    hybrid_core::HybridLocalLightFalloff falloff = hybrid_core::HybridLocalLightFalloff::InvSq;
+    uint32_t flags = 0u;           // packed flag bits (kHybridLightFlagOneSidedFace, etc.)
+};
+
+// Thread-safe read-only snapshot entry of one active section's Hybrid light proxies.
+struct HybridChunkLightSlot {
+    int64_t id = 0;
+    int x = 0;
+    int y = 0;
+    int z = 0;
+    std::shared_ptr<const std::vector<HybridChunkLight>> lights;
+};
+
 // One slot of the section grid and what it draws.
 struct Chunk1 : public SharedObject<Chunk1> {
     int x = 0;
@@ -131,6 +157,8 @@ struct Chunk1 : public SharedObject<Chunk1> {
     std::shared_ptr<gpu::DeviceLocalBuffer> geometryBuffer;
     std::shared_ptr<std::vector<ChunkGeometryMeta>> geometryMeta;
     std::shared_ptr<gpu::DeviceLocalBuffer> lightBuffer;
+    // Reduced Hybrid local light proxies built independently of PT/Flux lightBuffer (immutable once swapped in).
+    std::shared_ptr<const std::vector<HybridChunkLight>> hybridLights;
     // This slot's entry in Chunks::occupied(), kept equal to (blas != nullptr).
     uint8_t *occupiedFlag = nullptr;
     // A section with foliage that sways (Java sends wind codes only while Wind is on): the description its structure
@@ -236,6 +264,10 @@ class Chunks : public SharedObject<Chunks> {
     // One byte per slot, set while that slot has geometry. Reading this flat array lets the per-frame walk skip the
     // empty slots (most of them, far out) without touching each chunk object.
     const std::vector<uint8_t> &occupied();
+    // Slot indices currently holding Hybrid local-light proxies. Call under mutex().
+    const std::vector<int64_t> &hybridLightSlots() const;
+    // Thread-safe read-only snapshot of all active sections holding Hybrid local-light proxies, returning generation_.
+    uint64_t snapshotHybridLightSlots(std::vector<HybridChunkLightSlot> &out);
     uint64_t generation();
     // Snapshots occupied slots whose section AABB lies within `radiusBlocks` of `cameraPos`, returning generation_.
     uint64_t snapshotOccupiedWithin(const glm::dvec3 &cameraPos,
@@ -338,6 +370,8 @@ class Chunks : public SharedObject<Chunks> {
     // The wind pass: the slots with foliage that sways, those the last pass moved, its pipeline, per frame slot the
     // list of what it moves, and the scratch memory of its refits.
     PendingSlots windSlots_;
+    // Active slots holding reduced Hybrid local-light proxies (never shared with PT/Flux lightBuffer).
+    PendingSlots hybridLightSlots_;
     std::vector<int64_t> windMoved_;
     uint64_t windPassCount_ = 0;
     std::shared_ptr<gpu::DescriptorTable> windTable_;

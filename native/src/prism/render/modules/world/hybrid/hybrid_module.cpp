@@ -16,9 +16,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -35,13 +37,77 @@ constexpr std::string_view kCaveAmbientBrightnessAttribute =
 constexpr std::string_view kWaterEffectStrengthAttribute =
     "render_pipeline.module.hybrid.attribute.water_effect_strength";
 constexpr std::string_view kDebugViewAttribute = "render_pipeline.module.hybrid.attribute.debug_view";
+constexpr std::string_view kMaxLocalRaysAttribute = "render_pipeline.module.hybrid.attribute.max_local_rays";
 
 constexpr float kMinCaveAmbientBrightness = 0.0f;
 constexpr float kMaxCaveAmbientBrightness = 10.0f;
 constexpr float kMinWaterEffectStrength = 0.0f;
 constexpr float kMaxWaterEffectStrength = 2.0f;
+constexpr uint32_t kMaxLocalRaysHardCap = 4u;
+
+constexpr float kHybridLocalLightGain = 2.8f;
 
 constexpr uint32_t kLightingFlagTransparentSunShadows = 1u << 0u;
+
+float hybridLocalLumaCpu(const glm::vec3 &c) noexcept {
+    return glm::dot(glm::max(c, glm::vec3(0.0f)), glm::vec3(0.2126f, 0.7152f, 0.0722f));
+}
+
+glm::vec3 hybridEmissiveColorCpu(const glm::vec3 &c) noexcept {
+    const float luma = hybridLocalLumaCpu(c);
+    return glm::max(glm::mix(c, glm::vec3(luma), -0.3f), glm::vec3(0.0f));
+}
+
+float computeEntityLightRange(const glm::vec3 &intensity,
+                              hybrid_core::HybridLocalLightFalloff falloff,
+                              float minRange,
+                              float maxRange) noexcept {
+    const float peak = std::max({intensity.r, intensity.g, intensity.b});
+    if (falloff == hybrid_core::HybridLocalLightFalloff::Beam) {
+        return std::clamp(28.0f, minRange, maxRange);
+    }
+    if (falloff == hybrid_core::HybridLocalLightFalloff::Flame) {
+        return std::clamp(11.0f * std::pow(std::max(peak, 0.05f), 0.35f), minRange, maxRange);
+    }
+    return std::clamp(std::sqrt(std::max(peak, 0.05f) / 0.015f), minRange, maxRange);
+}
+
+glm::vec3 transformEntityPointToCamRel(const Entity &e, const glm::vec3 &p, const glm::dvec3 &cameraPos) noexcept {
+    glm::vec3 lp = p;
+    if (e.hasLocalTransform) {
+        const auto &m = e.localTransform.matrix;
+        lp = glm::vec3(m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
+                       m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
+                       m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3]);
+    }
+    return glm::vec3(static_cast<float>(e.x + static_cast<double>(lp.x) - cameraPos.x),
+                     static_cast<float>(e.y + static_cast<double>(lp.y) - cameraPos.y),
+                     static_cast<float>(e.z + static_cast<double>(lp.z) - cameraPos.z));
+}
+
+float entityLocalScaleFactor(const Entity &e) noexcept {
+    if (!e.hasLocalTransform) return 1.0f;
+    const auto &m = e.localTransform.matrix;
+    const glm::vec3 c0(m[0][0], m[1][0], m[2][0]);
+    const glm::vec3 c1(m[0][1], m[1][1], m[2][1]);
+    const glm::vec3 c2(m[0][2], m[1][2], m[2][2]);
+    const float det = std::abs(glm::dot(c0, glm::cross(c1, c2)));
+    return (det > 1e-6f && std::isfinite(det)) ? std::cbrt(det) : 1.0f;
+}
+
+bool parseClampedUint(std::string_view text, uint32_t minVal, uint32_t maxVal, uint32_t &out) noexcept {
+    if (text.empty()) return false;
+    std::string tmp(text);
+    char *end = nullptr;
+    const unsigned long parsed = std::strtoul(tmp.c_str(), &end, 10);
+    if (end == tmp.c_str()) return false;
+    while (end != tmp.c_str() + tmp.size() && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (end != tmp.c_str() + tmp.size()) return false;
+    out = std::clamp(static_cast<uint32_t>(parsed), minVal, maxVal);
+    return true;
+}
 
 bool parseClampedFloat(std::string_view text, float minVal, float maxVal, float &out) noexcept {
     if (text.empty()) return false;
@@ -198,6 +264,39 @@ std::shared_ptr<gpu::DescriptorTable> makeGBufferDescriptorTable(const std::shar
         .build(device);
 }
 
+std::shared_ptr<gpu::DescriptorTable> makeClusterDescriptorTable(const std::shared_ptr<gpu::Device> &device) {
+    return gpu::DescriptorTableBuilder{}
+        .beginDescriptorLayoutSet()
+        .beginDescriptorLayoutSetBinding()
+        .defineDescriptorLayoutSetBinding({
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 2,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 3,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        })
+        .endDescriptorLayoutSetBinding()
+        .endDescriptorLayoutSet()
+        .build(device);
+}
+
 std::shared_ptr<gpu::DescriptorTable> makeLightingDescriptorTable(const std::shared_ptr<gpu::Device> &device) {
     gpu::DescriptorTableBuilder builder;
     auto &bindings = builder.beginDescriptorLayoutSet().beginDescriptorLayoutSetBinding();
@@ -255,6 +354,31 @@ std::shared_ptr<gpu::DescriptorTable> makeLightingDescriptorTable(const std::sha
     bindings.defineDescriptorLayoutSetBinding({
         .binding = 20,
         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
+    // Clustered local-lighting bindings (M4a-1, appended at 21..24 without disturbing 0..20).
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 21,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 22,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 23,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 24,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         .descriptorCount = 1,
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
     });
@@ -409,6 +533,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     float caveAmbientBrightness = 1.0f;
     float waterEffectStrength = 1.0f;
     hybrid_core::HybridDebugView debugView = hybrid_core::HybridDebugView::Off;
+    uint32_t maxLocalRays = hybrid_core::kHybridDefaultMaxLocalRaysPerPx;
 
     if (const std::string *v = valueOf(kUseJitterAttribute)) {
         useJitter = (*v == kTrue);
@@ -428,6 +553,9 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     if (const std::string *v = valueOf(kDebugViewAttribute)) {
         hybrid_core::parseHybridDebugView(*v, debugView);
     }
+    if (const std::string *v = valueOf(kMaxLocalRaysAttribute)) {
+        parseClampedUint(*v, 0u, kMaxLocalRaysHardCap, maxLocalRays);
+    }
 
     useJitter_.store(useJitter, std::memory_order_relaxed);
     sunShadowMode_.store(static_cast<uint32_t>(sunShadowMode), std::memory_order_relaxed);
@@ -435,6 +563,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     caveAmbientBrightness_.store(caveAmbientBrightness, std::memory_order_relaxed);
     waterEffectStrength_.store(waterEffectStrength, std::memory_order_relaxed);
     debugView_.store(static_cast<uint32_t>(debugView), std::memory_order_relaxed);
+    maxLocalRaysPerPx_.store(maxLocalRays, std::memory_order_relaxed);
 
     if (auto buffers = Renderer::instance().buffers(); buffers != nullptr) {
         buffers->setUseJitter(useJitter);
@@ -480,6 +609,12 @@ bool HybridModule::setRuntimeAttribute(const std::string &key, const std::string
         debugView_.store(static_cast<uint32_t>(parsed), std::memory_order_relaxed);
         return true;
     }
+    if (key == kMaxLocalRaysAttribute) {
+        uint32_t parsed = hybrid_core::kHybridDefaultMaxLocalRaysPerPx;
+        if (!parseClampedUint(value, 0u, kMaxLocalRaysHardCap, parsed)) return false;
+        maxLocalRaysPerPx_.store(parsed, std::memory_order_relaxed);
+        return true;
+    }
     return false;
 }
 
@@ -499,6 +634,12 @@ void HybridModule::build() {
     prevWindTime_ = 0.0f;
     prevWindStrength_ = 0.0f;
     prevWindWeather_ = 1.0f;
+    localLightSceneVersion_ = 0u;
+    lastChunksGeneration_ = ~0ull;
+    prevActiveLightIds_.clear();
+    activeLocalLightsCpu_.clear();
+    localLightStatsFrameCounter_ = 0u;
+    lastReadbackStats_ = {};
 
     worldPrepare_->build();
     gbufferSampler_ = gpu::Sampler::create(device, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -566,6 +707,7 @@ void HybridModule::preClose() {
     entityGBufferPipeline_ = nullptr;
     handGBufferPipeline_ = nullptr;
     transparentPipeline_ = nullptr;
+    lightClusterPipeline_ = nullptr;
     lightingPipeline_ = nullptr;
     transparentCompositePipeline_ = nullptr;
     gbufferRenderPass_ = nullptr;
@@ -574,6 +716,8 @@ void HybridModule::preClose() {
     defaultTextureMappingBuffer_ = nullptr;
     linearSampler_ = nullptr;
     gbufferSampler_ = nullptr;
+    prevActiveLightIds_.clear();
+    activeLocalLightsCpu_.clear();
     frames_.clear();
     worldPrepare_ = nullptr;
 }
@@ -688,6 +832,12 @@ void HybridModule::createFrameResources(Framework &framework) {
         defaultDummySsbo_->uploadToBuffer(zeros.data(), sizeof(zeros), 0);
     }
 
+    const uint32_t initGridX =
+        (std::max(width_, 1u) + hybrid_core::kHybridClusterTileSize - 1u) / hybrid_core::kHybridClusterTileSize;
+    const uint32_t initGridY =
+        (std::max(height_, 1u) + hybrid_core::kHybridClusterTileSize - 1u) / hybrid_core::kHybridClusterTileSize;
+    const uint32_t initClusterCount = std::max(initGridX * initGridY * hybrid_core::kHybridClusterGridZ, 1u);
+
     for (Frame &frame : frames_) {
         frame.albedoEmission = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
                                                              VK_FORMAT_R8G8B8A8_UNORM, kColorAttachmentUsage);
@@ -735,12 +885,35 @@ void HybridModule::createFrameResources(Framework &framework) {
             vma, device, frame.entityDrawCapacity * sizeof(EntityDrawRecord), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         frame.lightingUbo = gpu::HostVisibleBuffer::create(vma, device, sizeof(HybridLightingUniforms),
                                                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        frame.localLightsBuffer = gpu::HostVisibleBuffer::create(
+            vma, device,
+            static_cast<size_t>(hybrid_core::kHybridMaxActiveLights) * sizeof(hybrid_core::HybridLocalLight),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        frame.clusterGridCapacity = initClusterCount;
+        frame.clusterGridBuffer = gpu::DeviceLocalBuffer::create(
+            vma, device, false, static_cast<size_t>(initClusterCount) * sizeof(hybrid_core::HybridCluster),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        frame.clusterUboBuffer = gpu::HostVisibleBuffer::create(vma, device, sizeof(hybrid_core::HybridClusterUBO),
+                                                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        frame.localStatsBuffer = gpu::HostVisibleBuffer::create(
+            vma, device, sizeof(hybrid_core::HybridLocalLightStats), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        {
+            hybrid_core::HybridLocalLightStats zeroStats{};
+            frame.localStatsBuffer->uploadToBuffer(&zeroStats, sizeof(zeroStats), 0);
+        }
+        frame.localStatsPendingReadback = false;
 
         frame.gbufferTable = makeGBufferDescriptorTable(device);
         frame.gbufferTable->bindBuffer(frame.gbufferFrameUbo, 0, 1)
             ->bindBuffer(frame.entityDrawBuffer, 0, 2)
             ->bindBuffer(defaultTextureMappingBuffer_, 0, 3);
         frame.boundTextureMappingBuffer = defaultTextureMappingBuffer_->vkBuffer();
+
+        frame.clusterTable = makeClusterDescriptorTable(device);
+        frame.clusterTable->bindBuffer(frame.localLightsBuffer, 0, 0)
+            ->bindBuffer(frame.clusterGridBuffer, 0, 1)
+            ->bindBuffer(frame.clusterUboBuffer, 0, 2)
+            ->bindBuffer(frame.localStatsBuffer, 0, 3);
 
         frame.lightingTable = makeLightingDescriptorTable(device);
         frame.lightingTable
@@ -760,7 +933,11 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindBuffer(defaultDummySsbo_, 0, 16)
             ->bindBuffer(defaultDummySsbo_, 0, 17)
             ->bindBuffer(defaultDummySsbo_, 0, 18)
-            ->bindImage(frame.opaqueRadiance, VK_IMAGE_LAYOUT_GENERAL, 0, 20);
+            ->bindImage(frame.opaqueRadiance, VK_IMAGE_LAYOUT_GENERAL, 0, 20)
+            ->bindBuffer(frame.localLightsBuffer, 0, 21)
+            ->bindBuffer(frame.clusterGridBuffer, 0, 22)
+            ->bindBuffer(frame.clusterUboBuffer, 0, 23)
+            ->bindBuffer(frame.localStatsBuffer, 0, 24);
         frame.boundGeometryTables.fill(defaultDummySsbo_->vkBuffer());
 
         frame.transparentTable = makeTransparentDescriptorTable(device);
@@ -794,6 +971,8 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_transparent_vert.spv").string());
     auto transFragShader = gpu::Shader::create(
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_transparent_frag.spv").string());
+    auto lightClusterShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_light_cluster_comp.spv").string());
     auto compShader =
         gpu::Shader::create(device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_lighting_comp.spv").string());
     auto transCompShader = gpu::Shader::create(
@@ -968,6 +1147,11 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .definePipelineLayout(frames_.front().gbufferTable)
             .build(device);
 
+    lightClusterPipeline_ = gpu::ComputePipelineBuilder{}
+                                .defineShader(lightClusterShader)
+                                .definePipelineLayout(frames_.front().clusterTable)
+                                .build(device);
+
     lightingPipeline_ = gpu::ComputePipelineBuilder{}
                             .defineShader(compShader)
                             .definePipelineLayout(frames_.front().lightingTable)
@@ -1046,14 +1230,35 @@ void HybridModule::render(HybridModuleContext &context) {
         context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr ||
         doubleSidedGBufferPipeline_ == nullptr || windyGBufferPipeline_ == nullptr ||
         windyDoubleSidedGBufferPipeline_ == nullptr || entityGBufferPipeline_ == nullptr ||
-        handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr || lightingPipeline_ == nullptr ||
-        transparentCompositePipeline_ == nullptr) {
+        handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr || lightClusterPipeline_ == nullptr ||
+        lightingPipeline_ == nullptr || transparentCompositePipeline_ == nullptr) {
         return;
     }
 
     const uint32_t frameIndex = frameworkContext->frameIndex;
     if (frameIndex >= frames_.size()) return;
     Frame &frame = frames_[frameIndex];
+
+    // Non-blocking async stats readback from the previous GPU execution of this exact frame slot (zero vkDeviceWaitIdle).
+    if (frame.localStatsPendingReadback && frame.localStatsBuffer != nullptr) {
+        frame.localStatsBuffer->downloadFromBuffer();
+        if (const auto *statsPtr =
+                static_cast<const hybrid_core::HybridLocalLightStats *>(frame.localStatsBuffer->mappedPtr())) {
+            lastReadbackStats_ = *statsPtr;
+            static const bool devProfile = std::getenv("RADIANTE_DEV_PROFILE") != nullptr;
+            if ((++localLightStatsFrameCounter_ % 300u == 0u) && (devProfile || lastReadbackStats_.activeLightCount > 0u)) {
+                radiante::out() << "[HybridLocalLight] active=" << lastReadbackStats_.activeLightCount
+                                << " dropped=" << lastReadbackStats_.droppedOverflowCount
+                                << " maxCluster=" << lastReadbackStats_.maxClusterCount
+                                << " clusterOverflows=" << lastReadbackStats_.clusterOverflows
+                                << " rays=" << lastReadbackStats_.localRaysDispatched
+                                << " lit=" << lastReadbackStats_.localRaysLit
+                                << " occluded=" << lastReadbackStats_.localRaysOccluded
+                                << " skipped=" << lastReadbackStats_.skippedNoEvidence << std::endl;
+            }
+        }
+        frame.localStatsPendingReadback = false;
+    }
 
     const auto worldUniformBuf = buffers->worldUniformBuffer();
     const auto lastWorldUniformBuf = buffers->lastWorldUniformBuffer();
@@ -1535,8 +1740,363 @@ void HybridModule::render(HybridModuleContext &context) {
     cmd->endRenderPass();
     GpuProfiler::mark(vkCmd, "hybrid:gbuffer");
 
-    // 4. Shade G-buffer with Ray Query sun shadows and write the 5 upstream output images (or opaqueRadiance when
-    // debug_view == off so the forward transparent pass can composite water & glass on top).
+    // 3d. Assemble global active local lights (dual held + chunk proxies + entity/dropped-item proxies),
+    // upload per-frame SSBO/UBO, and dispatch 3D frustum clustering before hybrid_lighting.comp.
+    {
+        const uint64_t currChunksGen = chunks->generation();
+        if (!hasPrevCamera_ || currChunksGen != lastChunksGeneration_ || glm::length(cameraDelta) > 16.0f) {
+            prevActiveLightIds_.clear();
+        }
+        lastChunksGeneration_ = currChunksGen;
+
+        struct RankedLocalLight {
+            hybrid_core::HybridLocalLight light;
+            float rankScore = 0.0f;
+            uint64_t stableId = 0ull;
+            bool isHeld = false;
+        };
+        std::vector<RankedLocalLight> candidates;
+        candidates.reserve(256u);
+
+        const float emitScale =
+            (worldUbo.emissionBrightness > 0.0f) ? (worldUbo.emissionBrightness / 0.12f) : 1.0f;
+        const float heldBrightness =
+            (worldUbo.heldLightBrightness > 0.0f) ? worldUbo.heldLightBrightness : 0.12f;
+        const float blockLightScale = emitScale * kHybridLocalLightGain;
+        const float heldLightScale = 16.0f * heldBrightness * kHybridLocalLightGain;
+
+        const auto pushCandidate = [&](hybrid_core::HybridLocalLight l, uint64_t stableId, bool isHeld) {
+            if (!isHeld) {
+                if (prevActiveLightIds_.find(stableId) != prevActiveLightIds_.end()) {
+                    l.flagsAndKind |= hybrid_core::kHybridLightFlagPrevSelected;
+                    l.priorityBias = 1.08f;
+                } else {
+                    l.priorityBias = 1.0f;
+                }
+            }
+            hybrid_core::setHybridLightStableId(l, stableId);
+            const glm::vec3 p = glm::vec3(l.posRange);
+            const float distSq = std::max(glm::dot(p, p), 1.0f);
+            const float rank =
+                isHeld ? 1e30f : (hybridLocalLumaCpu(glm::vec3(l.colorRadius)) * l.priorityBias / distSq);
+            candidates.push_back(RankedLocalLight{l, rank, stableId, isHeld});
+        };
+
+        // Source 1: Dual-hand held lights (WorldUBO.heldLight* & offHandLight*).
+        const auto addHeldLight = [&](const glm::vec4 &pos, const glm::vec4 &col,
+                                      hybrid_core::HybridLocalLightKind kind, uint64_t stableId) {
+            if (!(col.w > 0.0f) || !(pos.w > 0.0f)) return;
+            if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) || !std::isfinite(pos.w)) {
+                return;
+            }
+            const glm::vec3 intensity = glm::max(glm::vec3(col), glm::vec3(0.0f)) * heldLightScale;
+            if (hybridLocalLumaCpu(intensity) <= 1e-6f) return;
+            const auto falloff = (col.w > 1.5f) ? hybrid_core::HybridLocalLightFalloff::InvSq
+                                                : hybrid_core::HybridLocalLightFalloff::Flame;
+            hybrid_core::HybridLocalLight l{};
+            l.posRange = glm::vec4(pos.x, pos.y, pos.z, std::clamp(pos.w, 1.0f, 32.0f));
+            l.colorRadius = glm::vec4(intensity, 0.10f);
+            l.dirShape = glm::vec4(0.0f);
+            l.flagsAndKind = hybrid_core::packHybridLightFlags(
+                kind, falloff,
+                hybrid_core::kHybridLightFlagHeldPriority | hybrid_core::kHybridLightFlagSkipPlayerShadow, 0u);
+            l.priorityBias = 1e4f;
+            pushCandidate(l, stableId, true);
+        };
+        addHeldLight(worldUbo.heldLightPos, worldUbo.heldLightColor, hybrid_core::HybridLocalLightKind::HeldMain,
+                     hybrid_core::kHybridStableIdHeldMain);
+        addHeldLight(worldUbo.offHandLightPos, worldUbo.offHandLightColor, hybrid_core::HybridLocalLightKind::HeldOff,
+                     hybrid_core::kHybridStableIdHeldOff);
+
+        // Source 2: Reduced per-chunk block proxies via Chunks::hybridLightSlots() (sphere-frustum culled).
+        constexpr float kMaxLightCullDist = hybrid_core::kHybridClusterZFar + 28.0f;
+        {
+            std::unique_lock<std::recursive_mutex> chunksLock(chunks->mutex());
+            const auto &slots = chunks->chunks();
+            for (int64_t slotId : chunks->hybridLightSlots()) {
+                if (slotId < 0 || static_cast<size_t>(slotId) >= slots.size()) continue;
+                const Chunk1 *chunk = slots[static_cast<size_t>(slotId)].get();
+                if (chunk == nullptr || chunk->hybridLights == nullptr || chunk->hybridLights->empty()) continue;
+
+                const glm::vec3 secLow(static_cast<float>(static_cast<double>(chunk->x) - cameraPos.x),
+                                       static_cast<float>(static_cast<double>(chunk->y) - cameraPos.y),
+                                       static_cast<float>(static_cast<double>(chunk->z) - cameraPos.z));
+                const glm::vec3 secNearest = glm::clamp(glm::vec3(0.0f), secLow, secLow + glm::vec3(16.0f));
+                if (glm::dot(secNearest, secNearest) > kMaxLightCullDist * kMaxLightCullDist) continue;
+
+                for (const HybridChunkLight &cl : *chunk->hybridLights) {
+                    const glm::vec3 posCamRel(
+                        static_cast<float>(static_cast<double>(chunk->x) + static_cast<double>(cl.localPos.x) -
+                                           cameraPos.x),
+                        static_cast<float>(static_cast<double>(chunk->y) + static_cast<double>(cl.localPos.y) -
+                                           cameraPos.y),
+                        static_cast<float>(static_cast<double>(chunk->z) + static_cast<double>(cl.localPos.z) -
+                                           cameraPos.z));
+                    const float maxReach = hybrid_core::kHybridClusterZFar + cl.maxRange;
+                    if (glm::dot(posCamRel, posCamRel) > maxReach * maxReach) continue;
+                    if (!frustum.intersectsSphere(posCamRel, cl.maxRange)) continue;
+
+                    const glm::vec3 intensity = glm::max(cl.radiance, glm::vec3(0.0f)) * blockLightScale;
+                    if (hybridLocalLumaCpu(intensity) <= 1e-6f) continue;
+
+                    hybrid_core::HybridLocalLight l{};
+                    l.posRange = glm::vec4(posCamRel, cl.maxRange);
+                    l.colorRadius = glm::vec4(intensity, std::max(cl.emitRadius, 0.03f));
+                    l.dirShape = glm::vec4(cl.dir, cl.shapeParam);
+                    l.flagsAndKind = hybrid_core::packHybridLightFlags(cl.kind, cl.falloff, cl.flags, 0u);
+                    l.priorityBias = 1.0f;
+                    pushCandidate(l, cl.stableId, false);
+                }
+            }
+        }
+
+        // Source 3: Entity lights & dropped-item proxies from this frame's EntityBatch.
+        if (auto entities = world->entities(); entities != nullptr) {
+            if (auto batch = entities->entityBatch(); batch != nullptr) {
+                struct BurningEntityAccum {
+                    glm::vec3 totalIntensity{0.0f};
+                    glm::vec3 weightedPos{0.0f};
+                    float weightSum = 0.0f;
+                    float maxRadius = 0.35f;
+                };
+                struct EmissiveModelAccum {
+                    glm::vec3 stdRadArea{0.0f};
+                    glm::vec3 exactRadArea{0.0f};
+                    float stdArea = 0.0f;
+                    glm::vec3 weightedPos{0.0f};
+                    float weightSum = 0.0f;
+                    uint8_t sourceTag = 0u;
+                };
+                std::unordered_map<int, BurningEntityAccum> burningByEntity;
+                std::unordered_map<uint64_t, EmissiveModelAccum> emissiveModels;
+
+                for (const std::shared_ptr<Entity> &entity : batch->entities) {
+                    if (entity == nullptr || entity->lightInfos == nullptr || entity->lightInfos->empty() ||
+                        entity->coordinate != World::WORLD) {
+                        continue;
+                    }
+                    const float rScale = entityLocalScaleFactor(*entity);
+                    const uint64_t entHash = static_cast<uint64_t>(static_cast<uint32_t>(entity->hashCode));
+                    uint32_t pointSubIdx = 0u;
+
+                    for (const LightInfo &li : *entity->lightInfos) {
+                        if (li.area <= 1e-6f ||
+                            std::max({li.radiance.r, li.radiance.g, li.radiance.b}) <= 1e-6f) {
+                            continue;
+                        }
+                        const uint8_t tag = li.hybridSourceTag;
+
+                        if (tag == static_cast<uint8_t>(hybrid_core::HybridLightSourceTag::BurningEntity)) {
+                            const glm::vec3 posCamRel = transformEntityPointToCamRel(*entity, li.p0, cameraPos);
+                            const glm::vec3 intensity = glm::max(li.radiance, glm::vec3(0.0f)) * blockLightScale;
+                            const float w = std::max(hybridLocalLumaCpu(intensity), 1e-5f);
+                            BurningEntityAccum &acc = burningByEntity[entity->hashCode];
+                            acc.totalIntensity += intensity;
+                            acc.weightedPos += posCamRel * w;
+                            acc.weightSum += w;
+                            acc.maxRadius = std::max(acc.maxRadius, std::max(li.normal.x * rScale, 0.35f));
+                            continue;
+                        }
+
+                        if (li.kind >= 1.5f) {
+                            const glm::vec3 posCamRel = transformEntityPointToCamRel(*entity, li.p0, cameraPos);
+                            const glm::vec3 intensity = glm::max(li.radiance, glm::vec3(0.0f)) * blockLightScale;
+                            if (hybridLocalLumaCpu(intensity) <= 1e-6f) continue;
+
+                            const bool isDropped =
+                                (tag == static_cast<uint8_t>(hybrid_core::HybridLightSourceTag::DroppedItemProxy));
+                            const bool isBeam = (li.normal.z > 0.5f);
+                            glm::vec3 dir(0.0f);
+                            float shapeParam = 0.0f;
+                            auto falloff = (li.normal.y > 0.5f) ? hybrid_core::HybridLocalLightFalloff::InvSq
+                                                                : hybrid_core::HybridLocalLightFalloff::Flame;
+                            if (isBeam) {
+                                const glm::vec3 p1CamRel = transformEntityPointToCamRel(*entity, li.p1, cameraPos);
+                                const glm::vec3 delta = p1CamRel - posCamRel;
+                                const float len = glm::length(delta);
+                                if (len > 1e-4f) {
+                                    dir = delta / len;
+                                    shapeParam = 14.0f;
+                                    falloff = hybrid_core::HybridLocalLightFalloff::Beam;
+                                }
+                            }
+                            const float maxRange =
+                                computeEntityLightRange(intensity, falloff, 6.0f, isBeam ? 28.0f : 18.0f);
+                            const float maxReach = hybrid_core::kHybridClusterZFar + maxRange;
+                            if (glm::dot(posCamRel, posCamRel) > maxReach * maxReach) continue;
+                            if (!frustum.intersectsSphere(posCamRel, maxRange)) continue;
+
+                            const float emitRadius =
+                                isDropped ? 0.14f
+                                          : std::clamp((li.normal.x > 0.0f ? li.normal.x * rScale : 0.15f), 0.05f,
+                                                       0.45f);
+                            const auto kind = isDropped ? hybrid_core::HybridLocalLightKind::DroppedItemProxy
+                                                        : hybrid_core::HybridLocalLightKind::MovingEntityLight;
+                            const uint64_t stableId =
+                                hybrid_core::hybridEntityLightStableId(entHash, pointSubIdx++, tag);
+
+                            hybrid_core::HybridLocalLight l{};
+                            l.posRange = glm::vec4(posCamRel, maxRange);
+                            l.colorRadius = glm::vec4(intensity, emitRadius);
+                            l.dirShape = glm::vec4(dir, shapeParam);
+                            l.flagsAndKind = hybrid_core::packHybridLightFlags(kind, falloff, 0u, 0u);
+                            l.priorityBias = 1.0f;
+                            pushCandidate(l, stableId, false);
+                            continue;
+                        }
+
+                        // Emissive model triangles on entities (dropped glowstone, item frame sea lantern, glowing mob):
+                        // reduce into 1 omni proxy per (entity hashCode, sourceTag) to avoid flooding the light budget.
+                        const glm::vec3 centroidLocal = (li.p0 + li.p1 + li.p2) / 3.0f;
+                        const glm::vec3 posCamRel = transformEntityPointToCamRel(*entity, centroidLocal, cameraPos);
+                        const float scaledArea = li.area * rScale * rScale;
+                        const glm::vec3 rad = glm::max(li.radiance, glm::vec3(0.0f));
+                        const uint64_t modelKey = (entHash << 8u) | static_cast<uint64_t>(tag);
+                        EmissiveModelAccum &acc = emissiveModels[modelKey];
+                        acc.sourceTag = tag;
+                        if (li.kind > 0.5f) {
+                            acc.exactRadArea += rad * scaledArea;
+                        } else {
+                            acc.stdRadArea += rad * scaledArea;
+                            acc.stdArea += scaledArea;
+                        }
+                        const float w = std::max(hybridLocalLumaCpu(rad) * scaledArea, 1e-6f);
+                        acc.weightedPos += posCamRel * w;
+                        acc.weightSum += w;
+                    }
+                }
+
+                // Emit merged burning-entity lights (4 side flames -> 1 proxy per burning entity, r_emit >= 0.35).
+                for (const auto &[entityHash, acc] : burningByEntity) {
+                    if (acc.weightSum <= 1e-6f) continue;
+                    const glm::vec3 posCamRel = acc.weightedPos / acc.weightSum;
+                    const float maxRange = computeEntityLightRange(
+                        acc.totalIntensity, hybrid_core::HybridLocalLightFalloff::Flame, 6.0f, 16.0f);
+                    const float maxReach = hybrid_core::kHybridClusterZFar + maxRange;
+                    if (glm::dot(posCamRel, posCamRel) > maxReach * maxReach) continue;
+                    if (!frustum.intersectsSphere(posCamRel, maxRange)) continue;
+
+                    const uint64_t stableId = hybrid_core::hybridEntityLightStableId(
+                        static_cast<uint64_t>(static_cast<uint32_t>(entityHash)), 0u,
+                        static_cast<uint32_t>(hybrid_core::HybridLightSourceTag::BurningEntity));
+                    hybrid_core::HybridLocalLight l{};
+                    l.posRange = glm::vec4(posCamRel, maxRange);
+                    l.colorRadius = glm::vec4(acc.totalIntensity, std::clamp(acc.maxRadius, 0.35f, 0.45f));
+                    l.dirShape = glm::vec4(0.0f);
+                    l.flagsAndKind = hybrid_core::packHybridLightFlags(
+                        hybrid_core::HybridLocalLightKind::MovingEntityLight,
+                        hybrid_core::HybridLocalLightFalloff::Flame, 0u, 0u);
+                    l.priorityBias = 1.0f;
+                    pushCandidate(l, stableId, false);
+                }
+
+                // Emit merged emissive-model entity proxies.
+                for (const auto &[modelKey, acc] : emissiveModels) {
+                    if (acc.weightSum <= 1e-6f) continue;
+                    glm::vec3 basePower(0.0f);
+                    if (acc.stdArea > 1e-6f) {
+                        const float boost = std::clamp(std::sqrt(0.5f / std::max(acc.stdArea, 1e-4f)), 1.0f, 5.0f);
+                        basePower += hybridEmissiveColorCpu(acc.stdRadArea) * (1.92f * boost);
+                    }
+                    if (std::max({acc.exactRadArea.r, acc.exactRadArea.g, acc.exactRadArea.b}) > 1e-6f) {
+                        basePower += hybridEmissiveColorCpu(acc.exactRadArea) * 5.0f;
+                    }
+                    // Normalize closed-model flux by Cauchy projected area (~1/3.5 of summed faces).
+                    const glm::vec3 intensity = basePower * (0.35f * blockLightScale);
+                    if (hybridLocalLumaCpu(intensity) <= 1e-6f) continue;
+
+                    const glm::vec3 posCamRel = acc.weightedPos / acc.weightSum;
+                    const float maxRange =
+                        computeEntityLightRange(intensity, hybrid_core::HybridLocalLightFalloff::InvSq, 6.0f, 16.0f);
+                    const float maxReach = hybrid_core::kHybridClusterZFar + maxRange;
+                    if (glm::dot(posCamRel, posCamRel) > maxReach * maxReach) continue;
+                    if (!frustum.intersectsSphere(posCamRel, maxRange)) continue;
+
+                    const bool isDropped =
+                        (acc.sourceTag == static_cast<uint8_t>(hybrid_core::HybridLightSourceTag::DroppedItemProxy));
+                    const uint64_t entHash = modelKey >> 8u;
+                    const uint64_t stableId =
+                        hybrid_core::hybridEntityLightStableId(entHash, 0x8000u, acc.sourceTag);
+
+                    hybrid_core::HybridLocalLight l{};
+                    l.posRange = glm::vec4(posCamRel, maxRange);
+                    l.colorRadius = glm::vec4(intensity, isDropped ? 0.14f : 0.22f);
+                    l.dirShape = glm::vec4(0.0f);
+                    l.flagsAndKind = hybrid_core::packHybridLightFlags(
+                        isDropped ? hybrid_core::HybridLocalLightKind::DroppedItemProxy
+                                  : hybrid_core::HybridLocalLightKind::MovingEntityLight,
+                        hybrid_core::HybridLocalLightFalloff::InvSq, 0u, 0u);
+                    l.priorityBias = 1.0f;
+                    pushCandidate(l, stableId, false);
+                }
+            }
+        }
+
+        // Cap active lights to kHybridMaxActiveLights (1024), preserving held lights and top-ranked candidates.
+        uint32_t droppedOverflowCount = 0u;
+        if (candidates.size() > hybrid_core::kHybridMaxActiveLights) {
+            droppedOverflowCount = static_cast<uint32_t>(candidates.size() - hybrid_core::kHybridMaxActiveLights);
+            std::nth_element(candidates.begin(),
+                             candidates.begin() + static_cast<std::ptrdiff_t>(hybrid_core::kHybridMaxActiveLights),
+                             candidates.end(), [](const RankedLocalLight &a, const RankedLocalLight &b) {
+                                 return a.rankScore > b.rankScore ||
+                                        (a.rankScore == b.rankScore && a.stableId < b.stableId);
+                             });
+            candidates.resize(hybrid_core::kHybridMaxActiveLights);
+        }
+
+        activeLocalLightsCpu_.clear();
+        activeLocalLightsCpu_.reserve(candidates.size());
+        prevActiveLightIds_.clear();
+        prevActiveLightIds_.reserve(candidates.size());
+        for (const RankedLocalLight &c : candidates) {
+            activeLocalLightsCpu_.push_back(c.light);
+            if (!c.isHeld) {
+                prevActiveLightIds_.insert(c.stableId);
+            }
+        }
+
+        const hybrid_core::HybridClusterUBO clusterUbo = hybrid_core::makeHybridClusterUBO(
+            reverseZProj, rasterView, width_, height_, static_cast<uint32_t>(activeLocalLightsCpu_.size()),
+            maxLocalRaysPerPx_.load(std::memory_order_relaxed), ++localLightSceneVersion_);
+
+        const uint32_t requiredClusters = std::max(clusterUbo.gridX * clusterUbo.gridY * clusterUbo.gridZ, 1u);
+        if (frame.clusterGridBuffer == nullptr || frame.clusterGridCapacity < requiredClusters) {
+            frame.clusterGridCapacity = requiredClusters;
+            frame.clusterGridBuffer = gpu::DeviceLocalBuffer::create(
+                framework->vma(), framework->device(), false,
+                static_cast<size_t>(requiredClusters) * sizeof(hybrid_core::HybridCluster),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            frame.clusterTable->bindBuffer(frame.clusterGridBuffer, 0, 1);
+            frame.lightingTable->bindBuffer(frame.clusterGridBuffer, 0, 22);
+        }
+
+        if (!activeLocalLightsCpu_.empty()) {
+            frame.localLightsBuffer->uploadToBuffer(
+                activeLocalLightsCpu_.data(),
+                activeLocalLightsCpu_.size() * sizeof(hybrid_core::HybridLocalLight), 0);
+        }
+        frame.clusterUboBuffer->uploadToBuffer(const_cast<hybrid_core::HybridClusterUBO *>(&clusterUbo),
+                                               sizeof(clusterUbo), 0);
+
+        hybrid_core::HybridLocalLightStats initStats{};
+        initStats.activeLightCount = static_cast<uint32_t>(activeLocalLightsCpu_.size());
+        initStats.droppedOverflowCount = droppedOverflowCount;
+        frame.localStatsBuffer->uploadToBuffer(&initStats, sizeof(initStats), 0);
+        frame.localStatsPendingReadback = true;
+
+        cmd->bindDescriptorTable(frame.clusterTable, VK_PIPELINE_BIND_POINT_COMPUTE)
+            ->bindComputePipeline(lightClusterPipeline_);
+        vkCmdDispatch(vkCmd, (clusterUbo.gridX + 3u) / 4u, (clusterUbo.gridY + 3u) / 4u, (clusterUbo.gridZ + 3u) / 4u);
+        GpuProfiler::mark(vkCmd, "hybrid:light_cluster");
+
+        cmd->memoryBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    }
+
+    // 4. Shade G-buffer with Ray Query sun shadows and clustered local hard shadows, writing the 5 upstream output
+    // images (or opaqueRadiance when debug_view == off so the forward transparent pass can composite water & glass).
     const bool runTransparentPass =
         (lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::Off));
     constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1581,6 +2141,8 @@ void HybridModule::render(HybridModuleContext &context) {
     cmd->bindDescriptorTable(frame.lightingTable, VK_PIPELINE_BIND_POINT_COMPUTE)
         ->bindComputePipeline(lightingPipeline_);
     vkCmdDispatch(vkCmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
+    cmd->memoryBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     GpuProfiler::mark(vkCmd, "hybrid:lighting");
 
     // 5. Forward transparent pass (water, glass, stained/tinted glass, ice, slime, honey) + depth-guarded composite.

@@ -150,6 +150,7 @@ void Chunks::reset(uint32_t numChunks, uint32_t sizeX, uint32_t sizeY, uint32_t 
     chunkBuildDatas_.assign(numChunks, nullptr);
     pending_.reset(numChunks);
     windSlots_.reset(numChunks);
+    hybridLightSlots_.reset(numChunks);
     windMoved_.clear();
     chunkPackedData_.assign(numChunks, ChunkPackedData{});
     chunkPackedDataRevision_++;
@@ -182,6 +183,7 @@ void Chunks::setCollectChunkEmission(bool collect) {
         data->collectEmission = collect;
         data->lightBuffer = nullptr;
         data->lightCount = 0;
+        data->hybridLights.clear();
         data->lightsStale = collect;
     }
 
@@ -213,6 +215,7 @@ void Chunks::invalidateChunk(int id) {
     if (!validSlot(id)) return;
     dropQueuedBuild(id);
     windSlots_.erase(id);
+    hybridLightSlots_.erase(id);
     Chunk1 &slot = *chunks_[id];
     clearSlot(slot);
     storePackedData(id, {.x = slot.x, .y = slot.y, .z = slot.z, .geometryCount = 0});
@@ -226,6 +229,7 @@ void Chunks::relocateChunk(int id, int x, int y, int z) {
     if (!validSlot(id)) return;
     dropQueuedBuild(id);
     windSlots_.erase(id);
+    hybridLightSlots_.erase(id);
     Chunk1 &slot = *chunks_[id];
     slot.x = x;
     slot.y = y;
@@ -333,6 +337,7 @@ void Chunks::close() {
 
     pending_.reset(0);
     windSlots_.reset(0);
+    hybridLightSlots_.reset(0);
     windMoved_.clear();
     chunkBuildDatas_.clear();
     importantBlasBuilds_.clear();
@@ -362,6 +367,29 @@ std::vector<std::shared_ptr<Chunk1>> &Chunks::chunks() {
 
 const std::vector<uint8_t> &Chunks::occupied() {
     return occupied_;
+}
+
+const std::vector<int64_t> &Chunks::hybridLightSlots() const {
+    return hybridLightSlots_.slots();
+}
+
+uint64_t Chunks::snapshotHybridLightSlots(std::vector<HybridChunkLightSlot> &out) {
+    std::unique_lock<std::recursive_mutex> lock(mutex_);
+    out.clear();
+    out.reserve(hybridLightSlots_.slots().size());
+    for (int64_t slotId : hybridLightSlots_.slots()) {
+        if (!validSlot(slotId)) continue;
+        const std::shared_ptr<Chunk1> &slot = chunks_[static_cast<size_t>(slotId)];
+        if (slot == nullptr || slot->hybridLights == nullptr || slot->hybridLights->empty()) continue;
+        out.push_back(HybridChunkLightSlot{
+            .id = slotId,
+            .x = slot->x,
+            .y = slot->y,
+            .z = slot->z,
+            .lights = slot->hybridLights,
+        });
+    }
+    return generation_;
 }
 
 uint64_t Chunks::generation() {
@@ -559,6 +587,7 @@ bool Chunks::swapIn(ChunkBuildData &data) {
     if (!Renderer::options.collectChunkEmission) {
         data.lightBuffer = nullptr;
         data.lightCount = 0;
+        data.hybridLights.clear();
     }
 
     // Where a section was drawn already its blocks changed; one that only comes into view changes no light seen before.
@@ -607,6 +636,13 @@ bool Chunks::swapIn(ChunkBuildData &data) {
         slot.geometryMeta = std::move(meta);
     }
     slot.lightBuffer = data.lightBuffer;
+    if (!data.hybridLights.empty()) {
+        slot.hybridLights = std::make_shared<const std::vector<HybridChunkLight>>(std::move(data.hybridLights));
+        hybridLightSlots_.insert(data.id);
+    } else {
+        slot.hybridLights.reset();
+        hybridLightSlots_.erase(data.id);
+    }
     slot.micromap = data.blas != nullptr && data.micromapBuild != nullptr ? data.micromapBuild->micromap() : nullptr;
     slot.micromapInputs = slot.micromap != nullptr ? data.micromapInputs : nullptr;
     if (data.sways() && data.blas != nullptr && data.blasBuild != nullptr) {
@@ -730,12 +766,16 @@ void Chunks::allocateChunkPackedDataBuffers() {
 
 void Chunks::releaseEmissionResources() {
     for (const auto &slot : chunks_) {
-        if (slot != nullptr && slot->lightBuffer != nullptr) retireWithFrames(std::move(slot->lightBuffer));
+        if (slot == nullptr) continue;
+        if (slot->lightBuffer != nullptr) retireWithFrames(std::move(slot->lightBuffer));
+        if (slot->hybridLights != nullptr) retireWithFrames(std::move(slot->hybridLights));
     }
+    hybridLightSlots_.reset(chunks_.size());
     for (const auto &data : chunkBuildDatas_) {
         if (data == nullptr) continue;
         data->lightBuffer = nullptr;
         data->lightCount = 0;
+        data->hybridLights.clear();
     }
 
     std::fill(chunkPackedData_.begin(), chunkPackedData_.end(), ChunkPackedData{});

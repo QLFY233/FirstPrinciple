@@ -164,7 +164,7 @@ void printHelp() {
         << "Usage:\n"
         << "  renderlab doctor [--json <path>] [--device <index>]\n"
         << "  renderlab validate --scene <dir> [--json <path>]\n"
-        << "  renderlab generate-fixture --out <dir> [--frames 180]\n"
+        << "  renderlab generate-fixture --out <dir> [--preset default|m4a-local-light] [--frames N]\n"
         << "  renderlab render [--scene triangle|single-block|room] [--width 1280] [--height 720]\n"
         << "                   [--frames 5] [--device <index>] [--shader-dir <dir>] [--out <dir>]\n"
         << "                   [--config <json>] [--set key=value ...] [--dump all]\n"
@@ -710,7 +710,8 @@ int cmdValidate(int argc, char **argv) {
 
 int cmdGenerateFixture(int argc, char **argv) {
     std::string outDir;
-    uint32_t frames = 180;
+    std::string preset = "default";
+    uint32_t frames = 0;
 
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -720,6 +721,12 @@ int cmdGenerateFixture(int argc, char **argv) {
                 return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
             }
             outDir = argv[++i];
+        } else if (arg == "--preset") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --preset\n";
+                return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
+            }
+            preset = argv[++i];
         } else if (arg == "--frames") {
             if (i + 1 >= argc || !parseUint32Arg(argv[++i], frames) || frames == 0) {
                 std::cerr << "Invalid value for --frames\n";
@@ -740,13 +747,26 @@ int cmdGenerateFixture(int argc, char **argv) {
     }
 
     std::string err;
-    if (!hybrid_core::generateProceduralRlSceneFixture(outDir, frames, err)) {
+    bool ok = false;
+    if (preset == "default") {
+        if (frames == 0) frames = 180u;
+        ok = hybrid_core::generateProceduralRlSceneFixture(outDir, frames, err);
+    } else if (preset == "m4a-local-light") {
+        if (frames == 0) frames = 80u;
+        ok = hybrid_core::generateM4aLocalLightFixture(outDir, frames, err);
+    } else {
+        std::cerr << "Unknown --preset '" << preset << "'. Supported: default, m4a-local-light\n";
+        return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
+    }
+
+    if (!ok) {
         std::cerr << "Fixture generation failed: " << err << "\n";
         return static_cast<int>(hybrid_core::ExitCode::DeviceOrInternalError);
     }
 
     std::cout << "=== RenderLab Procedural .rlscene Fixture Generated ===\n";
-    std::cout << "Output: " << outDir << " | Frames: " << frames << " | Schema: " << hybrid_core::rlscene_v1::kSchema << "\n";
+    std::cout << "Output: " << outDir << " | Preset: " << preset << " | Frames: " << frames
+              << " | Schema: " << hybrid_core::rlscene_v1::kSchema << "\n";
     return 0;
 }
 
@@ -853,10 +873,12 @@ int cmdReplay(int argc, char **argv) {
     std::cout << std::fixed << std::setprecision(4);
     std::cout << "GPU P50 (ms): as_build=" << timingSummary["asBuildMs"]["p50Ms"].get<double>()
               << " gbuffer=" << timingSummary["gbufferRasterMs"]["p50Ms"].get<double>()
+              << " light_cluster=" << timingSummary["lightClusterMs"]["p50Ms"].get<double>()
               << " sun_ray_query=" << timingSummary["sunShadowRayQueryMs"]["p50Ms"].get<double>()
               << " total=" << timingSummary["gpuTotalMs"]["p50Ms"].get<double>() << "\n";
     std::cout << "GPU P95 (ms): as_build=" << timingSummary["asBuildMs"]["p95Ms"].get<double>()
               << " gbuffer=" << timingSummary["gbufferRasterMs"]["p95Ms"].get<double>()
+              << " light_cluster=" << timingSummary["lightClusterMs"]["p95Ms"].get<double>()
               << " sun_ray_query=" << timingSummary["sunShadowRayQueryMs"]["p95Ms"].get<double>()
               << " total=" << timingSummary["gpuTotalMs"]["p95Ms"].get<double>() << "\n";
     std::cout << "Output dir: " << cfg.outDir << "\n";

@@ -25,6 +25,8 @@ enum class HybridDebugView : uint32_t {
     SunVis = 4u,
     Motion = 5u,
     MaterialId = 6u,
+    LocalLight = 7u,
+    ClusterDensity = 8u,
 };
 
 inline bool parseHybridSunShadowMode(std::string_view text, HybridSunShadowMode &out) noexcept {
@@ -81,6 +83,14 @@ inline bool parseHybridDebugView(std::string_view text, HybridDebugView &out) no
         out = HybridDebugView::MaterialId;
         return true;
     }
+    if (text == "local_light") {
+        out = HybridDebugView::LocalLight;
+        return true;
+    }
+    if (text == "cluster_density") {
+        out = HybridDebugView::ClusterDensity;
+        return true;
+    }
     return false;
 }
 
@@ -93,6 +103,8 @@ inline std::string_view hybridDebugViewName(HybridDebugView view) noexcept {
         case HybridDebugView::SunVis: return "sun_vis";
         case HybridDebugView::Motion: return "motion";
         case HybridDebugView::MaterialId: return "material_id";
+        case HybridDebugView::LocalLight: return "local_light";
+        case HybridDebugView::ClusterDensity: return "cluster_density";
     }
     return "off";
 }
@@ -245,6 +257,16 @@ struct HybridFrustum {
             const float py = (p.y >= 0.0f) ? maxCorner.y : minCorner.y;
             const float pz = (p.z >= 0.0f) ? maxCorner.z : minCorner.z;
             if (p.x * px + p.y * py + p.z * pz + p.w < 0.0f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool intersectsSphere(const glm::vec3 &center, float radius) const noexcept {
+        const float r = (std::isfinite(radius) && radius > 0.0f) ? radius : 0.0f;
+        for (const glm::vec4 &p : planes) {
+            if (p.x * center.x + p.y * center.y + p.z * center.z + p.w < -r) {
                 return false;
             }
         }

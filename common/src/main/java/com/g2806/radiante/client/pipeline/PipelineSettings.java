@@ -239,7 +239,7 @@ public final class PipelineSettings {
      * that glow and light the world with it; with Bedrock Pack Materials off the light levels' scale is kept.
      */
     public static boolean castsBedrockGlow() {
-        return isShaderPackToggleOn(RtAttributes.BEDROCK_MATERIALS_ATTRIBUTE);
+        return Pipeline.usesHybrid() || isShaderPackToggleOn(RtAttributes.BEDROCK_MATERIALS_ATTRIBUTE);
     }
 
     /** Whether foliage wind is active (meshes carry wind codes and the GPU wind pass runs). */

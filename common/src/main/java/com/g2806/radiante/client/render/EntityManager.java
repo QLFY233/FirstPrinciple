@@ -127,6 +127,15 @@ public final class EntityManager {
 
     static final PoseStack POSE_STACK = new PoseStack();
     static final List<PendingEntity> PENDING = new ArrayList<>();
+    static final DroppedLightAggregator DROPPED_AGGREGATOR = new DroppedLightAggregator();
+    static boolean lastHybridMode;
+    static final Vec3 WORLD_UP = new Vec3(0.0, 1.0, 0.0);
+    private static final String[] BLOCK_FACE_SUFFIXES = {"", "_side", "_top", "_on", "_front_on", "_front"};
+    private static final float DROPPED_DEFAULT_RADIUS = 0.115f;
+    private static final float DROPPED_LANTERN_RADIUS = 0.23f;
+    private static final float DROPPED_BLOCK_RADIUS = 0.20f;
+    private static final float SELF_LIT_MIN_STRENGTH_SHARE = 0.20f;
+    private static final float SELF_LIT_MAX_STRENGTH_SHARE = 0.75f;
     static boolean queued;
     static int DEBUG_BLOCK_ENTITIES;
     static final java.util.Set<String> DEBUG_FAILED_BLOCK_ENTITIES = new java.util.HashSet<>();
@@ -263,6 +272,12 @@ public final class EntityManager {
         }
 
         CameraRenderState cameraState = levelRenderState.cameraRenderState;
+        boolean hybridMode = com.g2806.radiante.client.pipeline.Pipeline.usesHybrid();
+        if (hybridMode != lastHybridMode) {
+            lastHybridMode = hybridMode;
+            BlockEntityCache.invalidate();
+            DROPPED_AGGREGATOR.clear();
+        }
         PENDING.clear();
         frameTransformCount = 0;
         // Last frame's vertex copies were consumed by the upload below; the arena starts over.
@@ -335,6 +350,12 @@ public final class EntityManager {
     static void collectEntityPass(Minecraft minecraft, LevelRenderState levelRenderState,
         CameraRenderState cameraState) {
         List<EntityRenderState> states = levelRenderState.entityRenderStates;
+        if (com.g2806.radiante.client.pipeline.Pipeline.usesHybrid()
+            && com.g2806.radiante.client.pipeline.PipelineSettings.castsBedrockGlow()) {
+            prepareDroppedLights(minecraft, states, cameraState);
+        } else {
+            DROPPED_AGGREGATOR.clear();
+        }
         EntityRenderState shadowState = playerShadowState(minecraft, levelRenderState, cameraState);
         if (shadowState != null) {
             states.add(shadowState);
@@ -415,13 +436,41 @@ public final class EntityManager {
         }
         COLLECTOR.fromCamera(state.x - cameraState.pos.x(), state.y - cameraState.pos.y(),
             state.z - cameraState.pos.z());
-        if (minecraft.player != null && ((EntityIdHolder) state).radiante$entityId() == minecraft.player.getId()) {
+        int entityId = ((EntityIdHolder) state).radiante$entityId();
+        net.minecraft.world.entity.Entity entity = minecraft.level != null && entityId != Integer.MIN_VALUE
+            ? minecraft.level.getEntity(entityId) : null;
+        boolean hybridPointLights = com.g2806.radiante.client.pipeline.Pipeline.usesHybrid()
+            && com.g2806.radiante.client.pipeline.PipelineSettings.castsBedrockGlow();
+        boolean isLocalPlayer = minecraft.player != null && entityId == minecraft.player.getId();
+
+        ItemLightSpec armedLeftLight = null;
+        ItemLightSpec armedRightLight = null;
+        if (isLocalPlayer) {
             configureHeldLights(minecraft, COLLECTOR, state);
+        } else if (hybridPointLights) {
+            boolean underwater = entity instanceof net.minecraft.world.entity.LivingEntity living
+                && living.isEyeInFluid(net.minecraft.tags.FluidTags.WATER);
+            if (state instanceof net.minecraft.client.renderer.entity.state.ArmedEntityRenderState armed) {
+                armedLeftLight = heldItemLightSpec(armed.leftHandItemStack, underwater);
+                armedRightLight = heldItemLightSpec(armed.rightHandItemStack, underwater);
+                if (armedLeftLight != null || armedRightLight != null) {
+                    COLLECTOR.heldLights(armedLeftLight != null, armedRightLight != null);
+                }
+            } else if (entity instanceof net.minecraft.world.entity.LivingEntity living) {
+                ItemLightSpec mainSpec = heldItemLightSpec(living.getMainHandItem(), underwater);
+                ItemLightSpec offSpec = heldItemLightSpec(living.getOffhandItem(), underwater);
+                boolean mainRight = living.getMainArm() == net.minecraft.world.entity.HumanoidArm.RIGHT;
+                armedRightLight = mainRight ? mainSpec : offSpec;
+                armedLeftLight = mainRight ? offSpec : mainSpec;
+            }
         }
         net.minecraft.world.level.block.Block droppedLight = null;
-        if (minecraft.level != null && com.g2806.radiante.client.pipeline.PipelineSettings.castsBedrockGlow()
-            && minecraft.level.getEntity(((EntityIdHolder) state).radiante$entityId())
-                instanceof net.minecraft.world.entity.item.ItemEntity item
+        if (hybridPointLights) {
+            if (DROPPED_AGGREGATOR.isManagedEntity(entityId)) {
+                COLLECTOR.groundPointLight(true);
+            }
+        } else if (minecraft.level != null && com.g2806.radiante.client.pipeline.PipelineSettings.castsBedrockGlow()
+            && entity instanceof net.minecraft.world.entity.item.ItemEntity item
             && item.getItem().getItem() instanceof net.minecraft.world.item.BlockItem blockItem
             && BedrockPointLights.colourOf(blockItem.getBlock()) != null) {
             droppedLight = blockItem.getBlock();
@@ -451,7 +500,33 @@ public final class EntityManager {
             return;
         }
 
-        if (droppedLight != null) COLLECTOR.appendPointItemLight(droppedLight);
+        if (hybridPointLights) {
+            DroppedLightAggregator.EmittedProxy droppedProxy = DROPPED_AGGREGATOR.proxyForEntity(entityId);
+            if (droppedProxy != null) {
+                COLLECTOR.appendEntityPointLight(
+                    (float) (droppedProxy.x() - state.x),
+                    (float) (droppedProxy.y() - state.y),
+                    (float) (droppedProxy.z() - state.z),
+                    droppedProxy.r(), droppedProxy.g(), droppedProxy.b(),
+                    droppedProxy.strength(), droppedProxy.radius(),
+                    PBRVertexWriter.POINT_LIGHT_TAG_DROPPED_ITEM_PROXY,
+                    droppedProxy.emissionTint());
+            } else {
+                if (armedLeftLight != null) {
+                    emitArmedHeldLight(state, entity, false, armedLeftLight);
+                }
+                if (armedRightLight != null) {
+                    emitArmedHeldLight(state, entity, true, armedRightLight);
+                }
+                if (emission > 0.0f && !ownColours && !COLLECTOR.hasPointLights()
+                    && !(state instanceof net.minecraft.client.renderer.entity.state.DisplayEntityRenderState)
+                    && !(state instanceof net.minecraft.client.renderer.entity.state.ItemEntityRenderState)) {
+                    emitSelfLitEntityLight(state, emission);
+                }
+            }
+        } else if (droppedLight != null) {
+            COLLECTOR.appendPointItemLight(droppedLight);
+        }
         if (COLLECTOR.isEmpty()) {
             return;
         }
@@ -901,6 +976,250 @@ public final class EntityManager {
             PENDING.add(new PendingEntity(id ^ NAME_TAG_ID_SALT, x, y, z, RAY_TRACING_PARTICLE, nameTagLayers,
                 cacheable));
         }
+    }
+
+    /** Diagnostic read-only access to the Hybrid dropped-item aggregator counters. */
+    public static DroppedLightAggregator droppedLightAggregator() {
+        return DROPPED_AGGREGATOR;
+    }
+
+    private record ItemLightSpec(int r, int g, int b, float strength, float radius, long tintPacked) {
+    }
+
+    private static void prepareDroppedLights(Minecraft minecraft, List<EntityRenderState> states,
+        CameraRenderState cameraState) {
+        DROPPED_AGGREGATOR.beginFrame(cameraState.pos.x(), cameraState.pos.y(), cameraState.pos.z());
+        if (minecraft.level != null) {
+            for (EntityRenderState state : states) {
+                int entityId = ((EntityIdHolder) state).radiante$entityId();
+                if (entityId == Integer.MIN_VALUE) {
+                    continue;
+                }
+                if (minecraft.level.getEntity(entityId) instanceof net.minecraft.world.entity.item.ItemEntity item) {
+                    ItemLightSpec spec = itemLightSpec(item.getItem());
+                    if (spec != null) {
+                        DROPPED_AGGREGATOR.addItem(entityId, item.getX(), item.getY(), item.getZ(),
+                            spec.r(), spec.g(), spec.b(), spec.strength(), spec.radius(), spec.tintPacked());
+                    }
+                }
+            }
+        }
+        DROPPED_AGGREGATOR.resolve();
+    }
+
+    private static void emitArmedHeldLight(EntityRenderState state, net.minecraft.world.entity.Entity entity,
+        boolean rightHand, ItemLightSpec spec) {
+        float localX = 0.0f;
+        float localY = Math.max(0.25f, state.boundingBoxHeight * 0.58f);
+        float localZ = 0.0f;
+        if (entity instanceof net.minecraft.world.entity.LivingEntity living && Float.isFinite(living.yBodyRot)) {
+            Vec3 forward = Vec3.directionFromRotation(0.0f, living.yBodyRot);
+            Vec3 right = forward.cross(WORLD_UP);
+            if (right.lengthSqr() > 1.0E-6) {
+                right = right.normalize();
+            } else {
+                right = new Vec3(1.0, 0.0, 0.0);
+            }
+            double side = (rightHand ? 1.0 : -1.0) * Math.max(0.28, state.boundingBoxWidth * 0.55);
+            double ahead = Math.max(0.25, state.boundingBoxWidth * 0.5);
+            localX = (float) (right.x * side + forward.x * ahead);
+            localZ = (float) (right.z * side + forward.z * ahead);
+        }
+        COLLECTOR.appendEntityPointLight(localX, localY, localZ, spec.r(), spec.g(), spec.b(),
+            spec.strength(), spec.radius(), PBRVertexWriter.POINT_LIGHT_TAG_ARMED_ENTITY_HELD, spec.tintPacked());
+    }
+
+    private static void emitSelfLitEntityLight(EntityRenderState state, float emission) {
+        int[] rgb = selfLitEntityColour(state);
+        float normalized = Math.clamp(emission / Glow.FULL, 0.0f, 1.0f);
+        float strength = BedrockPointLights.CAST_STRENGTH * Math.clamp(
+            SELF_LIT_MIN_STRENGTH_SHARE + (SELF_LIT_MAX_STRENGTH_SHARE - SELF_LIT_MIN_STRENGTH_SHARE) * normalized,
+            SELF_LIT_MIN_STRENGTH_SHARE, SELF_LIT_MAX_STRENGTH_SHARE);
+        float radius = Math.clamp(Math.max(state.boundingBoxWidth, state.boundingBoxHeight) * 0.25f, 0.12f, 0.30f);
+        float localY = state instanceof net.minecraft.client.renderer.entity.state.ItemFrameRenderState
+            ? 0.0f : Math.max(0.25f, state.boundingBoxHeight * 0.5f);
+        COLLECTOR.appendEntityPointLight(0.0f, localY, 0.0f, rgb[0], rgb[1], rgb[2], strength, radius,
+            PBRVertexWriter.POINT_LIGHT_TAG_SELF_LIT_ENTITY);
+    }
+
+    private static int[] selfLitEntityColour(EntityRenderState state) {
+        if (state instanceof net.minecraft.client.renderer.entity.state.ItemFrameRenderState frame
+            && frame.isGlowFrame) {
+            return new int[] {95, 230, 215};
+        }
+        net.minecraft.world.entity.EntityType<?> type = state.entityType;
+        if (type == net.minecraft.world.entity.EntityTypes.BLAZE) {
+            return new int[] {255, 165, 55};
+        }
+        if (type == net.minecraft.world.entity.EntityTypes.MAGMA_CUBE) {
+            return new int[] {255, 115, 35};
+        }
+        if (type == net.minecraft.world.entity.EntityTypes.GLOW_SQUID) {
+            return new int[] {70, 235, 225};
+        }
+        if (type == net.minecraft.world.entity.EntityTypes.ALLAY) {
+            return new int[] {110, 215, 255};
+        }
+        if (type == net.minecraft.world.entity.EntityTypes.VEX) {
+            return new int[] {165, 210, 255};
+        }
+        if (state instanceof net.minecraft.client.renderer.entity.state.ArrowRenderState) {
+            return new int[] {255, 230, 115};
+        }
+        if (type != null) {
+            String desc = type.getDescriptionId();
+            if (desc.contains("dragon_fireball")) {
+                return new int[] {210, 95, 255};
+            }
+            if (desc.contains("fireball") || desc.contains("fire") || desc.contains("magma")) {
+                return new int[] {255, 145, 45};
+            }
+            if (desc.contains("glow")) {
+                return new int[] {75, 235, 220};
+            }
+            if (desc.contains("spectral")) {
+                return new int[] {255, 230, 115};
+            }
+            if (desc.contains("experience")) {
+                return new int[] {185, 255, 95};
+            }
+        }
+        return new int[] {255, 215, 165};
+    }
+
+    /** True when {@code stack} emits light as a dropped item in Hybrid (independent of local player's water state). */
+    static boolean isGlowingItemStack(net.minecraft.world.item.ItemStack stack) {
+        return itemLightSpec(stack) != null;
+    }
+
+    /** True when {@code living} holds a currently lit item in {@code stack} (open flames extinguish under water). */
+    static boolean isHeldItemLit(net.minecraft.world.entity.LivingEntity living,
+        net.minecraft.world.item.ItemStack stack) {
+        return heldItemLightSpec(stack, living.isEyeInFluid(net.minecraft.tags.FluidTags.WATER)) != null;
+    }
+
+    private static ItemLightSpec heldItemLightSpec(net.minecraft.world.item.ItemStack stack, boolean underwater) {
+        if (stack == null || stack.isEmpty()) {
+            return null;
+        }
+        if (underwater && isOpenFlameItem(stack)) {
+            return null;
+        }
+        return itemLightSpec(stack);
+    }
+
+    private static boolean isOpenFlameItem(net.minecraft.world.item.ItemStack stack) {
+        if (!(stack.getItem() instanceof net.minecraft.world.item.BlockItem blockItem)) {
+            return false;
+        }
+        net.minecraft.world.level.block.Block block = blockItem.getBlock();
+        return (block instanceof net.minecraft.world.level.block.BaseTorchBlock
+                && !(block instanceof net.minecraft.world.level.block.RedstoneTorchBlock))
+            || block instanceof net.minecraft.world.level.block.CandleBlock
+            || block instanceof net.minecraft.world.level.block.CampfireBlock;
+    }
+
+    private static ItemLightSpec itemLightSpec(net.minecraft.world.item.ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return null;
+        }
+        if (stack.is(net.minecraft.world.item.Items.LAVA_BUCKET)) {
+            long tint = BlockEmissionControls.forBlock("minecraft", "lava").packed();
+            return new ItemLightSpec(255, 130, 50, BedrockPointLights.CAST_STRENGTH, DROPPED_BLOCK_RADIUS, tint);
+        }
+        int[] packHeld = BedrockPointLights.packHeldColour(stack.getItem());
+        if (packHeld != null) {
+            return new ItemLightSpec(packHeld[0], packHeld[1], packHeld[2],
+                BedrockPointLights.CAST_STRENGTH, DROPPED_DEFAULT_RADIUS, -1L);
+        }
+        if (!(stack.getItem() instanceof net.minecraft.world.item.BlockItem blockItem)) {
+            return null;
+        }
+        net.minecraft.world.level.block.Block block = blockItem.getBlock();
+        long tint = BlockEmissionControls.forBlock(block).packed();
+        int[] pointRgb = BedrockPointLights.colourOf(block);
+        if (pointRgb != null) {
+            float radius = block instanceof net.minecraft.world.level.block.LanternBlock
+                || block == net.minecraft.world.level.block.Blocks.BEACON
+                ? DROPPED_LANTERN_RADIUS : DROPPED_DEFAULT_RADIUS;
+            return new ItemLightSpec(pointRgb[0], pointRgb[1], pointRgb[2],
+                BedrockPointLights.CAST_STRENGTH, radius, tint);
+        }
+        float[] heldPoint = BedrockPointLights.heldPointLight(block);
+        if (heldPoint != null) {
+            return new ItemLightSpec(Math.clamp(Math.round(heldPoint[0]), 0, 255),
+                Math.clamp(Math.round(heldPoint[1]), 0, 255),
+                Math.clamp(Math.round(heldPoint[2]), 0, 255),
+                BedrockPointLights.CAST_STRENGTH * heldPoint[3], DROPPED_BLOCK_RADIUS, tint);
+        }
+        int level = block.defaultBlockState().getLightEmission();
+        if (level <= 0) {
+            return null;
+        }
+        int[] rgb = authoredCastRgb(block);
+        if (rgb == null) {
+            rgb = fallbackBlockItemRgb(block);
+        }
+        float strength = BedrockPointLights.CAST_STRENGTH * Math.clamp(level / 14.0f, 0.15f, 1.0f);
+        return new ItemLightSpec(rgb[0], rgb[1], rgb[2], strength, DROPPED_BLOCK_RADIUS, tint);
+    }
+
+    private static int[] authoredCastRgb(net.minecraft.world.level.block.Block block) {
+        var id = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block);
+        String namespace = id.getNamespace();
+        String path = id.getPath();
+        float r = 0.0f;
+        float g = 0.0f;
+        float b = 0.0f;
+        int found = 0;
+        for (String name : new String[] {path, path.endsWith("_block") ? path.substring(0, path.length() - 6) : null}) {
+            if (name == null) {
+                continue;
+            }
+            for (String suffix : BLOCK_FACE_SUFFIXES) {
+                float[] cast = EmissionTiles.authoredCast(
+                    net.minecraft.resources.Identifier.fromNamespaceAndPath(namespace, "block/" + name + suffix));
+                if (cast != null) {
+                    r += cast[0];
+                    g += cast[1];
+                    b += cast[2];
+                    found++;
+                }
+            }
+        }
+        float peak = Math.max(r, Math.max(g, b));
+        if (found == 0 || !(peak > 1.0e-5f)) {
+            return null;
+        }
+        return new int[] {
+            Math.clamp(Math.round(r / peak * 255.0f), 0, 255),
+            Math.clamp(Math.round(g / peak * 255.0f), 0, 255),
+            Math.clamp(Math.round(b / peak * 255.0f), 0, 255)
+        };
+    }
+
+    private static int[] fallbackBlockItemRgb(net.minecraft.world.level.block.Block block) {
+        String id = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).getPath();
+        if (id.contains("soul")) {
+            return new int[] {115, 217, 255};
+        }
+        if (id.contains("redstone")) {
+            return new int[] {255, 64, 38};
+        }
+        if (id.contains("copper")) {
+            return new int[] {120, 255, 140};
+        }
+        if (id.contains("amethyst") || id.contains("crying_obsidian")) {
+            return new int[] {185, 110, 255};
+        }
+        if (id.contains("sea_lantern") || id.contains("end_rod") || id.contains("froglight")
+            || id.contains("beacon") || id.contains("conduit")) {
+            return new int[] {230, 242, 255};
+        }
+        if (id.contains("lava") || id.contains("magma")) {
+            return new int[] {255, 128, 51};
+        }
+        return new int[] {255, 180, 90};
     }
 
 }

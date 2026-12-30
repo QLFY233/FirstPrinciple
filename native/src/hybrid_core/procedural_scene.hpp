@@ -38,7 +38,7 @@ struct HybridCameraMatrices {
     glm::mat4 invViewProj{1.0f};
 };
 
-// Runtime-overridable parameters for M1b (--config <json> and --set key=value).
+// Runtime-overridable parameters for M1b/M1c/M4a (--config <json> and --set key=value).
 struct HybridSceneParams {
     std::string sunMode = "ray_query"; // "ray_query" | "off"
     float sunAzimuthDeg = 38.0f;
@@ -49,6 +49,8 @@ struct HybridSceneParams {
     float exposure = 1.0f;
     bool wallPresent = true;
     bool pillarPresent = true;
+    std::string debugView = "off"; // matches HybridDebugView names
+    uint32_t maxLocalRaysPerPx = 2u;
 };
 
 struct ProceduralSceneData {

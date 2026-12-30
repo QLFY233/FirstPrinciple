@@ -1,6 +1,7 @@
 #include "hybrid_core/compare.hpp"
 #include "hybrid_core/frame_contract.hpp"
 #include "hybrid_core/image_io.hpp"
+#include "hybrid_core/local_light_contract.hpp"
 #include "hybrid_core/metrics.hpp"
 #include "hybrid_core/procedural_scene.hpp"
 #include "hybrid_core/rlscene.hpp"
@@ -8,10 +9,12 @@
 #include "hybrid_core/types.hpp"
 
 #include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <nlohmann/json.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -323,11 +326,19 @@ void testConfigOverridesAndValidation() {
     CHECK(!params.pillarPresent);
     CHECK(hybrid_core::applySceneParamOverride(params, "sun.azimuth_deg=45.5", err));
     CHECK(std::fabs(params.sunAzimuthDeg - 45.5f) < 1e-5f);
+    CHECK(hybrid_core::applySceneParamOverride(params, "debug.view=local_light", err));
+    CHECK(params.debugView == "local_light");
+    CHECK(hybrid_core::applySceneParamOverride(params, "debug.view=cluster_density", err));
+    CHECK(params.debugView == "cluster_density");
+    CHECK(hybrid_core::applySceneParamOverride(params, "local_light.max_rays=2", err));
+    CHECK(params.maxLocalRaysPerPx == 2u);
 
     // Unknown keys and bad values must fail loudly.
     CHECK(!hybrid_core::applySceneParamOverride(params, "unknown.key=1", err));
     CHECK(!hybrid_core::applySceneParamOverride(params, "sun.mode=magic", err));
     CHECK(!hybrid_core::applySceneParamOverride(params, "exposure=-1.0", err));
+    CHECK(!hybrid_core::applySceneParamOverride(params, "debug.view=invalid_view", err));
+    CHECK(!hybrid_core::applySceneParamOverride(params, "local_light.max_rays=9", err));
 }
 
 void testCompareEngineAndRegressionRejection() {
@@ -523,6 +534,7 @@ void testRlSceneFixtureValidateAndLoad() {
     CHECK(report.frameCount == 180u);
     CHECK(report.textureCount == 2u);
     CHECK(report.initialSectionCount == 2u);
+    CHECK(report.initialLightCount == 0u); // Backward compatibility: existing v1 fixtures omit lights.
     CHECK(report.eventCount == 2u);
     CHECK(report.totalVerifiedBytes > 0u);
 
@@ -796,7 +808,11 @@ void testFrameContractHelpers() {
             {"sun_vis", hybrid_core::HybridDebugView::SunVis},
             {"motion", hybrid_core::HybridDebugView::Motion},
             {"material_id", hybrid_core::HybridDebugView::MaterialId},
+            {"local_light", hybrid_core::HybridDebugView::LocalLight},
+            {"cluster_density", hybrid_core::HybridDebugView::ClusterDensity},
         };
+        CHECK(static_cast<uint32_t>(hybrid_core::HybridDebugView::LocalLight) == 7u);
+        CHECK(static_cast<uint32_t>(hybrid_core::HybridDebugView::ClusterDensity) == 8u);
         for (const auto &[name, expected] : kViews) {
             CHECK(hybrid_core::parseHybridDebugView(name, view) && view == expected);
             CHECK(hybrid_core::hybridDebugViewName(expected) == name);
@@ -984,6 +1000,321 @@ void testFrameContractHelpers() {
         CHECK(infFrustum.intersectsAabb(glm::vec3(-1.0f, -1.0f, -150.0f), glm::vec3(1.0f, 1.0f, -120.0f)));
         CHECK(!infFrustum.intersectsAabb(glm::vec3(-1.0f, -1.0f, 5.0f), glm::vec3(1.0f, 1.0f, 10.0f)));
         CHECK(!infFrustum.intersectsAabb(glm::vec3(50.0f, -1.0f, -12.0f), glm::vec3(55.0f, 1.0f, -8.0f)));
+
+        // HybridFrustum::intersectsSphere(): inside, straddling boundary, behind-camera touching, completely outside.
+        CHECK(frustum.intersectsSphere(glm::vec3(0.0f, 0.0f, -10.0f), 1.0f));
+        CHECK(frustum.intersectsSphere(glm::vec3(0.0f, 0.0f, -10.0f), 0.0f));
+        // Straddling far plane (z = -100): center outside at -103, radius 5 reaches inside.
+        CHECK(frustum.intersectsSphere(glm::vec3(0.0f, 0.0f, -103.0f), 5.0f));
+        CHECK(!frustum.intersectsSphere(glm::vec3(0.0f, 0.0f, -103.0f), 2.0f));
+        // Behind camera (z > 0) with large radius reaching into frustum MUST be retained (off-camera light!).
+        CHECK(frustum.intersectsSphere(glm::vec3(-2.0f, 0.5f, 3.0f), 6.0f));
+        CHECK(!frustum.intersectsSphere(glm::vec3(0.0f, 0.0f, 10.0f), 2.0f));
+        // Strictly outside left/right/top/bottom.
+        CHECK(!frustum.intersectsSphere(glm::vec3(50.0f, 0.0f, -10.0f), 2.0f));
+        CHECK(!frustum.intersectsSphere(glm::vec3(-50.0f, 0.0f, -10.0f), 2.0f));
+        CHECK(!frustum.intersectsSphere(glm::vec3(0.0f, 50.0f, -10.0f), 2.0f));
+        CHECK(!frustum.intersectsSphere(glm::vec3(0.0f, -50.0f, -10.0f), 2.0f));
+        // Negative/NaN radius treated safely as 0 (point test).
+        CHECK(frustum.intersectsSphere(glm::vec3(0.0f, 0.0f, -10.0f), -5.0f));
+        CHECK(!frustum.intersectsSphere(glm::vec3(0.0f, 0.0f, 5.0f), std::numeric_limits<float>::quiet_NaN()));
+    }
+}
+
+void testLocalLightContract() {
+    using namespace hybrid_core;
+
+    // 1. Struct layout / alignment contract checks.
+    static_assert(sizeof(HybridLocalLight) == 64u);
+    static_assert(alignof(HybridLocalLight) == 16u);
+    static_assert(sizeof(HybridCluster) == 32u);
+    static_assert(alignof(HybridCluster) == 16u);
+    static_assert(sizeof(HybridClusterUBO) == 176u);
+    static_assert(alignof(HybridClusterUBO) == 16u);
+    static_assert(sizeof(HybridLocalLightStats) == 32u);
+    static_assert(alignof(HybridLocalLightStats) == 16u);
+
+    // 2. Flag packing & 64-bit stable ID round-trip.
+    const uint32_t packed = packHybridLightFlags(
+        HybridLocalLightKind::HeldMain,
+        HybridLocalLightFalloff::Beam,
+        kHybridLightFlagHeldPriority | kHybridLightFlagPrevSelected,
+        0x1234u);
+    CHECK((packed & kHybridLightKindMask) == static_cast<uint32_t>(HybridLocalLightKind::HeldMain));
+    CHECK(((packed >> kHybridLightFalloffShift) & kHybridLightFalloffMask) ==
+          static_cast<uint32_t>(HybridLocalLightFalloff::Beam));
+    CHECK((packed & kHybridLightFlagHeldPriority) != 0u);
+    CHECK((packed & kHybridLightFlagPrevSelected) != 0u);
+    CHECK((packed >> kHybridLightEpochShift) == 0x1234u);
+
+    HybridLocalLight light{};
+    constexpr uint64_t kTestId = 0xFEDCBA9876543210ull;
+    setHybridLightStableId(light, kTestId);
+    CHECK(getHybridLightStableId(light) == kTestId);
+
+    // 3. makeHybridClusterUBO sizing and Reverse-Z log depth scale/bias consistency.
+    const glm::mat4 proj = glm::perspectiveRH_ZO(glm::radians(60.0f), 16.0f / 9.0f, 96.0f, 0.05f);
+    const glm::mat4 view(1.0f);
+    const HybridClusterUBO ubo = makeHybridClusterUBO(proj, view, 1280u, 720u, 17u, 99u, 7u);
+    CHECK(ubo.gridX == 80u && ubo.gridY == 45u && ubo.gridZ == kHybridClusterGridZ);
+    CHECK(ubo.activeLightCount == 17u);
+    CHECK(ubo.maxLocalRaysPerPx == kHybridClusterMaxLights);
+    CHECK(ubo.sceneVersion == 7u);
+
+    const HybridClusterUBO oddUbo = makeHybridClusterUBO(proj, view, 1001u, 505u, 0u);
+    CHECK(oddUbo.gridX == 63u && oddUbo.gridY == 32u);
+
+    // 4. Reverse-Z logarithmic depth slice monotonicity, clamping, and round-trip consistency.
+    CHECK(hybridClusterSliceFromDepth(0.0f) == 0u);
+    CHECK(hybridClusterSliceFromDepth(kHybridClusterZNear * 0.5f) == 0u);
+    CHECK(hybridClusterSliceFromDepth(kHybridClusterZFar * 2.0f) == kHybridClusterGridZ - 1u);
+
+    float prevDepth = 0.0f;
+    for (uint32_t s = 0; s < kHybridClusterGridZ; ++s) {
+        const float z0 = hybridClusterDepthFromSlice(s);
+        const float z1 = hybridClusterDepthFromSlice(s + 1u);
+        CHECK(z0 > prevDepth && z1 > z0);
+        prevDepth = z0;
+
+        // Geometric midpoint of logarithmic slice [z0, z1] MUST map back to slice s.
+        const float zMid = std::sqrt(z0 * z1);
+        CHECK(hybridClusterSliceFromDepth(zMid) == s);
+
+        // Verify GLSL formula (floor(log(z) * logDepthScale + logDepthBias)) matches C++ helper.
+        const int glslSlice = static_cast<int>(
+            std::floor(std::log(zMid) * ubo.logDepthScale + ubo.logDepthBias));
+        CHECK(glslSlice == static_cast<int>(s));
+    }
+    CHECK(std::fabs(hybridClusterDepthFromSlice(0u) - kHybridClusterZNear) < 1e-5f);
+    CHECK(std::fabs(hybridClusterDepthFromSlice(kHybridClusterGridZ) - kHybridClusterZFar) < 1e-3f);
+
+    // 5. 64-bit stable ID determinism and collision sensitivity.
+    const uint64_t b0 = hybridBlockLightStableId(10, 64, -20, 1u, 0u);
+    const uint64_t b1 = hybridBlockLightStableId(10, 64, -20, 1u, 0u);
+    const uint64_t b2 = hybridBlockLightStableId(11, 64, -20, 1u, 0u);
+    const uint64_t b3 = hybridBlockLightStableId(10, 64, -20, 1u, 1u);
+    CHECK(b0 != 0ull && b0 == b1);
+    CHECK(b0 != b2 && b0 != b3);
+
+    const uint64_t e0 = hybridEntityLightStableId(0x123456789ABCDEF0ull, 0u, 1u);
+    const uint64_t e1 = hybridEntityLightStableId(0x123456789ABCDEF0ull, 0u, 1u);
+    const uint64_t e2 = hybridEntityLightStableId(0x123456789ABCDEF0ull, 1u, 1u);
+    const uint64_t e3 = hybridEntityLightStableId(0x123456789ABCDEF0ull, 0u, 2u);
+    CHECK(e0 != 0ull && e0 == e1 && e0 != e2 && e0 != e3 && e0 != b0);
+}
+
+void testRlSceneLocalLightsAndLabelInvariance() {
+    namespace fs = std::filesystem;
+
+    // 1. JSON serialization/parsing round-trip.
+    {
+        hybrid_core::RlLocalLight src{};
+        src.id = 0x102030405060ull;
+        src.position = {2048.5, 66.25, -2047.75};
+        src.color = {9.5f, 6.0f, 2.25f};
+        src.range = 14.0f;
+        src.radius = 0.18f;
+        src.hasDirection = true;
+        src.direction = {0.0f, -1.0f, 0.0f};
+        src.shape = 4.0f;
+        src.kind = hybrid_core::rlscene_v1::kLightKindHeldMain;
+        src.falloff = hybrid_core::rlscene_v1::kLightFalloffBeam;
+        src.flags = hybrid_core::rlscene_v1::kLightFlagHeldPriority | hybrid_core::rlscene_v1::kLightFlagOneSidedFace;
+        src.priorityBias = 10000.0f;
+
+        const nlohmann::json j = hybrid_core::toRlLocalLightJson(src);
+        hybrid_core::RlLocalLight dst{};
+        std::string err;
+        CHECK_MSG(hybrid_core::parseRlLocalLightJson(j, dst, err), err);
+        CHECK(dst.id == src.id);
+        CHECK(dst.position == src.position);
+        CHECK(dst.color == src.color);
+        CHECK(dst.range == src.range);
+        CHECK(dst.radius == src.radius);
+        CHECK(dst.hasDirection == src.hasDirection && dst.direction == src.direction);
+        CHECK(dst.shape == src.shape);
+        CHECK(dst.kind == src.kind && dst.falloff == src.falloff && dst.flags == src.flags);
+        CHECK(dst.priorityBias == src.priorityBias);
+
+        // Minimal object uses safe numeric defaults.
+        const nlohmann::json minimal{
+            {"id", 7u},
+            {"position", {0.0, 1.0, 2.0}},
+            {"color", {1.0, 2.0, 3.0}},
+            {"range", 8.0},
+            {"radius", 0.1},
+        };
+        hybrid_core::RlLocalLight minDst{};
+        CHECK_MSG(hybrid_core::parseRlLocalLightJson(minimal, minDst, err), err);
+        CHECK(minDst.id == 7u && !minDst.hasDirection && minDst.priorityBias == 1.0f);
+
+        // Reject invalid numeric values and disallowed semantic/label keys.
+        auto expectReject = [](const nlohmann::json &bad, const char *label) {
+            hybrid_core::RlLocalLight tmp{};
+            std::string e;
+            CHECK_MSG(!hybrid_core::parseRlLocalLightJson(bad, tmp, e), std::string("Expected reject: ") + label);
+        };
+        auto mut = [&](const char *key, const nlohmann::json &val) {
+            auto copy = minimal;
+            copy[key] = val;
+            return copy;
+        };
+        expectReject(mut("id", 0u), "zero id");
+        expectReject(mut("range", -1.0), "negative range");
+        expectReject(mut("radius", -0.05), "negative radius");
+        expectReject(mut("color", nlohmann::json::array({1.0, -0.1, 1.0})), "negative color");
+        expectReject(mut("priority_bias", -2.0), "negative priority_bias");
+        expectReject(mut("kind", 99u), "invalid kind");
+        expectReject(mut("falloff", 99u), "invalid falloff");
+        expectReject(mut("flags", 0x01u), "invalid flags low bits");
+        expectReject(mut("block_name", "minecraft:torch"), "block_name label rejected");
+        expectReject(mut("is_indoor", true), "is_indoor label rejected");
+        expectReject(mut("structure_tag", "room_a"), "structure_tag label rejected");
+    }
+
+    // 2. Generate, validate, and load the M4a label-free acceptance fixture.
+    const fs::path tmpDir = fs::temp_directory_path() / "radiante_m4a_local_light_fixture_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    std::string err;
+    CHECK_MSG(hybrid_core::generateM4aLocalLightFixture(tmpDir.string(), 80u, err), err);
+
+    hybrid_core::RlValidationReport report{};
+    CHECK_MSG(hybrid_core::validateRlScene(tmpDir.string(), report, err), err);
+    CHECK(report.valid);
+    CHECK(report.initialSectionCount == 3u);
+    CHECK(report.initialLightCount == 1u);
+    CHECK(report.frameCount == 80u);
+    CHECK(report.eventCount >= 20u);
+
+    hybrid_core::RlScene sceneA{};
+    CHECK_MSG(hybrid_core::loadRlScene(tmpDir.string(), sceneA, err), err);
+    CHECK(sceneA.initialLights.size() == 1u && sceneA.initialLights[0].id == 101ull);
+
+    // Verify behind-camera light 201 enters the camera frustum via sphere intersection.
+    uint32_t upsertCount = 0u, removeCount = 0u, patchCount = 0u;
+    uint32_t overflowNormalCount = 0u, overflowPriorityCount = 0u;
+    bool foundOffCameraLightInFrustum = false;
+
+    const auto &fr0 = sceneA.frames[0];
+    glm::mat4 viewMat(1.0f), projMat(1.0f);
+    std::memcpy(&viewMat[0][0], fr0.cameraViewMat, 16u * sizeof(float));
+    std::memcpy(&projMat[0][0], fr0.cameraProjMat, 16u * sizeof(float));
+    projMat = hybrid_core::normalizeVulkanReverseZProj(projMat);
+    const auto frustum = hybrid_core::HybridFrustum::extractVulkan(projMat * viewMat);
+
+    for (const auto &ev : sceneA.events) {
+        if (ev.op == "light.upsert") {
+            ++upsertCount;
+            if (ev.light.id == 201ull) {
+                const glm::vec3 relPos(
+                    static_cast<float>(ev.light.position[0] - fr0.cameraPos[0]),
+                    static_cast<float>(ev.light.position[1] - fr0.cameraPos[1]),
+                    static_cast<float>(ev.light.position[2] - fr0.cameraPos[2]));
+                if (relPos.z > 0.0f && frustum.intersectsSphere(relPos, ev.light.range)) {
+                    foundOffCameraLightInFrustum = true;
+                }
+            } else if (ev.light.id >= 1001ull && ev.light.id <= 1016ull) {
+                ++overflowNormalCount;
+            } else if (ev.light.id == 2001ull && ev.light.priorityBias == 10000.0f &&
+                       (ev.light.flags & hybrid_core::rlscene_v1::kLightFlagHeldPriority) != 0u) {
+                ++overflowPriorityCount;
+            }
+        } else if (ev.op == "light.remove") {
+            ++removeCount;
+        } else if (ev.op == "section.patch") {
+            ++patchCount;
+        }
+    }
+    CHECK(upsertCount >= 20u);
+    CHECK(removeCount >= 3u);
+    CHECK(patchCount == 2u);
+    CHECK(foundOffCameraLightInFrustum);
+    CHECK(overflowNormalCount == 16u);
+    CHECK(overflowPriorityCount == 1u);
+
+    // 3. Label-invariance test: mutating scene id / generator metadata changes ZERO geometry/light/event values.
+    {
+        std::ifstream ifs(tmpDir / "manifest.json", std::ios::binary);
+        nlohmann::json mj;
+        ifs >> mj;
+        ifs.close();
+        mj["id"] = "qz9x_random_unrelated_name_42";
+        mj["source"]["generator"] = "arbitrary_token_999";
+        std::ofstream ofs(tmpDir / "manifest.json", std::ios::binary | std::ios::trunc);
+        ofs << mj.dump(2) << "\n";
+        ofs.close();
+
+        hybrid_core::RlScene sceneB{};
+        CHECK_MSG(hybrid_core::loadRlScene(tmpDir.string(), sceneB, err), err);
+        CHECK(sceneB.manifest.id != sceneA.manifest.id);
+        CHECK(sceneB.initialSections.size() == sceneA.initialSections.size());
+        CHECK(sceneB.initialLights.size() == sceneA.initialLights.size());
+        CHECK(sceneB.events.size() == sceneA.events.size());
+        CHECK(sceneB.frames.size() == sceneA.frames.size());
+
+        for (size_t i = 0; i < sceneA.initialSections.size(); ++i) {
+            CHECK(sceneB.initialSections[i].vertices.size() == sceneA.initialSections[i].vertices.size());
+            CHECK(sceneB.initialSections[i].indices == sceneA.initialSections[i].indices);
+            CHECK(std::memcmp(sceneB.initialSections[i].vertices.data(),
+                              sceneA.initialSections[i].vertices.data(),
+                              sceneA.initialSections[i].vertices.size() * sizeof(hybrid_core::rlscene_v1::RlSceneVertex)) == 0);
+        }
+        for (size_t i = 0; i < sceneA.initialLights.size(); ++i) {
+            const auto &a = sceneA.initialLights[i];
+            const auto &b = sceneB.initialLights[i];
+            CHECK(a.id == b.id && a.position == b.position && a.color == b.color &&
+                  a.range == b.range && a.radius == b.radius && a.priorityBias == b.priorityBias &&
+                  a.kind == b.kind && a.falloff == b.falloff && a.flags == b.flags);
+        }
+        for (size_t i = 0; i < sceneA.events.size(); ++i) {
+            const auto &a = sceneA.events[i];
+            const auto &b = sceneB.events[i];
+            CHECK(a.frame == b.frame && a.seq == b.seq && a.op == b.op && a.lightId == b.lightId);
+            if (a.hasLight) {
+                CHECK(b.hasLight && a.light.id == b.light.id && a.light.position == b.light.position &&
+                      a.light.color == b.light.color && a.light.range == b.light.range &&
+                      a.light.radius == b.light.radius && a.light.priorityBias == b.light.priorityBias);
+            }
+        }
+    }
+
+    // 4. Reject invalid manifest.lights and invalid light events.
+    {
+        std::ifstream ifs(tmpDir / "manifest.json", std::ios::binary);
+        nlohmann::json mj;
+        ifs >> mj;
+        ifs.close();
+        mj["lights"].push_back(mj["lights"][0]); // Duplicate id
+        std::ofstream ofs(tmpDir / "manifest.json", std::ios::binary | std::ios::trunc);
+        ofs << mj.dump(2) << "\n";
+        ofs.close();
+        hybrid_core::RlValidationReport badRep{};
+        CHECK(!hybrid_core::validateRlScene(tmpDir.string(), badRep, err));
+        CHECK(badRep.exitCode == hybrid_core::ExitCode::InvalidArgsOrScene);
+    }
+
+    fs::remove_all(tmpDir, ec);
+
+    // 5. Reject light.remove with id=0 and light.upsert with negative range in events.jsonl.
+    {
+        const fs::path badEvDir = fs::temp_directory_path() / "radiante_m4a_bad_light_ev_test";
+        fs::remove_all(badEvDir, ec);
+        CHECK_MSG(hybrid_core::generateM4aLocalLightFixture(badEvDir.string(), 8u, err), err);
+        {
+            std::ofstream ofs(badEvDir / "events.jsonl", std::ios::binary | std::ios::trunc);
+            ofs << R"({"frame":1,"seq":0,"op":"light.remove","id":0})" << "\n";
+        }
+        hybrid_core::RlValidationReport badRep{};
+        CHECK(!hybrid_core::validateRlScene(badEvDir.string(), badRep, err));
+
+        {
+            std::ofstream ofs(badEvDir / "events.jsonl", std::ios::binary | std::ios::trunc);
+            ofs << R"({"frame":1,"seq":0,"op":"light.upsert","id":5,"position":[0,1,0],"color":[1,1,1],"range":-3.0,"radius":0.1})" << "\n";
+        }
+        CHECK(!hybrid_core::validateRlScene(badEvDir.string(), badRep, err));
+        fs::remove_all(badEvDir, ec);
     }
 }
 
@@ -1002,6 +1333,8 @@ int main() {
     testRlSceneFixtureValidateAndLoad();
     testRlSceneValidationRejections();
     testFrameContractHelpers();
+    testLocalLightContract();
+    testRlSceneLocalLightsAndLabelInvariance();
 
     if (gFailures != 0) {
         std::cerr << "hybrid_core_tests: " << gFailures << " failure(s)\n";

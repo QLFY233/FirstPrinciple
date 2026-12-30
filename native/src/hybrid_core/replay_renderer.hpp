@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hybrid_core/local_light_contract.hpp"
 #include "hybrid_core/m1b_renderer.hpp"
 #include "hybrid_core/procedural_scene.hpp"
 #include "hybrid_core/rlscene.hpp"
@@ -18,8 +19,10 @@ struct ReplayFrameSummary {
     uint32_t activeSections = 0;
     uint64_t triangleCount = 0;
     HybridRayCounts rayCounts{};
+    HybridLocalLightStats localLightStats{};
     double asBuildMs = 0.0;
     double gbufferMs = 0.0;
+    double lightClusterMs = 0.0;
     double sunRayQueryMs = 0.0;
     double readbackMs = 0.0;
     double totalGpuMs = 0.0;
@@ -70,6 +73,7 @@ struct ReplayResult {
     std::string gbufferVertSha256;
     std::string gbufferFragSha256;
     std::string sunShadowCompSha256;
+    std::string lightClusterCompSha256;
 
     std::vector<uint32_t> dumpedFrames;
     std::vector<ReplayFrameSummary> frameSummaries;

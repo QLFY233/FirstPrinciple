@@ -1,0 +1,227 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "world/hybrid/common/hybrid_local_light.glsl"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer HybridLightList {
+    HybridLocalLight lights[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer HybridClusterGrid {
+    HybridCluster clusters[];
+};
+
+layout(std140, set = 0, binding = 2) uniform HybridClusterUBOBlock {
+    mat4 invUnjitteredProj;
+    mat4 rasterView;
+    uint gridX;
+    uint gridY;
+    uint gridZ;
+    uint activeLightCount;
+    float zNear;
+    float zFar;
+    float logDepthScale;
+    float logDepthBias;
+    uint screenWidth;
+    uint screenHeight;
+    uint maxLocalRaysPerPx;
+    uint sceneVersion;
+} clusterUBO;
+
+layout(std430, set = 0, binding = 3) buffer HybridLocalLightStatsBlock {
+    HybridLocalLightStats stats;
+};
+
+shared HybridLocalLight sLights[64];
+shared uint sWgOverflows;
+shared uint sWgMaxCount;
+
+// Reconstructs a view-space point along the screen-space ray through ndcXY at positive linear depth (viewZ = -depth).
+// Uses ndcZ = 0.5 so unprojection is finite and well-conditioned for both finite/infinite Reverse-Z and Forward-Z,
+// and automatically handles both Y-flipped in-game projections (HybridModule) and Y-down projections (RenderLab).
+vec3 unprojectRayAtDepth(vec2 ndcXY, float positiveDepth) {
+    vec4 h = clusterUBO.invUnjitteredProj * vec4(ndcXY, 0.5, 1.0);
+    float invW = (abs(h.w) > 1e-6) ? (1.0 / h.w) : 1.0;
+    vec3 p = h.xyz * invW;
+    float denom = (abs(p.z) > 1e-6) ? p.z : -1.0;
+    float scale = -positiveDepth / denom;
+    return p * scale;
+}
+
+void main() {
+    uint localIdx = gl_LocalInvocationIndex;
+    if (localIdx == 0u) {
+        sWgOverflows = 0u;
+        sWgMaxCount = 0u;
+    }
+    barrier();
+
+    uvec3 cid = gl_GlobalInvocationID;
+    bool activeCluster = (cid.x < clusterUBO.gridX && cid.y < clusterUBO.gridY && cid.z < clusterUBO.gridZ);
+
+    // Build exact view-space AABB for this 3D frustum cluster from its 8 view-space corners.
+    vec3 aabbMin = vec3(0.0);
+    vec3 aabbMax = vec3(0.0);
+    if (activeCluster) {
+        vec2 invScreen = 1.0 / vec2(float(max(clusterUBO.screenWidth, 1u)), float(max(clusterUBO.screenHeight, 1u)));
+        vec2 uvMin = vec2(float(cid.x * HYBRID_CLUSTER_TILE_SIZE), float(cid.y * HYBRID_CLUSTER_TILE_SIZE)) * invScreen;
+        vec2 uvMax = min(
+            vec2(float((cid.x + 1u) * HYBRID_CLUSTER_TILE_SIZE), float((cid.y + 1u) * HYBRID_CLUSTER_TILE_SIZE)) *
+                invScreen,
+            vec2(1.0));
+        vec2 ndcMin = uvMin * 2.0 - 1.0;
+        vec2 ndcMax = uvMax * 2.0 - 1.0;
+
+        float safeNear = max(clusterUBO.zNear, 1e-4);
+        float safeFar = max(clusterUBO.zFar, safeNear * 2.0);
+        float ratio = safeFar / safeNear;
+        float invGridZ = 1.0 / float(max(clusterUBO.gridZ, 1u));
+        float z0 = (cid.z == 0u) ? 0.0 : (safeNear * pow(ratio, float(cid.z) * invGridZ));
+        float z1 = safeNear * pow(ratio, float(cid.z + 1u) * invGridZ);
+
+        vec3 c0 = unprojectRayAtDepth(vec2(ndcMin.x, ndcMin.y), z0);
+        vec3 c1 = unprojectRayAtDepth(vec2(ndcMax.x, ndcMin.y), z0);
+        vec3 c2 = unprojectRayAtDepth(vec2(ndcMin.x, ndcMax.y), z0);
+        vec3 c3 = unprojectRayAtDepth(vec2(ndcMax.x, ndcMax.y), z0);
+        vec3 c4 = unprojectRayAtDepth(vec2(ndcMin.x, ndcMin.y), z1);
+        vec3 c5 = unprojectRayAtDepth(vec2(ndcMax.x, ndcMin.y), z1);
+        vec3 c6 = unprojectRayAtDepth(vec2(ndcMin.x, ndcMax.y), z1);
+        vec3 c7 = unprojectRayAtDepth(vec2(ndcMax.x, ndcMax.y), z1);
+
+        aabbMin = min(min(min(c0, c1), min(c2, c3)), min(min(c4, c5), min(c6, c7)));
+        aabbMax = max(max(max(c0, c1), max(c2, c3)), max(max(c4, c5), max(c6, c7)));
+    }
+
+    uint topIdx[8];
+    float topScore[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        topIdx[k] = 0u;
+        topScore[k] = -1.0;
+    }
+    uint count = 0u;
+    uint overflow = 0u;
+
+    uint totalLights = min(clusterUBO.activeLightCount, HYBRID_MAX_ACTIVE_LIGHTS);
+    mat3 viewRot = mat3(clusterUBO.rasterView);
+
+    // Uniform-flow shared-memory batching across all 64 invocations in the workgroup.
+    for (uint base = 0u; base < totalLights; base += 64u) {
+        uint loadIdx = base + localIdx;
+        if (loadIdx < totalLights) {
+            sLights[localIdx] = lights[loadIdx];
+        }
+        barrier();
+
+        if (activeCluster) {
+            uint batchCount = min(64u, totalLights - base);
+            for (uint i = 0u; i < batchCount; ++i) {
+                HybridLocalLight l = sLights[i];
+                float maxRange = l.posRange.w;
+                if (maxRange <= 1e-4) {
+                    continue;
+                }
+
+                vec3 lightViewPos = (clusterUBO.rasterView * vec4(l.posRange.xyz, 1.0)).xyz;
+                vec3 closest = clamp(lightViewPos, aabbMin, aabbMax);
+                vec3 diff = lightViewPos - closest;
+                float distSq = dot(diff, diff);
+                if (distSq > maxRange * maxRange) {
+                    continue;
+                }
+
+                // Exact half-space culling for one-sided block face proxies: reject if the AABB corner furthest along
+                // +dir still lies behind the emitting face plane.
+                if (hybridLightIsOneSided(l)) {
+                    vec3 dirView = viewRot * l.dirShape.xyz;
+                    if (dot(dirView, dirView) > 1e-6) {
+                        vec3 pVertex = vec3(
+                            (dirView.x >= 0.0) ? aabbMax.x : aabbMin.x,
+                            (dirView.y >= 0.0) ? aabbMax.y : aabbMin.y,
+                            (dirView.z >= 0.0) ? aabbMax.z : aabbMin.z);
+                        if (dot(pVertex - lightViewPos, dirView) <= -0.02) {
+                            continue;
+                        }
+                    }
+                }
+
+                float dist = sqrt(max(distSq, 0.0));
+                float falloff = hybridEvalLightFalloff(hybridLightFalloffMode(l), dist, l.colorRadius.w);
+                float fade = hybridLightRangeFade(dist, maxRange);
+                float luma = hybridLocalLuma(l.colorRadius.rgb);
+                float score = luma * falloff * fade * max(l.priorityBias, 1e-3);
+                if (score <= 1e-7 && !hybridLightIsHeld(l)) {
+                    continue;
+                }
+
+                uint lightGlobalIdx = base + i;
+                if (count < HYBRID_CLUSTER_MAX_LIGHTS) {
+                    topIdx[count] = lightGlobalIdx;
+                    topScore[count] = score;
+                    count++;
+                } else {
+                    overflow++;
+                    uint minSlot = 0u;
+                    float minScore = topScore[0];
+                    uint minIdx = topIdx[0];
+                    for (uint s = 1u; s < HYBRID_CLUSTER_MAX_LIGHTS; ++s) {
+                        if (topScore[s] < minScore || (topScore[s] == minScore && topIdx[s] > minIdx)) {
+                            minScore = topScore[s];
+                            minIdx = topIdx[s];
+                            minSlot = s;
+                        }
+                    }
+                    if (score > minScore || (score == minScore && lightGlobalIdx < minIdx)) {
+                        topIdx[minSlot] = lightGlobalIdx;
+                        topScore[minSlot] = score;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (activeCluster) {
+        // In-place descending insertion sort by score (tie-broken by light index ascending for determinism).
+        for (uint i = 1u; i < count; ++i) {
+            uint keyIdx = topIdx[i];
+            float keyScore = topScore[i];
+            uint j = i;
+            while (j > 0u &&
+                   (topScore[j - 1u] < keyScore || (topScore[j - 1u] == keyScore && topIdx[j - 1u] > keyIdx))) {
+                topScore[j] = topScore[j - 1u];
+                topIdx[j] = topIdx[j - 1u];
+                j--;
+            }
+            topScore[j] = keyScore;
+            topIdx[j] = keyIdx;
+        }
+
+        HybridCluster outCluster;
+        outCluster.packedIdx = hybridPackClusterLightIndices(topIdx);
+        outCluster.count = count;
+        outCluster.overflow = overflow;
+        outCluster.pad0 = 0u;
+        outCluster.pad1 = 0u;
+        uint clusterId = (cid.z * clusterUBO.gridY + cid.y) * clusterUBO.gridX + cid.x;
+        clusters[clusterId] = outCluster;
+
+        if (overflow > 0u) {
+            atomicAdd(sWgOverflows, overflow);
+        }
+        if (count > 0u) {
+            atomicMax(sWgMaxCount, count);
+        }
+    }
+
+    barrier();
+    if (localIdx == 0u) {
+        if (sWgOverflows > 0u) {
+            atomicAdd(stats.clusterOverflows, sWgOverflows);
+        }
+        if (sWgMaxCount > 0u) {
+            atomicMax(stats.maxClusterCount, sWgMaxCount);
+        }
+    }
+}

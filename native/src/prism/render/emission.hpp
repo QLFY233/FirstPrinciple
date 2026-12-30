@@ -28,6 +28,9 @@ struct LightInfo {
 
     uint32_t textureID;
     uint64_t stableID;
+    // Hybrid-only source classification carried from Java PBRVertexWriter.pointLight() via unused v0.norm.y
+    // (0=Generic, 1=BurningEntity, 2=DroppedItemProxy, 3=ArmedEntityHeld, 4=SelfLitEntity). Ignored by PT/Flux.
+    uint8_t hybridSourceTag = 0u;
 };
 
 // One emissive cell of a texture as Java uploads it (EmissionTiles.java): its texture rectangle, its mean emission

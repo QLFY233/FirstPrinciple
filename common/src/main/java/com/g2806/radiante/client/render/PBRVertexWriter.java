@@ -61,6 +61,13 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
     /** An additive layer: only its coloured texels are surface; see util/alpha_mode.glsl. */
     public static final int ALPHA_MODE_ADDITIVE = 11;
 
+    /** Source tags for Hybrid local lighting, carried in point-light v0.norm.y (matches hybrid_core::HybridLightSourceTag). */
+    public static final int POINT_LIGHT_TAG_GENERIC = 0;
+    public static final int POINT_LIGHT_TAG_BURNING_ENTITY = 1;
+    public static final int POINT_LIGHT_TAG_DROPPED_ITEM_PROXY = 2;
+    public static final int POINT_LIGHT_TAG_ARMED_ENTITY_HELD = 3;
+    public static final int POINT_LIGHT_TAG_SELF_LIT_ENTITY = 4;
+
     private static final int OFF_POS = 0;
     private static final int OFF_USE_NORM = 12;
     private static final int OFF_NORM = 16;
@@ -161,6 +168,8 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
     private int colorTint = 0xFFFFFF;
     private float uOffset;
     private float vOffset;
+    private int pointLightSourceTag = POINT_LIGHT_TAG_GENERIC;
+    private boolean hasPointLight;
 
     public PBRVertexWriter(int initialVertices) {
         this.capacity = Math.max(4, initialVertices) * (long) STRIDE;
@@ -587,14 +596,40 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
         return this;
     }
 
+    /** Current default source tag written into pointLight() markers (Hybrid-only; ignored by PT/Flux). */
+    public int pointLightSourceTag() {
+        return this.pointLightSourceTag;
+    }
+
+    /** Sets the default source tag for subsequent pointLight() calls until changed or reset(). */
+    public PBRVertexWriter pointLightSourceTag(int sourceTag) {
+        this.pointLightSourceTag = sourceTag;
+        return this;
+    }
+
+    /** True when at least one pointLight() marker has been written since the last reset(). */
+    public boolean hasPointLight() {
+        return this.hasPointLight;
+    }
+
     /**
      * The marker of a light Bedrock RTX adds at a small light block (BedrockPointLights): four corners at its centre,
      * so it is never hit, flagged so the native side turns it into a light of the section's list. The colour is the
      * light's, its strength rides in the albedo emission and its radius in the normal's x.
      */
     public void pointLight(float x, float y, float z, int r, int g, int b, float strength, float radius) {
+        pointLight(x, y, z, r, g, b, strength, radius, this.pointLightSourceTag);
+    }
+
+    /**
+     * Point light marker with an explicit Hybrid source tag carried in the otherwise-unused normal.y component
+     * (native emission.cpp extracts it into LightInfo::hybridSourceTag while keeping LightInfo::normal.y == 0).
+     */
+    public void pointLight(float x, float y, float z, int r, int g, int b, float strength, float radius,
+        int sourceTag) {
         finishQuadIfComplete();
         ensureCapacity((long) (this.vertexCount + 4) * STRIDE);
+        this.hasPointLight = true;
         for (int i = 0; i < 4; i++) {
             long v = this.address + (long) this.vertexCount * STRIDE;
             this.vertexCount++;
@@ -605,6 +640,7 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
             MemoryUtil.memPutFloat(v + OFF_POS + 8, z);
             MemoryUtil.memPutInt(v + OFF_USE_NORM, 1);
             MemoryUtil.memPutFloat(v + OFF_NORM, radius);
+            MemoryUtil.memPutFloat(v + OFF_NORM + 4, (float) sourceTag);
             MemoryUtil.memPutInt(v + OFF_USE_COLOR, 1);
             MemoryUtil.memPutFloat(v + OFF_COLOR, r / 255.0f);
             MemoryUtil.memPutFloat(v + OFF_COLOR + 4, g / 255.0f);
@@ -674,6 +710,8 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
         this.emissionTint = -1;
         this.layerOffset = 0.0f;
         this.layerExpandEdges = false;
+        this.pointLightSourceTag = POINT_LIGHT_TAG_GENERIC;
+        this.hasPointLight = false;
         this.vertexCount = 0;
         this.finishedUpTo = 0;
         this.current = -1L;

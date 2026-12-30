@@ -240,6 +240,8 @@ public final class EntityBlockEntities {
     /** How near the camera a mob out of view is kept, and how many are kept a frame at most. */
     private static final double NEAR_OUT_OF_VIEW = 20.0;
     private static final int NEAR_OUT_OF_VIEW_BUDGET = 48;
+    /** Maximum out-of-view keep radius for glowing dropped ItemEntities in Hybrid. */
+    private static final double HYBRID_OUT_OF_VIEW_ITEM_REACH = 24.0;
     private static long nearFrame = Long.MIN_VALUE;
     private static int nearKept;
 
@@ -301,6 +303,23 @@ public final class EntityBlockEntities {
             || entity instanceof net.minecraft.world.entity.boss.wither.WitherBoss
             || entity instanceof net.minecraft.world.entity.projectile.hurtingprojectile.WitherSkull) {
             return false;
+        }
+        if (com.g2806.radiante.client.pipeline.Pipeline.usesHybrid()) {
+            // Burning entities stay lit behind the camera even when standing in high vanilla block light.
+            if (entity.displayFireAnimation()) {
+                return true;
+            }
+            if (entity instanceof net.minecraft.world.entity.item.ItemEntity item) {
+                double itemReach = Math.min(reach, HYBRID_OUT_OF_VIEW_ITEM_REACH);
+                return entity.distanceToSqr(cameraX, cameraY, cameraZ) <= itemReach * itemReach
+                    && EntityManager.isGlowingItemStack(item.getItem());
+            }
+            if (entity instanceof net.minecraft.world.entity.LivingEntity living
+                && (minecraft.player == null || entity.getId() != minecraft.player.getId())
+                && (EntityManager.isHeldItemLit(living, living.getMainHandItem())
+                    || EntityManager.isHeldItemLit(living, living.getOffhandItem()))) {
+                return true;
+            }
         }
         // The same test as selfLitEmission, on the entity: its renderer reports more block light than is there.
         int ownBlockLight = net.minecraft.util.LightCoordsUtil.block(

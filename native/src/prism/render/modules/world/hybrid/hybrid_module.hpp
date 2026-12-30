@@ -2,6 +2,7 @@
 
 #include "common/shared.hpp"
 #include "hybrid_core/frame_contract.hpp"
+#include "hybrid_core/local_light_contract.hpp"
 #include "prism/all_extern.hpp"
 #include "prism/gpu/gpu.hpp"
 #include "prism/render/modules/world/world_module.hpp"
@@ -12,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 class Framework;
@@ -88,7 +90,15 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         std::shared_ptr<gpu::HostVisibleBuffer> entityDrawBuffer;
         size_t entityDrawCapacity = 0;
         std::shared_ptr<gpu::HostVisibleBuffer> lightingUbo;
+        // Clustered local-lighting buffers (M4a-1).
+        std::shared_ptr<gpu::HostVisibleBuffer> localLightsBuffer;
+        std::shared_ptr<gpu::DeviceLocalBuffer> clusterGridBuffer;
+        uint32_t clusterGridCapacity = 0u;
+        std::shared_ptr<gpu::HostVisibleBuffer> clusterUboBuffer;
+        std::shared_ptr<gpu::HostVisibleBuffer> localStatsBuffer;
+        bool localStatsPendingReadback = false;
         std::shared_ptr<gpu::DescriptorTable> gbufferTable;
+        std::shared_ptr<gpu::DescriptorTable> clusterTable;
         std::shared_ptr<gpu::DescriptorTable> lightingTable;
         std::shared_ptr<gpu::DescriptorTable> transparentTable;
         std::shared_ptr<gpu::DescriptorTable> compositeTable;
@@ -142,6 +152,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::atomic<float> caveAmbientBrightness_{1.0f};
     std::atomic<float> waterEffectStrength_{1.0f};
     std::atomic<uint32_t> debugView_{static_cast<uint32_t>(hybrid_core::HybridDebugView::Off)};
+    std::atomic<uint32_t> maxLocalRaysPerPx_{hybrid_core::kHybridDefaultMaxLocalRaysPerPx};
 
     glm::mat4 prevRasterViewProj_{1.0f};
     glm::mat4 prevHandRasterViewProj_{1.0f};
@@ -166,6 +177,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::shared_ptr<gpu::GraphicsPipeline> entityGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> handGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> transparentPipeline_;
+    std::shared_ptr<gpu::ComputePipeline> lightClusterPipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
     std::shared_ptr<gpu::ComputePipeline> transparentCompositePipeline_;
 
@@ -176,6 +188,14 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::vector<EntityDrawRecord> entityDrawsCpu_;
     std::vector<EntityDrawCmd> worldEntityCmds_;
     std::vector<EntityDrawCmd> handEntityCmds_;
+
+    // Local-light assembly, hysteresis & async readback diagnostics state.
+    uint32_t localLightSceneVersion_ = 0u;
+    uint64_t lastChunksGeneration_ = ~0ull;
+    std::unordered_set<uint64_t> prevActiveLightIds_;
+    std::vector<hybrid_core::HybridLocalLight> activeLocalLightsCpu_;
+    uint64_t localLightStatsFrameCounter_ = 0u;
+    hybrid_core::HybridLocalLightStats lastReadbackStats_{};
 
     std::vector<Frame> frames_;
     std::vector<std::shared_ptr<WorldModuleContext>> contexts_;

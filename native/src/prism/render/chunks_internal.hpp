@@ -54,8 +54,8 @@ inline void retireDrawn(Chunk1 &slot) {
     retireWithFrames(std::move(slot.blas), std::move(slot.geometryGroupNames), std::move(slot.indexBufferAddresses),
                      std::move(slot.positionBufferAddresses), std::move(slot.materialBufferAddresses),
                      std::move(slot.geometryBuffer), std::move(slot.geometryMeta), std::move(slot.lightBuffer),
-                     std::move(slot.windBuild), std::move(slot.windRegions), std::move(slot.micromap),
-                     std::move(slot.micromapInputs));
+                     std::move(slot.hybridLights), std::move(slot.windBuild), std::move(slot.windRegions),
+                     std::move(slot.micromap), std::move(slot.micromapInputs));
 }
 
 // How urgently a queued section is built: the nearer the camera the sooner, but a slot that just took a build waits a
@@ -140,6 +140,7 @@ struct ChunkBuildData {
 
     std::shared_ptr<gpu::DeviceLocalBuffer> lightBuffer;
     uint32_t lightCount = 0;
+    std::vector<HybridChunkLight> hybridLights;
 
     std::shared_ptr<gpu::BlasBuild> blasBuild;
     std::shared_ptr<gpu::BLAS> blas;

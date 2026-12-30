@@ -102,6 +102,8 @@ public final class ChunkManager {
     static volatile boolean seamlessPanes;
     /** Hybrid-only interior culling for adjacent leaves, glass blocks and glass panes. */
     static volatile boolean hybridAdjacentCull;
+    /** Whether block point lights and Bedrock MER glow are active (PipelineSettings.castsBedrockGlow). */
+    static volatile boolean bedrockGlow;
     /**
      * Newest build handed out for each section. A synchronous rebuild can overtake an older one still running in
      * the background, and the older one must not land on top of it afterwards.
@@ -352,6 +354,11 @@ public final class ChunkManager {
             hybridAdjacentCull = hybridCull;
             forceAllDirty = true;
         }
+        boolean bedrockGlowOn = com.g2806.radiante.client.pipeline.PipelineSettings.castsBedrockGlow();
+        if (bedrockGlowOn != bedrockGlow) {
+            bedrockGlow = bedrockGlowOn;
+            forceAllDirty = true;
+        }
         // Frost on glass is meshed (GlassFrost): whether it is on, and which glass Seamless Glass joins, change what
         // every glass block's section holds.
         boolean frost = Options.snowAccumulation;
@@ -594,7 +601,7 @@ public final class ChunkManager {
         boolean windOn = wind;
         boolean hybridCull = hybridAdjacentCull;
         // The lights Bedrock RTX adds at torches, lanterns and end rods, where blocks cast their glow as it does.
-        boolean pointLights = com.g2806.radiante.client.pipeline.PipelineSettings.castsBedrockGlow();
+        boolean pointLights = bedrockGlow;
         net.minecraft.world.level.CardinalLighting cardinal = region.cardinalLighting();
         BlockQuadOutput quadOutput = (x, y, z, quad, instance) -> {
             if (scratch.dropInwardFaces && facesInward(quad)) {

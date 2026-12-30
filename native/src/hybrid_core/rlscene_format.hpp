@@ -41,6 +41,28 @@ inline constexpr uint32_t kAlphaModeOpaque = 0u;
 inline constexpr uint32_t kAlphaModeCutout = 1u;
 inline constexpr uint32_t kAlphaModeTranslucent = 2u;
 
+// Pure-numeric local light contract mirror constants (must match local_light_contract.hpp).
+inline constexpr uint32_t kLightKindBlockFace = 0u;
+inline constexpr uint32_t kLightKindBlockPoint = 1u;
+inline constexpr uint32_t kLightKindHeldMain = 2u;
+inline constexpr uint32_t kLightKindHeldOff = 3u;
+inline constexpr uint32_t kLightKindMovingEntity = 4u;
+inline constexpr uint32_t kLightKindDroppedItem = 5u;
+inline constexpr uint32_t kLightKindLavaMerged = 6u;
+inline constexpr uint32_t kLightKindMax = 6u;
+
+inline constexpr uint32_t kLightFalloffFlame = 0u;
+inline constexpr uint32_t kLightFalloffInvSq = 1u;
+inline constexpr uint32_t kLightFalloffAreaFace = 2u;
+inline constexpr uint32_t kLightFalloffBeam = 3u;
+inline constexpr uint32_t kLightFalloffMax = 3u;
+
+inline constexpr uint32_t kLightFlagHeldPriority = 1u << 4u;
+inline constexpr uint32_t kLightFlagPrevSelected = 1u << 5u;
+inline constexpr uint32_t kLightFlagOneSidedFace = 1u << 6u;
+inline constexpr uint32_t kLightFlagSkipPlayerShadow = 1u << 7u;
+inline constexpr uint32_t kLightFlagsAllowedMask = 0xF0u;
+
 // Safety caps for scene validation and capture.
 inline constexpr uint64_t kMaxSingleBufferBytes = 512ull * 1024ull * 1024ull; // 512 MiB
 inline constexpr uint64_t kMaxTotalSceneBytes = 2ull * 1024ull * 1024ull * 1024ull; // 2 GiB

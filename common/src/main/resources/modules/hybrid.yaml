@@ -33,6 +33,6 @@ attributeConfigs:
     value: "1.0"
     runtime: true
   - name: "render_pipeline.module.hybrid.attribute.debug_view"
-    type: "enum:off-albedo-normal-depth-sun_vis-motion-material_id"
+    type: "enum:off-albedo-normal-depth-sun_vis-motion-material_id-local_light-cluster_density"
     value: "off"
     runtime: true

@@ -256,6 +256,42 @@ public class EntityCollector implements SubmitNodeCollector {
     }
 
     /**
+     * Appends a Hybrid-tagged point light marker in entity-local space, keeping surface writers' emission tint and
+     * default point-light tag intact.
+     */
+    public void appendEntityPointLight(float x, float y, float z, int r, int g, int b, float strength, float radius,
+        int sourceTag, long emissionTint) {
+        flushDeferredModels();
+        PBRVertexWriter writer = this.writer(RenderTypes.entityCutout(TextureAtlas.LOCATION_BLOCKS));
+        long prevTint = writer.emissionTint();
+        if (emissionTint >= 0L) {
+            writer.emissionTint(emissionTint);
+        }
+        try {
+            writer.pointLight(x, y, z, r, g, b, strength, radius, sourceTag);
+        } finally {
+            writer.emissionTint(prevTint);
+        }
+    }
+
+    /** Appends a Hybrid-tagged point light marker in entity-local space with no custom emission tint override. */
+    public void appendEntityPointLight(float x, float y, float z, int r, int g, int b, float strength, float radius,
+        int sourceTag) {
+        appendEntityPointLight(x, y, z, r, g, b, strength, radius, sourceTag, -1L);
+    }
+
+    /** True when any non-hidden writer for the current entity already carries a point light marker. */
+    public boolean hasPointLights() {
+        flushDeferredModels();
+        for (PBRVertexWriter writer : this.writers.values()) {
+            if (writer.hasPointLight()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The player holds glass or a pane: its see-through layer is drawn as glass (seen through and tinted, as placed
      * glass is) instead of hit or missed at random by its alpha, which left a held pane full of noise.
      */
@@ -714,7 +750,14 @@ public class EntityCollector implements SubmitNodeCollector {
         }
         // Not from the copy the glowing effect's outline is drawn with.
         if (this.colorOverride == 0) {
-            BedrockPointLights.emitCrystal(pose.pose(), this.writer(renderType));
+            PBRVertexWriter writer = this.writer(renderType);
+            int prevTag = writer.pointLightSourceTag();
+            writer.pointLightSourceTag(PBRVertexWriter.POINT_LIGHT_TAG_SELF_LIT_ENTITY);
+            try {
+                BedrockPointLights.emitCrystal(pose.pose(), writer);
+            } finally {
+                writer.pointLightSourceTag(prevTag);
+            }
         }
         // Negative: seen, not cast.
         return -Glow.END_CRYSTAL * emissionScale();
@@ -1245,7 +1288,13 @@ public class EntityCollector implements SubmitNodeCollector {
         // The point lights cast the flames' light, so their texels are only seen.
         boolean pointLights = com.g2806.radiante.client.pipeline.PipelineSettings.castsBedrockGlow();
         if (pointLights) {
-            BedrockPointLights.emitBurning(poseStack.last().pose(), scale, renderState.boundingBoxHeight, writer);
+            int prevTag = writer.pointLightSourceTag();
+            writer.pointLightSourceTag(PBRVertexWriter.POINT_LIGHT_TAG_BURNING_ENTITY);
+            try {
+                BedrockPointLights.emitBurning(poseStack.last().pose(), scale, renderState.boundingBoxHeight, writer);
+            } finally {
+                writer.pointLightSourceTag(prevTag);
+            }
         }
 
         poseStack.pushPose();

@@ -381,6 +381,8 @@ void collectEmissiveQuadLights(const Emission &emission,
         if ((v0.alphaMode & gpu::Vertex::alphaModeHeldLightFlag) != 0u) continue;
 
         if ((v0.alphaMode & gpu::Vertex::alphaModePointLightFlag) != 0u) {
+            const float rawTag = std::isfinite(v0.norm.y) ? std::round(v0.norm.y) : 0.0f;
+            const uint8_t sourceTag = static_cast<uint8_t>(std::clamp(rawTag, 0.0f, 255.0f));
             lightInfos.push_back(LightInfo{
                 .p0 = v0.pos,
                 .p1 = v1.pos, // Where a lamp's beam goes, a block along it (norm.z 1); v0's place in the others.
@@ -392,6 +394,7 @@ void collectEmissiveQuadLights(const Emission &emission,
                 .kind = 2.0f,
                 .textureID = v0.textureID,
                 .stableID = quadLightStableId(ownerId, geometryIndex, quadIndex, 0u),
+                .hybridSourceTag = sourceTag,
             });
             continue;
         }

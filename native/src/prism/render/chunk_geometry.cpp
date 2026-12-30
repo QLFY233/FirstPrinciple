@@ -175,6 +175,363 @@ uint64_t placedLightId(const LightInfo &light, int64_t sectionId) {
     return id ^ (id >> 32u);
 }
 
+// ---- Hybrid chunk local-light proxy reduction (independent of PT/Flux lightBuffer)
+
+float hybridCpuLuma(const glm::vec3 &c) {
+    return glm::dot(glm::max(c, glm::vec3(0.0f)), glm::vec3(0.2126f, 0.7152f, 0.0722f));
+}
+
+// Matches upstream glow_colour.glsl vptEmissiveColour (VPT_EMISSIVE_DESATURATION = -0.3).
+glm::vec3 hybridEmissiveColor(const glm::vec3 &c) {
+    const float luma = hybridCpuLuma(c);
+    return glm::max(glm::mix(c, glm::vec3(luma), -0.3f), glm::vec3(0.0f));
+}
+
+int32_t floorDiv4(int32_t v) {
+    return (v >= 0) ? (v >> 2) : -(((-v) + 3) >> 2);
+}
+
+uint8_t quantizeFaceDir6(const glm::vec3 &n) {
+    const float ax = std::abs(n.x);
+    const float ay = std::abs(n.y);
+    const float az = std::abs(n.z);
+    if (ax >= ay && ax >= az) return (n.x >= 0.0f) ? 0u : 1u;
+    if (ay >= ax && ay >= az) return (n.y >= 0.0f) ? 2u : 3u;
+    return (n.z >= 0.0f) ? 4u : 5u;
+}
+
+glm::vec3 canonicalFaceNormal(uint8_t dir) {
+    switch (dir) {
+        case 0u: return glm::vec3(1.0f, 0.0f, 0.0f);
+        case 1u: return glm::vec3(-1.0f, 0.0f, 0.0f);
+        case 2u: return glm::vec3(0.0f, 1.0f, 0.0f);
+        case 3u: return glm::vec3(0.0f, -1.0f, 0.0f);
+        case 4u: return glm::vec3(0.0f, 0.0f, 1.0f);
+        case 5u: return glm::vec3(0.0f, 0.0f, -1.0f);
+        default: return glm::vec3(0.0f, 1.0f, 0.0f);
+    }
+}
+
+float computeProxyMaxRange(const glm::vec3 &baseRadiance,
+                           hybrid_core::HybridLocalLightFalloff falloff,
+                           float minRange,
+                           float maxRange) {
+    // Mirrors HybridModule's kHybridLocalLightGain = 2.8 so range culling aligns with runtime shading.
+    constexpr float kGain = 2.8f;
+    const float peak = std::max({baseRadiance.r, baseRadiance.g, baseRadiance.b}) * kGain;
+    if (falloff == hybrid_core::HybridLocalLightFalloff::Beam) {
+        return std::clamp(26.0f, minRange, maxRange);
+    }
+    if (falloff == hybrid_core::HybridLocalLightFalloff::Flame) {
+        return std::clamp(11.0f * std::pow(std::max(peak, 0.05f), 0.35f), minRange, maxRange);
+    }
+    return std::clamp(std::sqrt(std::max(peak, 0.05f) / 0.015f), minRange, maxRange);
+}
+
+struct LavaTileAccum {
+    int32_t tileX = 0;
+    int32_t wy = 0;
+    int32_t tileZ = 0;
+    glm::vec3 totalRadiance{0.0f};
+    glm::vec3 weightedLocalPos{0.0f};
+    float powerWeightSum = 0.0f;
+    uint32_t count = 0u;
+};
+
+struct FaceAccum {
+    glm::vec3 stdRadArea{0.0f};
+    glm::vec3 exactRadArea{0.0f};
+    float stdArea = 0.0f;
+    float totalArea = 0.0f;
+    glm::vec3 weightedPos{0.0f};
+    glm::vec3 weightedNormal{0.0f};
+    float weightSum = 0.0f;
+};
+
+struct BlockFacesAccum {
+    int32_t bx = 0;
+    int32_t by = 0;
+    int32_t bz = 0;
+    glm::vec3 bboxMin{1e9f};
+    glm::vec3 bboxMax{-1e9f};
+    std::array<FaceAccum, 6> faces{};
+};
+
+struct GridKey {
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t z = 0;
+    bool operator==(const GridKey &other) const noexcept = default;
+};
+
+struct GridKeyHash {
+    size_t operator()(const GridKey &k) const noexcept {
+        uint64_t h = hybrid_core::hybridFnv1a64Init();
+        h = hybrid_core::hybridFnv1a64Mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.x)));
+        h = hybrid_core::hybridFnv1a64Mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.y)));
+        h = hybrid_core::hybridFnv1a64Mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.z)));
+        return static_cast<size_t>(h);
+    }
+};
+
+void reduceHybridChunkLights(const std::vector<LightInfo> &lights,
+                             int32_t sectionX,
+                             int32_t sectionY,
+                             int32_t sectionZ,
+                             const std::array<uint64_t, 64> &pointLightBlocks,
+                             bool anyPointLight,
+                             std::vector<HybridChunkLight> &out) {
+    out.clear();
+    if (lights.empty()) return;
+
+    auto blockBitOf = [](const glm::vec3 &p) -> uint32_t {
+        const glm::ivec3 b = glm::ivec3(glm::floor(p));
+        return (static_cast<uint32_t>(b.x & 15) << 8u) | (static_cast<uint32_t>(b.y & 15) << 4u) |
+               static_cast<uint32_t>(b.z & 15);
+    };
+
+    std::unordered_map<GridKey, LavaTileAccum, GridKeyHash> lavaTiles;
+    std::unordered_map<GridKey, BlockFacesAccum, GridKeyHash> blockFaces;
+
+    for (const LightInfo &light : lights) {
+        if (light.area <= 1e-6f || std::max({light.radiance.r, light.radiance.g, light.radiance.b}) <= 1e-6f) {
+            continue;
+        }
+
+        if (light.kind >= 1.5f) {
+            // Point light (torch, lantern, candle, campfire, fire, end rod, beacon, light block, or lava top).
+            if (light.normal.y > 0.5f) {
+                // Lava top point light: merge into world-space 4x4 grid tile (wx >> 2, wy, wz >> 2).
+                const int32_t wx = sectionX + static_cast<int32_t>(std::floor(light.p0.x));
+                const int32_t wy = sectionY + static_cast<int32_t>(std::floor(light.p0.y - 0.2f));
+                const int32_t wz = sectionZ + static_cast<int32_t>(std::floor(light.p0.z));
+                const int32_t tx = floorDiv4(wx);
+                const int32_t tz = floorDiv4(wz);
+                const GridKey key{tx, wy, tz};
+                LavaTileAccum &tile = lavaTiles[key];
+                if (tile.count == 0u) {
+                    tile.tileX = tx;
+                    tile.wy = wy;
+                    tile.tileZ = tz;
+                }
+                const float power = std::max(hybridCpuLuma(light.radiance), 1e-5f);
+                tile.totalRadiance += glm::max(light.radiance, glm::vec3(0.0f));
+                tile.weightedLocalPos += light.p0 * power;
+                tile.powerWeightSum += power;
+                tile.count++;
+            } else {
+                // Non-lava point light: preserve 1:1 with zero kMaxCopies replication.
+                const int32_t wx = sectionX + static_cast<int32_t>(std::floor(light.p0.x));
+                const int32_t wy = sectionY + static_cast<int32_t>(std::floor(light.p0.y));
+                const int32_t wz = sectionZ + static_cast<int32_t>(std::floor(light.p0.z));
+                const glm::vec3 frac = light.p0 - glm::floor(light.p0);
+                const uint32_t subKey =
+                    (static_cast<uint32_t>(std::clamp(static_cast<int>(frac.x * 16.0f), 0, 15)) << 8u) |
+                    (static_cast<uint32_t>(std::clamp(static_cast<int>(frac.y * 16.0f), 0, 15)) << 4u) |
+                    static_cast<uint32_t>(std::clamp(static_cast<int>(frac.z * 16.0f), 0, 15));
+
+                const bool isBeam = light.normal.z > 0.5f;
+                glm::vec3 dir(0.0f);
+                float shapeParam = 0.0f;
+                auto falloff = hybrid_core::HybridLocalLightFalloff::Flame;
+                if (isBeam) {
+                    const glm::vec3 delta = light.p1 - light.p0;
+                    const float len = glm::length(delta);
+                    if (len > 1e-4f) {
+                        dir = delta / len;
+                        shapeParam = 14.0f;
+                        falloff = hybrid_core::HybridLocalLightFalloff::Beam;
+                    }
+                }
+                const glm::vec3 baseRad = glm::max(light.radiance, glm::vec3(0.0f));
+                const float emitRadius = (light.normal.x > 0.0f) ? std::clamp(light.normal.x, 0.03f, 0.45f) : 0.115f;
+
+                HybridChunkLight proxy{};
+                proxy.localPos = light.p0;
+                proxy.maxRange = computeProxyMaxRange(baseRad, falloff, 6.0f, isBeam ? 28.0f : 18.0f);
+                proxy.radiance = baseRad;
+                proxy.emitRadius = emitRadius;
+                proxy.dir = dir;
+                proxy.shapeParam = shapeParam;
+                proxy.worldBlockPos = glm::ivec3(wx, wy, wz);
+                proxy.faceDir = 6u;
+                proxy.stableId = hybrid_core::hybridBlockLightStableId(
+                    wx, wy, wz, static_cast<uint32_t>(hybrid_core::HybridLocalLightKind::BlockPointLight), subKey);
+                proxy.kind = hybrid_core::HybridLocalLightKind::BlockPointLight;
+                proxy.falloff = falloff;
+                proxy.flags = 0u;
+                out.push_back(proxy);
+            }
+            continue;
+        }
+
+        // Emissive block face triangle (kind == 0.0f or 1.0f).
+        const glm::vec3 centroid = (light.p0 + light.p1 + light.p2) / 3.0f;
+        if (anyPointLight) {
+            const uint32_t block = blockBitOf(centroid);
+            if ((pointLightBlocks[block >> 6u] >> (block & 63u)) & 1ull) continue;
+        }
+
+        const float nLen = glm::length(light.normal);
+        const glm::vec3 unitN = (nLen > 1e-6f) ? (light.normal / nLen) : glm::vec3(0.0f, 1.0f, 0.0f);
+        const uint8_t faceDir = quantizeFaceDir6(unitN);
+        // Step slightly inward along -normal so faces on +X/+Y/+Z integer boundaries stay inside their own block.
+        const glm::ivec3 localBlock = glm::ivec3(glm::floor(centroid - unitN * 0.01f));
+        const GridKey bKey{localBlock.x, localBlock.y, localBlock.z};
+
+        BlockFacesAccum &blk = blockFaces[bKey];
+        if (blk.bboxMin.x > 1e8f) {
+            blk.bx = localBlock.x;
+            blk.by = localBlock.y;
+            blk.bz = localBlock.z;
+        }
+        blk.bboxMin = glm::min(blk.bboxMin, glm::min(light.p0, glm::min(light.p1, light.p2)));
+        blk.bboxMax = glm::max(blk.bboxMax, glm::max(light.p0, glm::max(light.p1, light.p2)));
+
+        FaceAccum &face = blk.faces[faceDir];
+        const glm::vec3 rad = glm::max(light.radiance, glm::vec3(0.0f));
+        if (light.kind > 0.5f) {
+            face.exactRadArea += rad * light.area;
+        } else {
+            face.stdRadArea += rad * light.area;
+            face.stdArea += light.area;
+        }
+        face.totalArea += light.area;
+        const float w = std::max(hybridCpuLuma(rad) * light.area, 1e-7f);
+        face.weightedPos += centroid * w;
+        face.weightedNormal += unitN * w;
+        face.weightSum += w;
+    }
+
+    // Emit 4x4 merged lava proxies (power centroid + total power conserved).
+    for (const auto &[_, tile] : lavaTiles) {
+        if (tile.count == 0u || tile.powerWeightSum <= 1e-6f) continue;
+        const glm::vec3 localPos = tile.weightedLocalPos / tile.powerWeightSum;
+        const float rEmit = std::clamp(0.45f * std::sqrt(static_cast<float>(tile.count)), 0.15f, 1.4f);
+        HybridChunkLight proxy{};
+        proxy.localPos = localPos;
+        proxy.maxRange =
+            computeProxyMaxRange(tile.totalRadiance, hybrid_core::HybridLocalLightFalloff::InvSq, 8.0f, 24.0f);
+        proxy.radiance = tile.totalRadiance;
+        proxy.emitRadius = rEmit;
+        proxy.dir = glm::vec3(0.0f);
+        proxy.shapeParam = 0.0f;
+        proxy.worldBlockPos = glm::ivec3(tile.tileX * 4, tile.wy, tile.tileZ * 4);
+        proxy.faceDir = 2u;
+        proxy.stableId = hybrid_core::hybridBlockLightStableId(
+            tile.tileX * 4, tile.wy, tile.tileZ * 4,
+            static_cast<uint32_t>(hybrid_core::HybridLocalLightKind::LavaMergedProxy), 0u);
+        proxy.kind = hybrid_core::HybridLocalLightKind::LavaMergedProxy;
+        proxy.falloff = hybrid_core::HybridLocalLightFalloff::InvSq;
+        proxy.flags = 0u;
+        out.push_back(proxy);
+    }
+
+    // Emit block face proxies or merged omni cube proxies (>=4 glowing faces with small color difference).
+    for (const auto &[_, blk] : blockFaces) {
+        std::array<glm::vec3, 6> facePowers{};
+        std::array<bool, 6> faceActive{};
+        uint32_t activeCount = 0u;
+        glm::vec3 sumPower(0.0f);
+        glm::vec3 sumChroma(0.0f);
+
+        for (uint8_t d = 0u; d < 6u; ++d) {
+            const FaceAccum &f = blk.faces[d];
+            if (f.weightSum <= 1e-7f || f.totalArea <= 1e-6f) continue;
+            glm::vec3 power(0.0f);
+            if (f.stdArea > 1e-6f) {
+                const float boost = std::clamp(std::sqrt(0.5f / std::max(f.stdArea, 1e-4f)), 1.0f, 5.0f);
+                power += hybridEmissiveColor(f.stdRadArea) * (1.92f * boost);
+            }
+            if (std::max({f.exactRadArea.r, f.exactRadArea.g, f.exactRadArea.b}) > 1e-6f) {
+                power += hybridEmissiveColor(f.exactRadArea) * 5.0f;
+            }
+            const float luma = hybridCpuLuma(power);
+            if (luma <= 1e-6f) continue;
+            facePowers[d] = power;
+            faceActive[d] = true;
+            activeCount++;
+            sumPower += power;
+            sumChroma += power / luma;
+        }
+        if (activeCount == 0u) continue;
+
+        bool canMergeOmni = (activeCount >= 4u);
+        if (canMergeOmni) {
+            const glm::vec3 meanChroma = sumChroma / static_cast<float>(activeCount);
+            for (uint8_t d = 0u; d < 6u; ++d) {
+                if (!faceActive[d]) continue;
+                const float luma = std::max(hybridCpuLuma(facePowers[d]), 1e-5f);
+                const glm::vec3 chroma = facePowers[d] / luma;
+                if (glm::length(chroma - meanChroma) > 0.35f) {
+                    canMergeOmni = false;
+                    break;
+                }
+            }
+        }
+
+        const int32_t wx = sectionX + blk.bx;
+        const int32_t wy = sectionY + blk.by;
+        const int32_t wz = sectionZ + blk.bz;
+
+        if (canMergeOmni) {
+            const glm::vec3 extent = glm::max(blk.bboxMax - blk.bboxMin, glm::vec3(0.0f));
+            const float maxExtent = std::max({extent.x, extent.y, extent.z});
+            const bool isFullBlock = maxExtent >= 0.75f;
+            const glm::vec3 center =
+                isFullBlock ? glm::vec3(static_cast<float>(blk.bx) + 0.5f, static_cast<float>(blk.by) + 0.5f,
+                                        static_cast<float>(blk.bz) + 0.5f)
+                            : 0.5f * (blk.bboxMin + blk.bboxMax);
+            // Cauchy projected-area conservation: a unit cube projects ~1.43 faces on average toward any point.
+            const glm::vec3 omniRadiance = sumPower / std::max(static_cast<float>(activeCount) * 0.7f, 1.0f);
+            const float rEmit = isFullBlock ? 0.55f : std::clamp(0.5f * maxExtent, 0.12f, 0.45f);
+
+            HybridChunkLight proxy{};
+            proxy.localPos = center;
+            proxy.maxRange =
+                computeProxyMaxRange(omniRadiance, hybrid_core::HybridLocalLightFalloff::InvSq, 6.0f, 18.0f);
+            proxy.radiance = omniRadiance;
+            proxy.emitRadius = rEmit;
+            proxy.dir = glm::vec3(0.0f);
+            proxy.shapeParam = 0.0f;
+            proxy.worldBlockPos = glm::ivec3(wx, wy, wz);
+            proxy.faceDir = 6u;
+            proxy.stableId = hybrid_core::hybridBlockLightStableId(
+                wx, wy, wz, static_cast<uint32_t>(hybrid_core::HybridLocalLightKind::BlockFaceProxy), 6u);
+            proxy.kind = hybrid_core::HybridLocalLightKind::BlockFaceProxy;
+            proxy.falloff = hybrid_core::HybridLocalLightFalloff::InvSq;
+            proxy.flags = 0u;
+            out.push_back(proxy);
+        } else {
+            for (uint8_t d = 0u; d < 6u; ++d) {
+                if (!faceActive[d]) continue;
+                const FaceAccum &f = blk.faces[d];
+                const float nLen = glm::length(f.weightedNormal);
+                const glm::vec3 n = (nLen > 1e-6f) ? (f.weightedNormal / nLen) : canonicalFaceNormal(d);
+                const glm::vec3 pos = (f.weightedPos / f.weightSum) + n * 0.04f;
+                const float rEmit = std::clamp(0.35f * std::sqrt(std::max(f.totalArea, 0.01f)), 0.06f, 0.35f);
+
+                HybridChunkLight proxy{};
+                proxy.localPos = pos;
+                proxy.maxRange =
+                    computeProxyMaxRange(facePowers[d], hybrid_core::HybridLocalLightFalloff::AreaFace, 6.0f, 18.0f);
+                proxy.radiance = facePowers[d];
+                proxy.emitRadius = rEmit;
+                proxy.dir = n;
+                proxy.shapeParam = 0.0f;
+                proxy.worldBlockPos = glm::ivec3(wx, wy, wz);
+                proxy.faceDir = d;
+                proxy.stableId = hybrid_core::hybridBlockLightStableId(
+                    wx, wy, wz, static_cast<uint32_t>(hybrid_core::HybridLocalLightKind::BlockFaceProxy), d);
+                proxy.kind = hybrid_core::HybridLocalLightKind::BlockFaceProxy;
+                proxy.falloff = hybrid_core::HybridLocalLightFalloff::AreaFace;
+                proxy.flags = hybrid_core::kHybridLightFlagOneSidedFace;
+                out.push_back(proxy);
+            }
+        }
+    }
+}
+
 } // namespace
 
 void ChunkBuildData::buildLights(const Emission *emission,
@@ -182,6 +539,7 @@ void ChunkBuildData::buildLights(const Emission *emission,
                                  const std::shared_ptr<gpu::Device> &device) {
     lightBuffer = nullptr;
     lightCount = 0;
+    hybridLights.clear();
     if (!collectEmission || emission == nullptr) return;
 
     std::vector<LightInfo> lights;
@@ -209,6 +567,9 @@ void ChunkBuildData::buildLights(const Emission *emission,
         pointLightBlocks[block >> 6] |= 1ull << (block & 63u);
         anyPointLight = true;
     }
+
+    // Build reduced Hybrid local-light proxies BEFORE PT/Flux's kMaxCopies replication (lightBuffer stays untouched).
+    reduceHybridChunkLights(lights, x, y, z, pointLightBlocks, anyPointLight, hybridLights);
 
     std::vector<PackedLightData> packed;
     packed.reserve(lights.size());

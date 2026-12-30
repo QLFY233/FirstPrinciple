@@ -46,10 +46,25 @@ struct RlSectionData {
     std::vector<uint32_t> indices;
 };
 
+struct RlLocalLight {
+    uint64_t id = 0;
+    std::array<double, 3> position{0.0, 0.0, 0.0}; // world coords (double precision)
+    std::array<float, 3> color{1.0f, 1.0f, 1.0f};  // linear RGB luminous intensity
+    float range = 0.0f;
+    float radius = 0.1f;
+    bool hasDirection = false;
+    std::array<float, 3> direction{0.0f, 0.0f, 0.0f};
+    float shape = 0.0f;
+    uint32_t kind = rlscene_v1::kLightKindBlockPoint;
+    uint32_t falloff = rlscene_v1::kLightFalloffFlame;
+    uint32_t flags = 0u;
+    float priorityBias = 1.0f;
+};
+
 struct RlEvent {
     uint32_t frame = 0;
     uint32_t seq = 0;
-    std::string op; // "section.patch", "section.remove", "weather.set"
+    std::string op; // "section.patch", "section.remove", "weather.set", "light.upsert", "light.remove"
     std::string sectionId;
 
     // For "section.patch"
@@ -71,6 +86,11 @@ struct RlEvent {
     std::array<float, 3> sunDirection{0.51f, 0.56f, 0.65f};
     bool hasSkyType = false;
     uint32_t skyType = 0;
+
+    // For "light.upsert" / "light.remove"
+    bool hasLight = false;
+    RlLocalLight light{};
+    uint64_t lightId = 0;
 };
 
 struct RlWeatherState {
@@ -100,6 +120,7 @@ struct RlValidationReport {
     uint32_t bufferCount = 0;
     uint32_t textureCount = 0;
     uint32_t initialSectionCount = 0;
+    uint32_t initialLightCount = 0;
     uint32_t frameCount = 0;
     uint32_t eventCount = 0;
     uint64_t totalVerifiedBytes = 0;
@@ -114,13 +135,21 @@ struct RlScene {
     std::vector<RlBufferDesc> buffers;
     std::vector<RlTextureData> textures;
     std::vector<RlSectionData> initialSections;
+    std::vector<RlLocalLight> initialLights;
     std::vector<rlscene_v1::RlFrameRecord> frames;
     std::vector<RlEvent> events;
     uint64_t totalBytes = 0;
 };
 
+// Pure-numeric local light JSON serialization and strict validation helpers (no scene labels allowed).
+nlohmann::json toRlLocalLightJson(const RlLocalLight &light);
+bool parseRlLocalLightJson(const nlohmann::json &j,
+                           RlLocalLight &out,
+                           std::string &errorOut,
+                           bool allowEventEnvelopeKeys = false);
+
 // Strictly validates a `.rlscene` v1 directory (schema, paths, sizes, overflows, SHA-256,
-// vertex/index integrity, finite camera/frame records, monotonic events.jsonl).
+// vertex/index integrity, optional pure-numeric lights, finite camera/frame records, monotonic events.jsonl).
 bool validateRlScene(const std::string &sceneDir,
                      RlValidationReport &reportOut,
                      std::string &errorOut);
@@ -136,6 +165,14 @@ bool loadRlScene(const std::string &sceneDir,
 bool generateProceduralRlSceneFixture(const std::string &outDir,
                                       uint32_t numFrames,
                                       std::string &errorOut);
+
+// Generates a label-free, pure-numeric M4a local-light `.rlscene` v1 acceptance fixture (default 80 frames,
+// 1280x720) covering: (1) single-wall dual-room isolation, (2) first-frame light.upsert / move / wall open /
+// wall close / light.remove, (3) off-camera light entering cluster with shadow, and (4) 17-light same-cluster
+// overflow stress test with one high-priority light (priority_bias = 10000).
+bool generateM4aLocalLightFixture(const std::string &outDir,
+                                  uint32_t numFrames,
+                                  std::string &errorOut);
 
 nlohmann::json toJson(const RlValidationReport &report);
 

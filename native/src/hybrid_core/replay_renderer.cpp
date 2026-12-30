@@ -1,5 +1,6 @@
 #include "hybrid_core/replay_renderer.hpp"
 
+#include "hybrid_core/frame_contract.hpp"
 #include "hybrid_core/image_io.hpp"
 #include "hybrid_core/metrics.hpp"
 #include "hybrid_core/rlscene.hpp"
@@ -1223,7 +1224,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
         depthStencil.depthTestEnable = VK_TRUE;
         depthStencil.depthWriteEnable = VK_TRUE;
-        depthStencil.depthCompareOp = VK_COMPARE_OP_LESS;
+        depthStencil.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 
         VkPipelineColorBlendAttachmentState blendAttachments[3]{};
         for (int i = 0; i < 3; ++i) {
@@ -1671,6 +1672,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         glm::mat4 projMat(1.0f);
         std::memcpy(&viewMat[0][0], frameRec.cameraViewMat, 16u * sizeof(float));
         std::memcpy(&projMat[0][0], frameRec.cameraProjMat, 16u * sizeof(float));
+        // .rlscene v1 stores canonical forward-Z [0, 1] projections on disk; convert to reverse-Z [1, 0] at render time.
+        projMat = normalizeVulkanReverseZProj(projMat);
         if ((config.widthOverride > 0u || config.heightOverride > 0u) && frameRec.width > 0u && frameRec.height > 0u) {
             const float origAspect = static_cast<float>(frameRec.width) / static_cast<float>(frameRec.height);
             const float newAspect = static_cast<float>(renderW) / static_cast<float>(renderH);
@@ -1829,7 +1832,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         // Pass 2: Raster Primary Visibility -> G-buffer across all active sections.
         VkClearValue clearValues[4]{};
         clearValues[2].color.uint32[0] = 0u;
-        clearValues[3].depthStencil.depth = 1.0f;
+        clearValues[3].depthStencil.depth = 0.0f;
         clearValues[3].depthStencil.stencil = 0u;
 
         VkRenderPassBeginInfo rpBegin{};

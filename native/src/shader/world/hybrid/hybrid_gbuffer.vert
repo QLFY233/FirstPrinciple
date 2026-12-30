@@ -15,7 +15,7 @@ layout(std430, buffer_reference, buffer_reference_align = 8) readonly buffer Pos
 };
 
 layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
-    mat4 rasterViewProj; // Vulkan forward-Z view-projection (jittered when use_jitter == true)
+    mat4 rasterViewProj; // Vulkan reverse-Z [1, 0] view-projection (jittered when use_jitter == true)
     mat4 rasterView;     // undoRadianteViewFlip(cameraEffectedViewMat)
     uint width;
     uint height;

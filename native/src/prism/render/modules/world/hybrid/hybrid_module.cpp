@@ -474,7 +474,7 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .defineDepthStencilState({
                 .depthTestEnable = VK_TRUE,
                 .depthWriteEnable = VK_TRUE,
-                .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+                .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL,
             })
             .beginColorBlendAttachmentState()
             .defineDefaultColorBlendAttachmentState()
@@ -529,20 +529,20 @@ void HybridModule::render(HybridModuleContext &context) {
                            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
 
-    // 2. Build Vulkan forward-Z camera matrices and upload Hybrid per-frame UBOs.
+    // 2. Build Vulkan reverse-Z [1, 0] camera matrices and upload Hybrid per-frame UBOs.
     // Radiante's in-game image2D convention (matching world.rgen, Flux phoneCameraRay, FSR3, PostRender,
     // and Minecraft's framebuffer display) places pixel.y = 0 at the bottom of the screen. Negating row 1
     // of the top-down Vulkan projection aligns HybridModule 1:1 with in-game Radiante while RenderLab keeps
     // top-down PNG orientation.
     const bool useJitter = useJitter_.load(std::memory_order_relaxed);
     const glm::mat4 rasterView = hybrid_core::undoRadianteViewFlip(worldUbo.cameraEffectedViewMat);
-    const glm::mat4 forwardProj =
-        hybrid_core::flipProjectionY(hybrid_core::normalizeVulkanForwardZProj(worldUbo.cameraProjMat));
+    const glm::mat4 reverseZProj =
+        hybrid_core::flipProjectionY(hybrid_core::normalizeVulkanReverseZProj(worldUbo.cameraProjMat));
     const glm::vec2 appliedJitter = useJitter ? worldUbo.cameraJitter : glm::vec2(0.0f);
     const glm::mat4 jitteredProj =
-        hybrid_core::applyVulkanPixelJitter(forwardProj, appliedJitter, width_, height_);
+        hybrid_core::applyVulkanPixelJitter(reverseZProj, appliedJitter, width_, height_);
     const glm::mat4 rasterViewProj = jitteredProj * rasterView;
-    const glm::mat4 unjitteredViewProj = forwardProj * rasterView;
+    const glm::mat4 unjitteredViewProj = reverseZProj * rasterView;
     const glm::mat4 rasterViewProjInv = glm::inverse(rasterViewProj);
 
     const glm::dvec3 cameraPos(worldUbo.cameraPos.x, worldUbo.cameraPos.y, worldUbo.cameraPos.z);
@@ -588,7 +588,7 @@ void HybridModule::render(HybridModuleContext &context) {
     VkClearValue clearMatId{};
     clearMatId.color.uint32[0] = 0u;
     VkClearValue clearDepth{};
-    clearDepth.depthStencil = {1.0f, 0u};
+    clearDepth.depthStencil = {0.0f, 0u};
 
     cmd->beginRenderPass({
         .renderPass = gbufferRenderPass_,

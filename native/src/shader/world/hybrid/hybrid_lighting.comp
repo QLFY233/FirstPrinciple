@@ -34,8 +34,8 @@ layout(std140, set = 0, binding = 12) uniform SkyUniformBuffer {
     SkyUBO skyUBO;
 };
 layout(std140, set = 0, binding = 13) uniform HybridLightingUBO {
-    mat4 rasterViewProjInv;  // inverse of jittered rasterViewProj used by G-buffer
-    mat4 prevRasterViewProj; // unjittered previous-frame P_fwd_prev * V_mc_prev
+    mat4 rasterViewProjInv;  // inverse of jittered reverse-Z rasterViewProj used by G-buffer
+    mat4 prevRasterViewProj; // unjittered previous-frame P_revZ_prev * V_mc_prev
     mat4 rasterView;         // undoRadianteViewFlip(worldUBO.cameraEffectedViewMat)
     vec4 cameraDelta;        // xyz = vec3(currCameraPos - lastCameraPos), w = 0
     vec4 jitterAndBias;      // xy = applied jitter in pixels, z = shadowBias, w = maxRayDist
@@ -77,9 +77,10 @@ void main() {
     float sLen = length(skyUBO.sunDirection);
     vec3 sunDir = (sLen > 1e-6) ? (skyUBO.sunDirection / sLen) : vec3(0.0, 1.0, 0.0);
 
-    if (matId == 0u || depth >= 1.0) {
-        // Sky pixel: reconstruct world ray direction robustly (safe for finite or infinite far planes).
-        vec4 nearH = hybridUBO.rasterViewProjInv * vec4(ndcXY, 0.0, 1.0);
+    if (matId == 0u || depth <= 0.0) {
+        // Sky pixel: reconstruct world ray direction from reverse-Z near (1.0) toward mid (0.5)
+        // so both finite and infinite far planes avoid w == 0 at ndcZ == 0.0.
+        vec4 nearH = hybridUBO.rasterViewProjInv * vec4(ndcXY, 1.0, 1.0);
         vec4 midH = hybridUBO.rasterViewProjInv * vec4(ndcXY, 0.5, 1.0);
         vec3 nearPos = (abs(nearH.w) > 1e-6) ? (nearH.xyz / nearH.w) : vec3(0.0);
         vec3 midPos = (abs(midH.w) > 1e-6) ? (midH.xyz / midH.w) : vec3(0.0, 1.0, 0.0);
@@ -109,7 +110,7 @@ void main() {
         return;
     }
 
-    // Reconstruct camera-relative world position from Vulkan [0, 1] forward-Z depth.
+    // Reconstruct camera-relative world position from Vulkan [1, 0] reverse-Z depth.
     vec4 camRelH = hybridUBO.rasterViewProjInv * vec4(ndcXY, depth, 1.0);
     vec3 camRelPos = (abs(camRelH.w) > 1e-6) ? (camRelH.xyz / camRelH.w) : vec3(0.0);
 
@@ -140,8 +141,8 @@ void main() {
     float sunVis = sunActive ? 1.0 : 0.0;
 
     if (sunActive && hybridUBO.sunShadowMode == HYBRID_SUN_SHADOW_RAY_QUERY && hybridUBO.hasTlas != 0u) {
-        // Distance-adaptive geometric-normal + view-ray pullback bias prevents both shadow acne at
-        // far forward-Z depth and concave 90-degree corner leaks on 1-block-thick walls.
+        // Distance-adaptive geometric-normal + view-ray pullback bias prevents shadow acne and
+        // concave 90-degree corner leaks on 1-block-thick walls (kept unchanged during M3a Reverse-Z A/B).
         float dist = length(camRelPos);
         vec3 V = -camRelPos / max(dist, 1e-6);
         float baseBias = max(hybridUBO.jitterAndBias.z, 1e-4);

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -271,6 +272,12 @@ void testProceduralScenesAndCameraRoundTrip() {
         CHECK(std::fabs(ndc.x) < 1e-6f);
         CHECK(std::fabs(ndc.y) < 1e-6f);
         CHECK(std::fabs(ndc.z - scene.analyticalCenterDepthNdc) < 1e-5f);
+        // Reverse-Z ordering: near -> 1.0, far -> 0.0, closer surface has strictly larger NDC depth.
+        CHECK(std::fabs(hybrid_core::analyticalDepthNdc(scene.camera.nearPlane, scene.camera.nearPlane, scene.camera.farPlane) - 1.0f) < 1e-6f);
+        CHECK(std::fabs(hybrid_core::analyticalDepthNdc(scene.camera.farPlane, scene.camera.nearPlane, scene.camera.farPlane) - 0.0f) < 1e-6f);
+        const float zCloser = hybrid_core::analyticalDepthNdc(1.0f, scene.camera.nearPlane, scene.camera.farPlane);
+        const float zFarther = hybrid_core::analyticalDepthNdc(10.0f, scene.camera.nearPlane, scene.camera.farPlane);
+        CHECK(zCloser > zFarther && zFarther > 0.0f && zCloser < 1.0f);
 
         const glm::vec4 recoveredH = mats.invViewProj * glm::vec4(ndc, 1.0f);
         const glm::vec3 recovered = glm::vec3(recoveredH) / recoveredH.w;
@@ -856,9 +863,78 @@ void testFrameContractHelpers() {
         const glm::vec4 pJit = jit * glm::vec4(0.0f, 0.0f, -10.0f, 1.0f);
         CHECK(std::fabs((pJit.x / pJit.w) - (pUnjit.x / pUnjit.w) - (-0.0005f)) < 1e-6f);
         CHECK(std::fabs((pJit.y / pJit.w) - (pUnjit.y / pUnjit.w) - (+0.002f)) < 1e-6f);
+
+        // 3b. normalizeVulkanReverseZProj restores near->1, far->0 from both MC 26.4 glToVulkan*mcRevZ
+        //     and canonical .rlscene v1 forward-Z projections, and is idempotent on finite & infinite reverse-Z.
+        const glm::mat4 revFromMc = hybrid_core::normalizeVulkanReverseZProj(mcProj);
+        const glm::mat4 revFromFwd = hybrid_core::normalizeVulkanReverseZProj(fwd);
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                CHECK(std::fabs(revFromMc[c][r] - revFromFwd[c][r]) < 1e-5f);
+            }
+        }
+        const glm::vec4 rcNear = revFromMc * glm::vec4(0.0f, 0.0f, -2.0f, 1.0f);
+        const glm::vec4 rcFar = revFromMc * glm::vec4(0.0f, 0.0f, -50.0f, 1.0f);
+        const float rzNear = rcNear.z / rcNear.w;
+        const float rzFar = rcFar.z / rcFar.w;
+        CHECK(rcNear.w > 0.0f && rcFar.w > 0.0f);
+        CHECK(rzNear < 1.0f && rzNear > rzFar && rzFar > 0.0f);
+        CHECK(std::fabs(rzNear - (1.0f - zNear)) < 1e-5f);
+        CHECK(std::fabs(rzFar - (1.0f - zFar)) < 1e-5f);
+
+        // Idempotent on finite reverse-Z.
+        const glm::mat4 revIdem = hybrid_core::normalizeVulkanReverseZProj(revFromMc);
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                CHECK(std::fabs(revIdem[c][r] - revFromMc[c][r]) < 1e-6f);
+            }
+        }
+
+        // Infinite-far reverse-Z (P[2][2] == 0, P[3][2] == near, P[2][3] == -1): idempotent & sky ray unprojects forward.
+        glm::mat4 infRev(0.0f);
+        infRev[0][0] = 0.8033332f;
+        infRev[1][1] = -1.428148f;
+        infRev[2][2] = 0.0f;
+        infRev[2][3] = -1.0f;
+        infRev[3][2] = 0.05f;
+        const glm::mat4 infRevIdem = hybrid_core::normalizeVulkanReverseZProj(infRev);
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                CHECK(std::fabs(infRevIdem[c][r] - infRev[c][r]) < 1e-6f);
+            }
+        }
+
+        // Infinite-far reverse-Z after Buffers's glToVulkan (z' = 0.5*z + 0.5*w -> P[2][2] = -0.5, P[3][2] = 0.5*near)
+        // must round-trip directly back to infRev.
+        glm::mat4 glToVkInfRev = infRev;
+        glToVkInfRev[2][2] = -0.5f;
+        glToVkInfRev[3][2] = 0.025f;
+        const glm::mat4 infRevRestored = hybrid_core::normalizeVulkanReverseZProj(glToVkInfRev);
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                CHECK(std::fabs(infRevRestored[c][r] - infRev[c][r]) < 1e-6f);
+            }
+        }
+
+        // Sky ray reconstruction from ndcZ = 1.0 (near) to ndcZ = 0.5 (mid) points forward (-Z) for both finite & infinite reverse-Z.
+        for (const glm::mat4 &p : {revFromMc, hybrid_core::flipProjectionY(revFromMc), infRev}) {
+            const glm::mat4 invP = glm::inverse(p);
+            const glm::vec4 nearH = invP * glm::vec4(0.0f, 0.0f, 1.0f, 1.0f);
+            const glm::vec4 midH = invP * glm::vec4(0.0f, 0.0f, 0.5f, 1.0f);
+            CHECK(std::fabs(nearH.w) > 1e-6f && std::fabs(midH.w) > 1e-6f);
+            const glm::vec3 dir = glm::normalize(glm::vec3(midH) / midH.w - glm::vec3(nearH) / nearH.w);
+            CHECK(std::fabs(dir.x) < 1e-5f && std::fabs(dir.y) < 1e-5f && std::fabs(dir.z - (-1.0f)) < 1e-5f);
+        }
+
+        // flipProjectionY & jitter preserve reverse-Z NDC depth.
+        const glm::mat4 revFlipJit =
+            hybrid_core::applyVulkanPixelJitter(hybrid_core::flipProjectionY(revFromMc), glm::vec2(0.25f, -0.5f), 1000u, 500u);
+        const glm::vec4 rBase = revFromMc * glm::vec4(1.0f, 2.0f, -10.0f, 1.0f);
+        const glm::vec4 rMod = revFlipJit * glm::vec4(1.0f, 2.0f, -10.0f, 1.0f);
+        CHECK(std::fabs((rMod.z / rMod.w) - (rBase.z / rBase.w)) < 1e-6f);
     }
 
-    // 4. HybridFrustum Gribb-Hartmann extraction & AABB culling in Vulkan [0, 1] clip space.
+    // 4. HybridFrustum Gribb-Hartmann extraction & AABB culling in Vulkan [1, 0] reverse-Z clip space.
     {
         hybrid_core::HybridCamera cam{};
         cam.eye = glm::vec3(0.0f, 0.0f, 0.0f);
@@ -878,6 +954,18 @@ void testFrameContractHelpers() {
         CHECK(!frustum.intersectsAabb(glm::vec3(50.0f, -1.0f, -12.0f), glm::vec3(55.0f, 1.0f, -8.0f)));
         // Box beyond far plane -> culled.
         CHECK(!frustum.intersectsAabb(glm::vec3(-1.0f, -1.0f, -150.0f), glm::vec3(1.0f, 1.0f, -120.0f)));
+
+        // Infinite-far reverse-Z frustum keeps distant boxes visible while still culling behind/outside FOV.
+        glm::mat4 infProj(0.0f);
+        infProj[0][0] = 0.8033332f;
+        infProj[1][1] = -1.428148f;
+        infProj[2][2] = 0.0f;
+        infProj[2][3] = -1.0f;
+        infProj[3][2] = 0.05f;
+        const auto infFrustum = hybrid_core::HybridFrustum::extractVulkan(infProj * mats.view);
+        CHECK(infFrustum.intersectsAabb(glm::vec3(-1.0f, -1.0f, -150.0f), glm::vec3(1.0f, 1.0f, -120.0f)));
+        CHECK(!infFrustum.intersectsAabb(glm::vec3(-1.0f, -1.0f, 5.0f), glm::vec3(1.0f, 1.0f, 10.0f)));
+        CHECK(!infFrustum.intersectsAabb(glm::vec3(50.0f, -1.0f, -12.0f), glm::vec3(55.0f, 1.0f, -8.0f)));
     }
 }
 

@@ -120,6 +120,36 @@ inline glm::mat4 normalizeVulkanForwardZProj(const glm::mat4 &proj) noexcept {
     return proj;
 }
 
+// Normalizes a Vulkan projection matrix into full-range Vulkan [1, 0] reverse-Z
+// (near -> 1.0, far -> 0.0) suitable for GREATER_OR_EQUAL depth testing and clear = 0.0:
+//   1. Vulkan forward-Z [0, 1] (e.g. .rlscene v1 or glm::perspectiveRH_ZO: P[2][3] < 0, P[3][2] < 0):
+//      remaps row2' = row3 - row2 (z_rev = 1 - z_fwd).
+//   2. Minecraft 26.4 reverse-Z [1, 0] passed through Buffers's glToVulkan (z' = 0.5*z + 0.5*w, mapping
+//      near -> 1.0 and far -> 0.5: P[2][3] < 0, P[3][2] > 0, P[2][2] < 0):
+//      remaps row2' = 2*row2 - row3 (exact inverse of glToVulkan's Z transform, preserving both finite
+//      and infinite far planes).
+//   3. Already Vulkan reverse-Z [1, 0] (finite P[2][2] > 0 or infinite P[2][2] == 0, with P[3][2] > 0):
+//      returned unchanged (idempotent).
+inline glm::mat4 normalizeVulkanReverseZProj(const glm::mat4 &proj) noexcept {
+    if (proj[2][3] < 0.0f) {
+        if (proj[3][2] < 0.0f) {
+            glm::mat4 out = proj;
+            for (int col = 0; col < 4; ++col) {
+                out[col][2] = proj[col][3] - proj[col][2];
+            }
+            return out;
+        }
+        if (proj[3][2] > 0.0f && proj[2][2] < 0.0f) {
+            glm::mat4 out = proj;
+            for (int col = 0; col < 4; ++col) {
+                out[col][2] = 2.0f * proj[col][2] - proj[col][3];
+            }
+            return out;
+        }
+    }
+    return proj;
+}
+
 // Negates clip-space Y (row 1) of a projection matrix. Used by in-game HybridModule because
 // Radiante's internal image2D targets (and Minecraft's framebuffer handoff) place pixel.y = 0 at
 // the bottom of the screen (OpenGL Y-up), whereas RenderLab's offscreen PNG output places y = 0
@@ -172,8 +202,8 @@ struct HybridFrustum {
         f.planes[1] = r3 - r0; // Right:  x <= +w
         f.planes[2] = r3 + r1; // Bottom: y >= -w
         f.planes[3] = r3 - r1; // Top:    y <= +w
-        f.planes[4] = r2;      // Near:   z >= 0 (Vulkan [0, 1])
-        f.planes[5] = r3 - r2; // Far:    z <= w
+        f.planes[4] = r2;      // Clip z >= 0 (Near in forward-Z, Far in reverse-Z; degenerate for infinite far)
+        f.planes[5] = r3 - r2; // Clip z <= w (Far in forward-Z, Near in reverse-Z)
 
         for (glm::vec4 &p : f.planes) {
             const float len = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);

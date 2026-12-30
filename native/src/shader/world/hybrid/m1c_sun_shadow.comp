@@ -66,7 +66,7 @@ void main() {
         vec2 uv = (vec2(px) + 0.5) / vec2(float(width), float(height));
         vec2 ndcXY = uv * 2.0 - 1.0;
 
-        if (matId == 0u || depth >= 1.0) {
+        if (matId == 0u || depth <= 0.0) {
             float skyT = clamp(1.0 - uv.y, 0.0, 1.0);
             float rain = clamp(ubo.fogColorAndRain.a, 0.0, 1.0);
             vec3 skyHorizon = mix(ubo.fogColorAndRain.rgb * 0.55, vec3(0.24, 0.27, 0.31), rain);

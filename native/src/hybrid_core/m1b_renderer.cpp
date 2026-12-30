@@ -901,7 +901,7 @@ HybridRenderResult renderHybridM1b(const HybridRenderConfig &config) {
     depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depthStencil.depthTestEnable = VK_TRUE;
     depthStencil.depthWriteEnable = VK_TRUE;
-    depthStencil.depthCompareOp = VK_COMPARE_OP_LESS;
+    depthStencil.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 
     VkPipelineColorBlendAttachmentState blendAttachments[3]{};
     for (int i = 0; i < 3; ++i) {
@@ -1161,7 +1161,7 @@ HybridRenderResult renderHybridM1b(const HybridRenderConfig &config) {
         clearValues[1].color.float32[2] = 0.0f;
         clearValues[1].color.float32[3] = 0.0f;
         clearValues[2].color.uint32[0] = 0u;
-        clearValues[3].depthStencil.depth = 1.0f;
+        clearValues[3].depthStencil.depth = 0.0f;
         clearValues[3].depthStencil.stencil = 0u;
 
         VkRenderPassBeginInfo rpBegin{};

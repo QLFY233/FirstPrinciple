@@ -52,7 +52,7 @@ void main() {
     vec2 uv = (vec2(px) + 0.5) / vec2(float(width), float(height));
     vec2 ndcXY = uv * 2.0 - 1.0;
 
-    if (matId == 0u || depth >= 1.0) {
+    if (matId == 0u || depth <= 0.0) {
         // Sky pixel: no shadow ray dispatched.
         float skyT = clamp(1.0 - uv.y, 0.0, 1.0);
         vec3 skyLinear = mix(vec3(0.32, 0.45, 0.65), vec3(0.08, 0.17, 0.38), skyT);
@@ -118,10 +118,10 @@ void main() {
     imageStore(uSunVisibilityImage, px, vec4(vec3(sunVisibility), 1.0));
     imageStore(uNormalPreviewImage, px, vec4(clamp(N * 0.5 + 0.5, 0.0, 1.0), 1.0));
 
-    // Linearize depth for human-readable grayscale preview.
+    // Linearize reverse-Z [1, 0] depth for human-readable grayscale preview.
     float zNear = ubo.cameraPosAndNear.w;
     float zFar = ubo.params0.w;
-    float linearDist = (zNear * zFar) / max(zFar - depth * (zFar - zNear), 1e-5);
+    float linearDist = (zNear * zFar) / max(zNear + depth * (zFar - zNear), 1e-5);
     float depthVis = clamp(linearDist / 20.0, 0.0, 1.0);
     imageStore(uDepthPreviewImage, px, vec4(vec3(depthVis), 1.0));
 }

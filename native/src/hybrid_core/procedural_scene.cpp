@@ -87,7 +87,8 @@ HybridCameraMatrices buildCameraMatrices(const HybridCamera &cam, uint32_t width
     HybridCameraMatrices m{};
     const float aspect = (height > 0) ? (static_cast<float>(width) / static_cast<float>(height)) : 1.0f;
     m.view = glm::lookAtRH(cam.eye, cam.target, cam.up);
-    m.proj = glm::perspectiveRH_ZO(glm::radians(cam.fovYDeg), aspect, cam.nearPlane, cam.farPlane);
+    // Reverse-Z [1, 0] (near -> 1.0, far -> 0.0) directly avoids forward-Z cancellation when far >> near.
+    m.proj = glm::perspectiveRH_ZO(glm::radians(cam.fovYDeg), aspect, cam.farPlane, cam.nearPlane);
     // Flip Y for Vulkan top-left clip/framebuffer coordinates.
     m.proj[1][1] *= -1.0f;
     m.viewProj = m.proj * m.view;
@@ -96,7 +97,7 @@ HybridCameraMatrices buildCameraMatrices(const HybridCamera &cam, uint32_t width
 }
 
 float analyticalDepthNdc(float zView, float nearPlane, float farPlane) {
-    return (farPlane * (zView - nearPlane)) / (zView * (farPlane - nearPlane));
+    return (nearPlane * (farPlane - zView)) / (zView * (farPlane - nearPlane));
 }
 
 glm::vec3 sunDirectionFromAngles(float azimuthDeg, float elevationDeg) {

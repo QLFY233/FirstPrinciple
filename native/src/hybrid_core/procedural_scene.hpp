@@ -62,10 +62,11 @@ struct ProceduralSceneData {
     uint32_t analyticalCenterMaterialId = 0;
 };
 
-// Builds Vulkan right-handed [0, 1] depth camera matrices with top-left framebuffer origin (proj[1][1] flipped).
+// Builds Vulkan right-handed reverse-Z [1, 0] camera matrices (near -> 1, far -> 0) with top-left
+// framebuffer origin (proj[1][1] flipped).
 HybridCameraMatrices buildCameraMatrices(const HybridCamera &cam, uint32_t width, uint32_t height);
 
-// Computes analytical Vulkan NDC depth [0, 1] for a positive view-space distance zView.
+// Computes analytical Vulkan reverse-Z NDC depth [1, 0] for a positive view-space distance zView.
 float analyticalDepthNdc(float zView, float nearPlane, float farPlane);
 
 // Computes unit sun direction vector (pointing from surface toward sun) from azimuth and elevation degrees.

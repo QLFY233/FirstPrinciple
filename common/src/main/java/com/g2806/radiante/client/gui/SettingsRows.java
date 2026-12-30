@@ -356,7 +356,8 @@ abstract class SettingsRows extends SettingsUpscalerRows {
         group("tracing");
         addRows(tracerOption());
         if (hybrid() && Pipeline.getHybridModule() != null) {
-            addRows(hybridSunShadowModeOption(), hybridTransparentSunShadowsOption());
+            addRows(hybridSunShadowModeOption(), hybridTransparentSunShadowsOption(),
+                hybridSoftShadowsOption());
         }
         if (flux()) {
             addAdvanced(fluxToggle(RtAttributes.FLUX_FULL_LIGHT_ATTRIBUTE, "options.radiante.flux_full_light"),
@@ -663,6 +664,22 @@ abstract class SettingsRows extends SettingsUpscalerRows {
             tooltip("options.radiante.hybrid_transparent_sun_shadows"),
             this.pendingHybridTransparentSunShadows,
             value -> this.pendingHybridTransparentSunShadows = value);
+    }
+
+    /** Hybrid RT soft shadows and spatiotemporal denoising for sun, moon, and local lights. */
+    private OptionInstance<Boolean> hybridSoftShadowsOption() {
+        String stored = PipelineSettings.getModuleValue(Pipeline.HYBRID_MODULE_NAME,
+            Pipeline.HYBRID_SOFT_SHADOWS_ATTR);
+        if (stored == null) {
+            return null;
+        }
+        if (this.pendingHybridSoftShadows == null) {
+            this.pendingHybridSoftShadows = "render_pipeline.true".equals(stored);
+        }
+        return OptionInstance.createBoolean("options.radiante.hybrid_soft_shadows",
+            tooltip("options.radiante.hybrid_soft_shadows"),
+            this.pendingHybridSoftShadows,
+            value -> this.pendingHybridSoftShadows = value);
     }
 
     /** Glass without the frame of each block. */

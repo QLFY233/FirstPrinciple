@@ -55,6 +55,7 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
     String pendingCloudMode;
     String pendingHybridSunShadowMode;
     Boolean pendingHybridTransparentSunShadows;
+    Boolean pendingHybridSoftShadows;
     int pendingChunkThreads = Options.chunkBuildingThreads;
     int pendingChunkBatchSize = Options.chunkBuildingBatchSize;
     int pendingChunkTotalBatches = Options.chunkBuildingTotalBatches;
@@ -200,6 +201,7 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         this.pendingCloudMode = previous.pendingCloudMode;
         this.pendingHybridSunShadowMode = previous.pendingHybridSunShadowMode;
         this.pendingHybridTransparentSunShadows = previous.pendingHybridTransparentSunShadows;
+        this.pendingHybridSoftShadows = previous.pendingHybridSoftShadows;
         this.pendingChunkThreads = previous.pendingChunkThreads;
         this.pendingChunkBatchSize = previous.pendingChunkBatchSize;
         this.pendingChunkTotalBatches = previous.pendingChunkTotalBatches;
@@ -689,6 +691,7 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         this.pendingCloudMode = PipelineSettings.supportsClouds() ? PipelineSettings.CLOUD_MODES.get(1) : null;
         this.pendingHybridSunShadowMode = Pipeline.HYBRID_SUN_SHADOW_RAY_QUERY;
         this.pendingHybridTransparentSunShadows = Boolean.TRUE;
+        this.pendingHybridSoftShadows = Boolean.TRUE;
         this.pendingChunkAuto = true;
         syncChunkAuto();
         this.pendingCollectEmission = true;
@@ -959,6 +962,11 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
             changed |= PipelineSettings.setModuleValue(Pipeline.HYBRID_MODULE_NAME,
                 Pipeline.HYBRID_TRANSPARENT_SUN_SHADOWS_ATTR,
                 this.pendingHybridTransparentSunShadows ? "render_pipeline.true" : "render_pipeline.false");
+        }
+        if (this.pendingHybridSoftShadows != null) {
+            changed |= PipelineSettings.setModuleValue(Pipeline.HYBRID_MODULE_NAME,
+                Pipeline.HYBRID_SOFT_SHADOWS_ATTR,
+                this.pendingHybridSoftShadows ? "render_pipeline.true" : "render_pipeline.false");
         }
         if (this.pendingDebugView != null) {
             changed |= Pipeline.setDebugView(this.pendingDebugView);

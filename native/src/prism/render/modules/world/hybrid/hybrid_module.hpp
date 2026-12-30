@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -80,6 +81,12 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         std::shared_ptr<gpu::Framebuffer> framebuffer;
 
         std::shared_ptr<gpu::DeviceLocalImage> opaqueRadiance;
+        std::shared_ptr<gpu::DeviceLocalImage> rawSunVis;
+        std::shared_ptr<gpu::DeviceLocalImage> rawLocalDirect;
+        std::shared_ptr<gpu::DeviceLocalImage> denoiseSunPing;
+        std::shared_ptr<gpu::DeviceLocalImage> denoiseLocalPing;
+        std::shared_ptr<gpu::DeviceLocalImage> denoiseSunPong;
+        std::shared_ptr<gpu::DeviceLocalImage> denoiseLocalPong;
         std::shared_ptr<gpu::DeviceLocalImage> transAccum;
         std::shared_ptr<gpu::DeviceLocalImage> transModulate;
         std::shared_ptr<gpu::DeviceLocalImage> transRefract;
@@ -90,20 +97,29 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         std::shared_ptr<gpu::HostVisibleBuffer> entityDrawBuffer;
         size_t entityDrawCapacity = 0;
         std::shared_ptr<gpu::HostVisibleBuffer> lightingUbo;
-        // Clustered local-lighting buffers (M4a-1).
+        std::shared_ptr<gpu::HostVisibleBuffer> denoiseUbo;
+        // Clustered local-lighting buffers (M4a/M4b).
         std::shared_ptr<gpu::HostVisibleBuffer> localLightsBuffer;
+        std::shared_ptr<gpu::DeviceLocalBuffer> tileActiveSliceMaskBuffer;
+        uint32_t tileActiveSliceMaskCapacity = 0u;
         std::shared_ptr<gpu::DeviceLocalBuffer> clusterGridBuffer;
         uint32_t clusterGridCapacity = 0u;
         std::shared_ptr<gpu::HostVisibleBuffer> clusterUboBuffer;
         std::shared_ptr<gpu::HostVisibleBuffer> localStatsBuffer;
         bool localStatsPendingReadback = false;
         std::shared_ptr<gpu::DescriptorTable> gbufferTable;
+        std::shared_ptr<gpu::DescriptorTable> clusterMarkTable;
         std::shared_ptr<gpu::DescriptorTable> clusterTable;
         std::shared_ptr<gpu::DescriptorTable> lightingTable;
+        std::shared_ptr<gpu::DescriptorTable> shadowTemporalTable;
+        std::shared_ptr<gpu::DescriptorTable> shadowAtrousStep0Table;
+        std::shared_ptr<gpu::DescriptorTable> shadowAtrousStep1Table;
         std::shared_ptr<gpu::DescriptorTable> transparentTable;
         std::shared_ptr<gpu::DescriptorTable> compositeTable;
         VkBuffer boundTextureMappingBuffer = VK_NULL_HANDLE;
         std::array<VkBuffer, 4> boundGeometryTables{};
+        int boundPrevHistorySlot = -2;
+        VkImage boundAtrousFinalImage = VK_NULL_HANDLE;
     };
 
     // Matches hybrid_entity_gbuffer.vert HybridEntityDraw (std430, 144 bytes).
@@ -138,6 +154,13 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         glm::vec4 sectionOffsetCamRel{0.0f};
     };
 
+    struct PrevLightState {
+        glm::dvec3 worldPos{0.0};
+        float luma = 0.0f;
+        uint16_t epochLo = 1u;
+        uint32_t lastSeenFrame = 0u;
+    };
+
     void createRenderPass(const std::shared_ptr<gpu::Device> &device);
     void createFrameResources(Framework &framework);
     void createPipelines(const std::shared_ptr<gpu::Device> &device);
@@ -149,6 +172,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::atomic<bool> useJitter_{true};
     std::atomic<uint32_t> sunShadowMode_{static_cast<uint32_t>(hybrid_core::HybridSunShadowMode::RayQuery)};
     std::atomic<bool> transparentSunShadows_{true};
+    std::atomic<bool> softShadows_{true};
     std::atomic<float> caveAmbientBrightness_{1.0f};
     std::atomic<float> waterEffectStrength_{1.0f};
     std::atomic<uint32_t> debugView_{static_cast<uint32_t>(hybrid_core::HybridDebugView::Off)};
@@ -157,7 +181,13 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     glm::mat4 prevRasterViewProj_{1.0f};
     glm::mat4 prevHandRasterViewProj_{1.0f};
     glm::mat4 prevCameraView_{1.0f};
+    glm::mat4 prevInvProj_{1.0f};
+    glm::mat4 prevInvHandProj_{1.0f};
+    glm::mat4 prevInvRasterView_{1.0f};
     glm::dvec3 prevCameraPos_{0.0};
+    glm::vec3 prevPrimaryDir_{0.0f, 1.0f, 0.0f};
+    bool prevPrimaryIsMoon_ = false;
+    int prevDenoiseFrameIndex_ = -1;
     float prevWindTime_ = 0.0f;
     float prevWindStrength_ = 0.0f;
     float prevWindWeather_ = 1.0f;
@@ -168,6 +198,8 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::shared_ptr<gpu::Sampler> linearSampler_;
     std::shared_ptr<gpu::HostVisibleBuffer> defaultTextureMappingBuffer_;
     std::shared_ptr<gpu::HostVisibleBuffer> defaultDummySsbo_;
+    std::shared_ptr<gpu::DeviceLocalBuffer> visCacheBuffer_;
+    bool resetVisCachePending_ = true;
     std::shared_ptr<gpu::RenderPass> gbufferRenderPass_;
     std::shared_ptr<gpu::RenderPass> transparentRenderPass_;
     std::shared_ptr<gpu::GraphicsPipeline> gbufferPipeline_;
@@ -177,8 +209,11 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::shared_ptr<gpu::GraphicsPipeline> entityGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> handGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> transparentPipeline_;
+    std::shared_ptr<gpu::ComputePipeline> clusterMarkPipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightClusterPipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
+    std::shared_ptr<gpu::ComputePipeline> shadowTemporalPipeline_;
+    std::shared_ptr<gpu::ComputePipeline> shadowAtrousPipeline_;
     std::shared_ptr<gpu::ComputePipeline> transparentCompositePipeline_;
 
     std::vector<WindyChunkDrawCmd> doubleSidedChunkCmds_;
@@ -189,10 +224,14 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::vector<EntityDrawCmd> worldEntityCmds_;
     std::vector<EntityDrawCmd> handEntityCmds_;
 
-    // Local-light assembly, hysteresis & async readback diagnostics state.
-    uint32_t localLightSceneVersion_ = 0u;
+    // Local-light assembly, hysteresis, dynamic invalidation & async readback diagnostics state.
+    uint32_t localLightSceneVersion_ = 1u;
+    uint32_t localLightFrameCounter_ = 0u;
+    uint64_t lastGeometryVersion_ = ~0ull;
     uint64_t lastChunksGeneration_ = ~0ull;
+    std::array<float, 4> prevLightChangeAges_{255.0f, 255.0f, 255.0f, 255.0f};
     std::unordered_set<uint64_t> prevActiveLightIds_;
+    std::unordered_map<uint64_t, PrevLightState> prevLightStates_;
     std::vector<hybrid_core::HybridLocalLight> activeLocalLightsCpu_;
     uint64_t localLightStatsFrameCounter_ = 0u;
     hybrid_core::HybridLocalLightStats lastReadbackStats_{};

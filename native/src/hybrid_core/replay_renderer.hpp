@@ -22,6 +22,7 @@ struct ReplayFrameSummary {
     HybridLocalLightStats localLightStats{};
     double asBuildMs = 0.0;
     double gbufferMs = 0.0;
+    double clusterMarkMs = 0.0;
     double lightClusterMs = 0.0;
     double sunRayQueryMs = 0.0;
     double readbackMs = 0.0;
@@ -73,6 +74,7 @@ struct ReplayResult {
     std::string gbufferVertSha256;
     std::string gbufferFragSha256;
     std::string sunShadowCompSha256;
+    std::string clusterMarkCompSha256;
     std::string lightClusterCompSha256;
 
     std::vector<uint32_t> dumpedFrames;

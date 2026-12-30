@@ -51,6 +51,9 @@ struct HybridSceneParams {
     bool pillarPresent = true;
     std::string debugView = "off"; // matches HybridDebugView names
     uint32_t maxLocalRaysPerPx = 2u;
+    bool softShadows = false;
+    bool activeClusterMask = true;
+    bool visCacheEnabled = true;
 };
 
 struct ProceduralSceneData {
@@ -91,5 +94,16 @@ bool loadSceneParamsJsonFile(const std::string &jsonPath,
                              std::string &errorOut);
 
 nlohmann::json toJson(const HybridSceneParams &params);
+
+// Generates a label-free, pure-numeric M4b `.rlscene` v1 acceptance fixture (default 60 frames,
+// 1280x720) covering:
+//   Phase 0 (frames 0..14): 4 static local lights (> maxLocalRays=2) + sealed 1-block dark compartment
+//   Phase 1 (frames 15..24): Light #3 moves continuously per frame via light.upsert (epoch invalidation)
+//   Phase 2 (frames 25..34): Dividing wall opens (section.remove) -> sceneVersion bump, first-frame lit
+//   Phase 3 (frames 35..44): Dividing wall closes (section.patch) -> sceneVersion bump, first-frame 0.0000
+//   Phase 4 (frames 45..59): Sun angle sweeps over a floating pillar casting penumbra (soft vs hard ref)
+bool generateM4bSoftShadowCacheFixture(const std::string &outDir,
+                                       uint32_t numFrames,
+                                       std::string &errorOut);
 
 } // namespace hybrid_core

@@ -1,0 +1,244 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define RADIANTE_NO_FLOAT64 1
+#include "common/shared.hpp"
+#include "world/hybrid/common/hybrid_material.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uRawSunVis;
+layout(set = 0, binding = 1) uniform sampler2D uRawLocalDirect;
+layout(set = 0, binding = 2) uniform sampler2D uCurrLinearDepth;
+layout(set = 0, binding = 3) uniform sampler2D uCurrNormalRoughness;
+layout(set = 0, binding = 4) uniform usampler2D uCurrMaterialId;
+layout(set = 0, binding = 5) uniform sampler2D uCurrMotionVector;
+
+layout(set = 0, binding = 6) uniform sampler2D uPrevSunPing;
+layout(set = 0, binding = 7) uniform sampler2D uPrevLocalPing;
+layout(set = 0, binding = 8) uniform sampler2D uPrevLinearDepth;
+layout(set = 0, binding = 9) uniform sampler2D uPrevNormalRoughness;
+layout(set = 0, binding = 10) uniform usampler2D uPrevMaterialId;
+
+layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D uOutSunPing;
+layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D uOutLocalPing;
+
+layout(std140, set = 0, binding = 13) uniform HybridDenoiseUBO {
+    mat4 invProj;
+    mat4 invHandProj;
+    mat4 invRasterView;
+    mat4 prevInvProj;
+    mat4 prevInvHandProj;
+    mat4 prevInvRasterView;
+    vec4 cameraDelta;
+    uint width;
+    uint height;
+    uint hardReset;
+    uint localReset;
+    uint debugView;
+    uint lightingFlags;
+    uint frameIndex;
+    uint pad0;
+    vec4 styleParams;
+} denoiseUBO;
+
+vec3 reconstructCamRelPos(vec2 ndcXY, float linearDepth, bool isHand, mat4 invP, mat4 invHandP, mat4 invV) {
+    mat4 pInv = isHand ? invHandP : invP;
+    vec4 h = pInv * vec4(ndcXY, 0.5, 1.0);
+    float invW = (abs(h.w) > 1e-6) ? (1.0 / h.w) : 1.0;
+    vec3 rayView = h.xyz * invW;
+    float denom = (abs(rayView.z) > 1e-6) ? rayView.z : -1.0;
+    vec3 posView = rayView * (-linearDepth / denom);
+    return (invV * vec4(posView, 1.0)).xyz;
+}
+
+vec3 safeNormal(vec3 n) {
+    float l = length(n);
+    return (l > 1e-6) ? (n / l) : vec3(0.0, 1.0, 0.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int w = int(denoiseUBO.width);
+    int h = int(denoiseUBO.height);
+    if (px.x >= w || px.y >= h) {
+        return;
+    }
+
+    uint currMatWord = texelFetch(uCurrMaterialId, px, 0).r;
+    uint currMatId = currMatWord & 0xFFFFu;
+    float currDepth = texelFetch(uCurrLinearDepth, px, 0).r;
+
+    if (currMatId == 0u || currDepth >= INF_DISTANCE * 0.5) {
+        imageStore(uOutSunPing, px, vec4(0.0));
+        imageStore(uOutLocalPing, px, vec4(0.0));
+        return;
+    }
+
+    vec3 currRawSun = clamp(texelFetch(uRawSunVis, px, 0).rgb, vec3(0.0), vec3(1.0));
+    vec3 currRawLocal = hybridSanitizeRadiance(texelFetch(uRawLocalDirect, px, 0).rgb);
+
+    if (denoiseUBO.hardReset != 0u) {
+        imageStore(uOutSunPing, px, vec4(currRawSun, 1.0));
+        imageStore(uOutLocalPing, px, vec4(currRawLocal, 1.0));
+        return;
+    }
+
+    vec2 res = vec2(float(w), float(h));
+    vec3 currN = safeNormal(texelFetch(uCurrNormalRoughness, px, 0).xyz);
+    uint currMatKey = currMatWord & 0x3FFFFu;
+    bool hasDynamicMotion = (currMatWord & HYBRID_MAT_FLAG_DYNAMIC_MOTION) != 0u;
+    bool isHand = (currMatWord & HYBRID_MAT_FLAG_HAND) != 0u;
+
+    vec2 currNdcXY = ((vec2(px) + 0.5) / res) * 2.0 - 1.0;
+    vec3 currCamRelPos = reconstructCamRelPos(currNdcXY, currDepth, isHand, denoiseUBO.invProj,
+                                              denoiseUBO.invHandProj, denoiseUBO.invRasterView);
+
+    // Radiante motion convention: motion = prevPx - currPixelCenter => prevPx = (px + 0.5) + motion.
+    vec2 motion = texelFetch(uCurrMotionVector, px, 0).rg;
+    vec2 prevPx = (vec2(px) + 0.5) + motion;
+
+    // Strict manual 2x2 bilateral history fetch so depth, normal, and material boundaries never bleed.
+    vec2 f = prevPx - 0.5;
+    ivec2 baseTap = ivec2(floor(f));
+    vec2 frac = fract(f);
+    float tapWeights[4] = float[4](
+        (1.0 - frac.x) * (1.0 - frac.y),
+        frac.x * (1.0 - frac.y),
+        (1.0 - frac.x) * frac.y,
+        frac.x * frac.y
+    );
+    ivec2 tapOffsets[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+    vec3 histSunSum = vec3(0.0);
+    vec3 histLocalSum = vec3(0.0);
+    float histSunLenSum = 0.0;
+    float histLocalLenSum = 0.0;
+    float weightSum = 0.0;
+
+    float maxPlaneDist = max(0.06, currDepth * 0.008);
+    float maxDist3D = max(0.40, currDepth * 0.05);
+
+    for (int t = 0; t < 4; ++t) {
+        float tw = tapWeights[t];
+        if (tw <= 1e-4) {
+            continue;
+        }
+        ivec2 q = baseTap + tapOffsets[t];
+        if (q.x < 0 || q.x >= w || q.y < 0 || q.y >= h) {
+            continue;
+        }
+        uint prevMatWord = texelFetch(uPrevMaterialId, q, 0).r;
+        uint prevMatId = prevMatWord & 0xFFFFu;
+        if (prevMatId == 0u || (prevMatWord & 0x3FFFFu) != currMatKey) {
+            continue;
+        }
+        float prevDepth = texelFetch(uPrevLinearDepth, q, 0).r;
+        if (prevDepth >= INF_DISTANCE * 0.5) {
+            continue;
+        }
+        vec3 prevN = safeNormal(texelFetch(uPrevNormalRoughness, q, 0).xyz);
+        if (dot(currN, prevN) < 0.90) {
+            continue;
+        }
+
+        if (hasDynamicMotion) {
+            if (abs(prevDepth - currDepth) / max(currDepth, 0.25) > 0.04) {
+                continue;
+            }
+        } else {
+            vec2 prevNdcXY = ((vec2(q) + 0.5) / res) * 2.0 - 1.0;
+            vec3 prevCamRelPos = reconstructCamRelPos(prevNdcXY, prevDepth, isHand, denoiseUBO.prevInvProj,
+                                                      denoiseUBO.prevInvHandProj, denoiseUBO.prevInvRasterView);
+            vec3 prevPosInCurrCam = prevCamRelPos - denoiseUBO.cameraDelta.xyz;
+            vec3 posDiff = currCamRelPos - prevPosInCurrCam;
+            float planeDist = abs(dot(posDiff, currN));
+            if (planeDist > maxPlaneDist || length(posDiff) > maxDist3D) {
+                continue;
+            }
+        }
+
+        vec4 prevSunSample = texelFetch(uPrevSunPing, q, 0);
+        vec4 prevLocalSample = texelFetch(uPrevLocalPing, q, 0);
+        histSunSum += clamp(prevSunSample.rgb, vec3(0.0), vec3(1.0)) * tw;
+        histLocalSum += hybridSanitizeRadiance(prevLocalSample.rgb) * tw;
+        histSunLenSum += clamp(prevSunSample.a, 0.0, 12.0) * tw;
+        histLocalLenSum += clamp(prevLocalSample.a, 0.0, 12.0) * tw;
+        weightSum += tw;
+    }
+
+    if (weightSum <= 1e-4) {
+        imageStore(uOutSunPing, px, vec4(currRawSun, 1.0));
+        imageStore(uOutLocalPing, px, vec4(currRawLocal, 1.0));
+        return;
+    }
+
+    float invW = 1.0 / weightSum;
+    vec3 histSun = histSunSum * invW;
+    vec3 histLocal = histLocalSum * invW;
+    float prevSunHistLen = histSunLenSum * invW;
+    float prevLocalHistLen = histLocalLenSum * invW;
+
+    // Geometry-aware 3x3 neighborhood variance clamping preserves 0-leak invariant in sealed dark rooms while
+    // suppressing temporal ghosting on moving shadow edges.
+    vec3 sunM1 = currRawSun;
+    vec3 sunM2 = currRawSun * currRawSun;
+    vec3 localM1 = currRawLocal;
+    vec3 localM2 = currRawLocal * currRawLocal;
+    float nbCount = 1.0;
+
+    float maxNbDz = max(0.12, currDepth * 0.03);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            ivec2 nb = px + ivec2(dx, dy);
+            if (nb.x < 0 || nb.x >= w || nb.y < 0 || nb.y >= h) {
+                continue;
+            }
+            uint nbMatWord = texelFetch(uCurrMaterialId, nb, 0).r;
+            if ((nbMatWord & 0xFFFFu) == 0u || (nbMatWord & 0x3FFFFu) != currMatKey) {
+                continue;
+            }
+            float nbDepth = texelFetch(uCurrLinearDepth, nb, 0).r;
+            if (abs(nbDepth - currDepth) > maxNbDz) {
+                continue;
+            }
+            vec3 nbN = safeNormal(texelFetch(uCurrNormalRoughness, nb, 0).xyz);
+            if (dot(currN, nbN) < 0.85) {
+                continue;
+            }
+            vec3 nbSun = clamp(texelFetch(uRawSunVis, nb, 0).rgb, vec3(0.0), vec3(1.0));
+            vec3 nbLocal = hybridSanitizeRadiance(texelFetch(uRawLocalDirect, nb, 0).rgb);
+            sunM1 += nbSun;
+            sunM2 += nbSun * nbSun;
+            localM1 += nbLocal;
+            localM2 += nbLocal * nbLocal;
+            nbCount += 1.0;
+        }
+    }
+
+    float invNb = 1.0 / nbCount;
+    vec3 sunMean = sunM1 * invNb;
+    vec3 sunSigma = sqrt(max(sunM2 * invNb - sunMean * sunMean, vec3(0.0)));
+    histSun = clamp(histSun, max(sunMean - 1.75 * sunSigma, vec3(0.0)), min(sunMean + 1.75 * sunSigma, vec3(1.0)));
+
+    float sunHistLen = min(prevSunHistLen + 1.0, 10.0);
+    float sunAlpha = max(1.0 / sunHistLen, 0.10);
+    vec3 outSun = clamp(mix(histSun, currRawSun, sunAlpha), vec3(0.0), vec3(1.0));
+
+    vec3 outLocal = currRawLocal;
+    float localHistLen = 1.0;
+    if (denoiseUBO.localReset == 0u) {
+        vec3 localMean = localM1 * invNb;
+        vec3 localSigma = sqrt(max(localM2 * invNb - localMean * localMean, vec3(0.0)));
+        histLocal = clamp(histLocal, max(localMean - 1.75 * localSigma, vec3(0.0)), localMean + 1.75 * localSigma);
+        localHistLen = min(prevLocalHistLen + 1.0, 10.0);
+        float localAlpha = max(1.0 / localHistLen, 0.10);
+        outLocal = hybridSanitizeRadiance(mix(histLocal, currRawLocal, localAlpha));
+    }
+
+    imageStore(uOutSunPing, px, vec4(outSun, sunHistLen));
+    imageStore(uOutLocalPing, px, vec4(outLocal, localHistLen));
+}

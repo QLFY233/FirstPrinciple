@@ -17,6 +17,19 @@ inline constexpr uint32_t kHybridDefaultMaxLocalRaysPerPx = 2u;
 inline constexpr float kHybridClusterZNear = 0.05f;
 inline constexpr float kHybridClusterZFar = 96.0f;
 
+// HybridClusterUBO::flags bits shared across cluster mark, light cluster, and lighting shaders.
+inline constexpr uint32_t kHybridClusterFlagActiveMaskEnabled = 1u << 0u;
+inline constexpr uint32_t kHybridClusterFlagDepthPartitioned = 1u << 1u;
+
+// World-space local-light visibility cache constants (65536 x 16B = 1 MiB L2-resident table).
+inline constexpr uint32_t kHybridVisCacheSlots = 65536u;
+inline constexpr uint32_t kHybridVisCacheMask = kHybridVisCacheSlots - 1u;
+inline constexpr uint32_t kHybridVisCacheDefaultMaxAge = 16u;
+
+// Default celestial soft-shadow angular half-radii (radians).
+inline constexpr float kHybridSunHalfAngleRad = 0.019f;  // ~1.09 deg soft contact-hardening penumbra
+inline constexpr float kHybridMoonHalfAngleRad = 0.017f; // ~0.97 deg
+
 // Fixed 64-bit stable IDs for first-person dual-hand held lights.
 inline constexpr uint64_t kHybridStableIdHeldMain = 0x48454C4400000001ull;
 inline constexpr uint64_t kHybridStableIdHeldOff = 0x48454C4400000002ull;
@@ -92,7 +105,20 @@ struct alignas(16) HybridCluster {
 };
 static_assert(sizeof(HybridCluster) == 32);
 
-// 176-byte std140 uniform buffer consumed by hybrid_light_cluster.comp and hybrid_lighting.comp.
+// 16-byte std430 world-space local-light visibility cache entry (65536 slots = 1 MiB).
+// Keyed by (lightStableId64, worldHalfCellXYZ, normalAxis6, sceneVersion, lightEpochLo).
+// packedVisConf packs RGB7 visibility (bits 0..20), valid bit (bit 21), and a 10-bit (keyTag^versionEpoch)
+// checksum (bits 22..31) so concurrent writes can never produce a cross-key false-positive leak.
+struct alignas(16) HybridVisCacheEntry {
+    uint32_t keyTag = 0u;        // non-zero 32-bit secondary hash tag (0 = empty)
+    uint32_t packedVisConf = 0u; // R7 | (G7<<7) | (B7<<14) | (valid<<21) | (checksum10<<22)
+    uint32_t lastFrame = 0u;     // frameIndex when written
+    uint32_t versionEpoch = 0u;  // (sceneVersion & 0xFFFFu) | ((lightEpochLo & 0xFFFFu) << 16u)
+};
+static_assert(sizeof(HybridVisCacheEntry) == 16);
+
+// 192-byte std140 uniform buffer consumed by hybrid_cluster_mark.comp, hybrid_light_cluster.comp,
+// and hybrid_lighting.comp / m1c_sun_shadow.comp.
 struct alignas(16) HybridClusterUBO {
     glm::mat4 invUnjitteredProj{1.0f};
     glm::mat4 rasterView{1.0f};
@@ -108,10 +134,14 @@ struct alignas(16) HybridClusterUBO {
     uint32_t screenHeight = 1u;
     uint32_t maxLocalRaysPerPx = kHybridDefaultMaxLocalRaysPerPx;
     uint32_t sceneVersion = 0u;
+    uint32_t flags = 0u;          // kHybridClusterFlag*
+    uint32_t frameIndex = 0u;     // monotonic frame index for RNG & visibility cache age
+    uint32_t visCacheMask = 0u;   // kHybridVisCacheMask when cache enabled, 0 to disable
+    uint32_t visCacheMaxAge = kHybridVisCacheDefaultMaxAge;
 };
-static_assert(sizeof(HybridClusterUBO) == 176);
+static_assert(sizeof(HybridClusterUBO) == 192);
 
-// 32-byte std430 per-frame local-lighting diagnostics buffer.
+// 48-byte std430 per-frame local-lighting diagnostics buffer.
 struct alignas(16) HybridLocalLightStats {
     uint32_t clusterOverflows = 0u;
     uint32_t maxClusterCount = 0u;
@@ -121,8 +151,12 @@ struct alignas(16) HybridLocalLightStats {
     uint32_t skippedNoEvidence = 0u;
     uint32_t activeLightCount = 0u;
     uint32_t droppedOverflowCount = 0u;
+    uint32_t visCacheHits = 0u;
+    uint32_t visCacheMisses = 0u;
+    uint32_t visCacheWrites = 0u;
+    uint32_t activeClusterCount = 0u;
 };
-static_assert(sizeof(HybridLocalLightStats) == 32);
+static_assert(sizeof(HybridLocalLightStats) == 48);
 
 inline HybridClusterUBO makeHybridClusterUBO(const glm::mat4 &unjitteredProj,
                                              const glm::mat4 &rasterView,
@@ -133,7 +167,11 @@ inline HybridClusterUBO makeHybridClusterUBO(const glm::mat4 &unjitteredProj,
                                              uint32_t sceneVersion = 0u,
                                              float zNear = kHybridClusterZNear,
                                              float zFar = kHybridClusterZFar,
-                                             uint32_t gridZ = kHybridClusterGridZ) noexcept {
+                                             uint32_t gridZ = kHybridClusterGridZ,
+                                             uint32_t flags = 0u,
+                                             uint32_t frameIndex = 0u,
+                                             uint32_t visCacheMask = 0u,
+                                             uint32_t visCacheMaxAge = kHybridVisCacheDefaultMaxAge) noexcept {
     HybridClusterUBO ubo{};
     ubo.invUnjitteredProj = glm::inverse(unjitteredProj);
     ubo.rasterView = rasterView;
@@ -150,7 +188,32 @@ inline HybridClusterUBO makeHybridClusterUBO(const glm::mat4 &unjitteredProj,
     ubo.logDepthBias = -std::log(ubo.zNear) * invLogRatio;
     ubo.maxLocalRaysPerPx = std::min(maxLocalRaysPerPx, kHybridClusterMaxLights);
     ubo.sceneVersion = sceneVersion;
+    ubo.flags = flags;
+    ubo.frameIndex = frameIndex;
+    ubo.visCacheMask = visCacheMask;
+    ubo.visCacheMaxAge = std::max(visCacheMaxAge, 1u);
     return ubo;
+}
+
+inline uint16_t getHybridLightEpochLo(const HybridLocalLight &light) noexcept {
+    return static_cast<uint16_t>((light.flagsAndKind >> kHybridLightEpochShift) & 0xFFFFu);
+}
+
+inline void setHybridLightEpochLo(HybridLocalLight &light, uint16_t epochLo) noexcept {
+    light.flagsAndKind = (light.flagsAndKind & 0xFFFFu) | (static_cast<uint32_t>(epochLo) << kHybridLightEpochShift);
+}
+
+// Splits a double-precision world camera position into exact half-block integer cell + fractional offset [0, 1)
+// so GPU world-space half-cell quantization stays drift-free anywhere inside Minecraft's world border.
+inline void splitCameraHalfCell(const glm::dvec3 &cameraPos,
+                                glm::ivec3 &outCellOrigin,
+                                glm::vec3 &outCellFrac) noexcept {
+    const glm::dvec3 scaled = cameraPos * 2.0;
+    const glm::dvec3 floored = glm::floor(scaled);
+    outCellOrigin = glm::ivec3(static_cast<int32_t>(floored.x),
+                               static_cast<int32_t>(floored.y),
+                               static_cast<int32_t>(floored.z));
+    outCellFrac = glm::vec3(scaled - floored);
 }
 
 inline uint32_t hybridClusterSliceFromDepth(float linearDepth,

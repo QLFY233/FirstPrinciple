@@ -120,6 +120,8 @@ public class Pipeline {
         "render_pipeline.module.hybrid.attribute.sun_shadow_mode";
     public static final String HYBRID_TRANSPARENT_SUN_SHADOWS_ATTR =
         "render_pipeline.module.hybrid.attribute.transparent_sun_shadows";
+    public static final String HYBRID_SOFT_SHADOWS_ATTR =
+        "render_pipeline.module.hybrid.attribute.soft_shadows";
     public static final String HYBRID_CAVE_AMBIENT_BRIGHTNESS_ATTR =
         "render_pipeline.module.hybrid.attribute.cave_ambient_brightness";
     public static final String HYBRID_WATER_EFFECT_STRENGTH_ATTR =

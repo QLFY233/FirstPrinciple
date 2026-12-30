@@ -19,6 +19,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
@@ -332,6 +333,15 @@ void testConfigOverridesAndValidation() {
     CHECK(params.debugView == "cluster_density");
     CHECK(hybrid_core::applySceneParamOverride(params, "local_light.max_rays=2", err));
     CHECK(params.maxLocalRaysPerPx == 2u);
+    CHECK(!params.softShadows);
+    CHECK(params.activeClusterMask);
+    CHECK(params.visCacheEnabled);
+    CHECK(hybrid_core::applySceneParamOverride(params, "shadow.soft=true", err));
+    CHECK(params.softShadows);
+    CHECK(hybrid_core::applySceneParamOverride(params, "cluster.active_mask=off", err));
+    CHECK(!params.activeClusterMask);
+    CHECK(hybrid_core::applySceneParamOverride(params, "local_light.vis_cache=0", err));
+    CHECK(!params.visCacheEnabled);
 
     // Unknown keys and bad values must fail loudly.
     CHECK(!hybrid_core::applySceneParamOverride(params, "unknown.key=1", err));
@@ -339,6 +349,9 @@ void testConfigOverridesAndValidation() {
     CHECK(!hybrid_core::applySceneParamOverride(params, "exposure=-1.0", err));
     CHECK(!hybrid_core::applySceneParamOverride(params, "debug.view=invalid_view", err));
     CHECK(!hybrid_core::applySceneParamOverride(params, "local_light.max_rays=9", err));
+    CHECK(!hybrid_core::applySceneParamOverride(params, "shadow.soft=maybe", err));
+    CHECK(!hybrid_core::applySceneParamOverride(params, "cluster.active_mask=invalid", err));
+    CHECK(!hybrid_core::applySceneParamOverride(params, "local_light.vis_cache=2", err));
 }
 
 void testCompareEngineAndRegressionRejection() {
@@ -1024,17 +1037,19 @@ void testFrameContractHelpers() {
 void testLocalLightContract() {
     using namespace hybrid_core;
 
-    // 1. Struct layout / alignment contract checks.
+    // 1. Struct layout / alignment contract checks (M4b locked sizes).
     static_assert(sizeof(HybridLocalLight) == 64u);
     static_assert(alignof(HybridLocalLight) == 16u);
     static_assert(sizeof(HybridCluster) == 32u);
     static_assert(alignof(HybridCluster) == 16u);
-    static_assert(sizeof(HybridClusterUBO) == 176u);
+    static_assert(sizeof(HybridVisCacheEntry) == 16u);
+    static_assert(alignof(HybridVisCacheEntry) == 16u);
+    static_assert(sizeof(HybridClusterUBO) == 192u);
     static_assert(alignof(HybridClusterUBO) == 16u);
-    static_assert(sizeof(HybridLocalLightStats) == 32u);
+    static_assert(sizeof(HybridLocalLightStats) == 48u);
     static_assert(alignof(HybridLocalLightStats) == 16u);
 
-    // 2. Flag packing & 64-bit stable ID round-trip.
+    // 2. Flag packing, epoch round-trip, & 64-bit stable ID round-trip.
     const uint32_t packed = packHybridLightFlags(
         HybridLocalLightKind::HeldMain,
         HybridLocalLightFalloff::Beam,
@@ -1048,18 +1063,67 @@ void testLocalLightContract() {
     CHECK((packed >> kHybridLightEpochShift) == 0x1234u);
 
     HybridLocalLight light{};
+    light.flagsAndKind = packed;
+    CHECK(getHybridLightEpochLo(light) == 0x1234u);
+    setHybridLightEpochLo(light, 0xBEEFu);
+    CHECK(getHybridLightEpochLo(light) == 0xBEEFu);
+    CHECK((light.flagsAndKind & 0xFFFFu) == (packed & 0xFFFFu));
     constexpr uint64_t kTestId = 0xFEDCBA9876543210ull;
     setHybridLightStableId(light, kTestId);
     CHECK(getHybridLightStableId(light) == kTestId);
 
-    // 3. makeHybridClusterUBO sizing and Reverse-Z log depth scale/bias consistency.
+    // 3. makeHybridClusterUBO sizing, M4b flags/cache fields, and Reverse-Z log depth scale/bias consistency.
     const glm::mat4 proj = glm::perspectiveRH_ZO(glm::radians(60.0f), 16.0f / 9.0f, 96.0f, 0.05f);
     const glm::mat4 view(1.0f);
-    const HybridClusterUBO ubo = makeHybridClusterUBO(proj, view, 1280u, 720u, 17u, 99u, 7u);
+    const HybridClusterUBO ubo = makeHybridClusterUBO(
+        proj, view, 1280u, 720u, 17u, 99u, 7u,
+        kHybridClusterZNear, kHybridClusterZFar, kHybridClusterGridZ,
+        kHybridClusterFlagActiveMaskEnabled | kHybridClusterFlagDepthPartitioned,
+        42u, kHybridVisCacheMask, 16u);
     CHECK(ubo.gridX == 80u && ubo.gridY == 45u && ubo.gridZ == kHybridClusterGridZ);
     CHECK(ubo.activeLightCount == 17u);
     CHECK(ubo.maxLocalRaysPerPx == kHybridClusterMaxLights);
     CHECK(ubo.sceneVersion == 7u);
+    CHECK(ubo.flags == (kHybridClusterFlagActiveMaskEnabled | kHybridClusterFlagDepthPartitioned));
+    CHECK(ubo.frameIndex == 42u);
+    CHECK(ubo.visCacheMask == kHybridVisCacheMask);
+    CHECK(ubo.visCacheMaxAge == 16u);
+
+    // 3b. splitCameraHalfCell exactness at origin, negative fractional, and large ±1e6 world coordinates.
+    {
+        const glm::dvec3 testCoords[] = {
+            glm::dvec3(0.0, 0.0, 0.0),
+            glm::dvec3(-0.25, -0.75, -1.0),
+            glm::dvec3(1234567.375, 64.125, 987654.875),
+            glm::dvec3(-1234567.625, -64.875, -987654.125),
+            glm::dvec3(1000000.0001, -1000000.0001, 29999999.75),
+        };
+        for (const glm::dvec3 &pos : testCoords) {
+            glm::ivec3 origin(0);
+            glm::vec3 frac(0.0f);
+            splitCameraHalfCell(pos, origin, frac);
+            CHECK(frac.x >= 0.0f && frac.x < 1.0f);
+            CHECK(frac.y >= 0.0f && frac.y < 1.0f);
+            CHECK(frac.z >= 0.0f && frac.z < 1.0f);
+            const glm::dvec3 reconstructed = (glm::dvec3(origin) + glm::dvec3(frac)) * 0.5;
+            CHECK(std::fabs(reconstructed.x - pos.x) < 1e-5);
+            CHECK(std::fabs(reconstructed.y - pos.y) < 1e-5);
+            CHECK(std::fabs(reconstructed.z - pos.z) < 1e-5);
+        }
+        // Verify exact half-cell integer quantization for a camera-relative point at ±1e6.
+        const glm::dvec3 farCam(-1000000.3, 64.2, 1000000.7);
+        glm::ivec3 origin(0);
+        glm::vec3 frac(0.0f);
+        splitCameraHalfCell(farCam, origin, frac);
+        const glm::dvec3 relOffset(1.6, -0.4, 2.3);
+        const glm::dvec3 worldPt = farCam + relOffset;
+        const glm::ivec3 gpuHalfCell = origin + glm::ivec3(glm::floor(glm::vec3(relOffset) * 2.0f + frac));
+        const glm::ivec3 exactHalfCell(
+            static_cast<int32_t>(std::floor(worldPt.x * 2.0)),
+            static_cast<int32_t>(std::floor(worldPt.y * 2.0)),
+            static_cast<int32_t>(std::floor(worldPt.z * 2.0)));
+        CHECK(gpuHalfCell == exactHalfCell);
+    }
 
     const HybridClusterUBO oddUbo = makeHybridClusterUBO(proj, view, 1001u, 505u, 0u);
     CHECK(oddUbo.gridX == 63u && oddUbo.gridY == 32u);
@@ -1318,6 +1382,87 @@ void testRlSceneLocalLightsAndLabelInvariance() {
     }
 }
 
+void testM4bSoftShadowCacheFixture() {
+    namespace fs = std::filesystem;
+    const fs::path tmpDir = fs::temp_directory_path() / "radiante_m4b_soft_shadow_cache_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    std::string err;
+    CHECK_MSG(hybrid_core::generateM4bSoftShadowCacheFixture(tmpDir.string(), 60u, err), err);
+
+    hybrid_core::RlValidationReport report{};
+    CHECK_MSG(hybrid_core::validateRlScene(tmpDir.string(), report, err), err);
+    CHECK(report.valid);
+    CHECK(report.exitCode == hybrid_core::ExitCode::Ok);
+    CHECK(report.frameCount == 60u);
+    CHECK(report.initialSectionCount == 2u);
+    CHECK(report.initialLightCount == 4u);
+    CHECK(report.eventCount >= 18u);
+
+    hybrid_core::RlScene scene{};
+    CHECK_MSG(hybrid_core::loadRlScene(tmpDir.string(), scene, err), err);
+    CHECK(scene.initialLights.size() == 4u);
+    CHECK(scene.frames.size() == 60u);
+
+    // Phase 0: frames 0..44 have sun disabled; Phase 4: frames 45..59 have sweeping sun enabled.
+    for (uint32_t f = 0; f < 45u; ++f) {
+        CHECK((scene.frames[f].flags & hybrid_core::rlscene_v1::kFrameFlagSunEnabled) == 0u);
+    }
+    for (uint32_t f = 45u; f < 60u; ++f) {
+        CHECK((scene.frames[f].flags & hybrid_core::rlscene_v1::kFrameFlagSunEnabled) != 0u);
+    }
+    CHECK(std::fabs(scene.frames[45].sunDirection[0] - scene.frames[59].sunDirection[0]) > 0.25f);
+
+    // Verify all 5 phase transitions in events.jsonl.
+    uint32_t movingLight303Events = 0u;
+    bool wallOpenedAt25 = false;
+    bool wallClosedAt35 = false;
+    bool pillarPatchedAt45 = false;
+    bool sunEnabledAt45 = false;
+    uint32_t lightsRemovedAt45 = 0u;
+    for (const auto &ev : scene.events) {
+        if (ev.frame >= 15u && ev.frame <= 24u && ev.op == "light.upsert" && ev.light.id == 303ull) {
+            ++movingLight303Events;
+        } else if (ev.frame == 25u && ev.op == "section.remove" && ev.sectionId == "sec_1") {
+            wallOpenedAt25 = true;
+        } else if (ev.frame == 35u && ev.op == "section.patch" && ev.sectionId == "sec_1") {
+            wallClosedAt35 = true;
+        } else if (ev.frame == 45u && ev.op == "section.patch" && ev.sectionId == "sec_2") {
+            pillarPatchedAt45 = true;
+        } else if (ev.frame == 45u && ev.op == "weather.set" && ev.hasSunEnabled && ev.sunEnabled) {
+            sunEnabledAt45 = true;
+        } else if (ev.frame == 45u && ev.op == "light.remove") {
+            ++lightsRemovedAt45;
+        }
+    }
+    CHECK(movingLight303Events == 10u);
+    CHECK(wallOpenedAt25);
+    CHECK(wallClosedAt35);
+    CHECK(pillarPatchedAt45);
+    CHECK(sunEnabledAt45);
+    CHECK(lightsRemovedAt45 == 4u);
+
+    // Strict zero-semantic-label check on manifest.json and events.jsonl.
+    auto checkNoSemanticLabels = [&](const fs::path &filePath) {
+        std::ifstream ifs(filePath, std::ios::binary);
+        CHECK(ifs.is_open());
+        const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        const char *forbidden[] = {
+            "\"block_name\"", "\"is_indoor\"", "\"room_type\"", "\"scene_type\"",
+            "\"structure_tag\"", "\"semantic\"", "\"label\"",
+        };
+        for (const char *tok : forbidden) {
+            CHECK_MSG(text.find(tok) == std::string::npos,
+                      std::string("Found disallowed semantic key ") + tok + " in " + filePath.string());
+        }
+    };
+    checkNoSemanticLabels(tmpDir / "manifest.json");
+    checkNoSemanticLabels(tmpDir / "events.jsonl");
+
+    fs::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1335,6 +1480,7 @@ int main() {
     testFrameContractHelpers();
     testLocalLightContract();
     testRlSceneLocalLightsAndLabelInvariance();
+    testM4bSoftShadowCacheFixture();
 
     if (gFailures != 0) {
         std::cerr << "hybrid_core_tests: " << gFailures << " failure(s)\n";

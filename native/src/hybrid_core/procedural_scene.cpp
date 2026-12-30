@@ -2,12 +2,17 @@
 
 #include "hybrid_core/frame_contract.hpp"
 #include "hybrid_core/local_light_contract.hpp"
+#include "hybrid_core/rlscene.hpp"
+#include "hybrid_core/rlscene_format.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace hybrid_core {
 
@@ -306,6 +311,27 @@ bool applySceneParamOverride(HybridSceneParams &params,
             return false;
         }
     }
+    if (key == "shadow.soft") {
+        if (!parseBool(val, params.softShadows)) {
+            errorOut = "Invalid bool for shadow.soft: '" + val + "'.";
+            return false;
+        }
+        return true;
+    }
+    if (key == "cluster.active_mask") {
+        if (!parseBool(val, params.activeClusterMask)) {
+            errorOut = "Invalid bool for cluster.active_mask: '" + val + "'.";
+            return false;
+        }
+        return true;
+    }
+    if (key == "local_light.vis_cache") {
+        if (!parseBool(val, params.visCacheEnabled)) {
+            errorOut = "Invalid bool for local_light.vis_cache: '" + val + "'.";
+            return false;
+        }
+        return true;
+    }
 
     errorOut = "Unknown config parameter key: '" + key + "'.";
     return false;
@@ -363,7 +389,514 @@ nlohmann::json toJson(const HybridSceneParams &params) {
         {"pillar.present", params.pillarPresent},
         {"debug.view", params.debugView},
         {"local_light.max_rays", params.maxLocalRaysPerPx},
+        {"shadow.soft", params.softShadows},
+        {"cluster.active_mask", params.activeClusterMask},
+        {"local_light.vis_cache", params.visCacheEnabled},
     };
+}
+
+bool generateM4bSoftShadowCacheFixture(const std::string &outDir,
+                                       uint32_t numFrames,
+                                       std::string &errorOut) {
+    namespace fs = std::filesystem;
+    if (outDir.empty() || numFrames == 0u || numFrames > 100000u) {
+        errorOut = "Invalid M4b fixture parameters (outDir empty or numFrames out of [1, 100000]).";
+        return false;
+    }
+
+    const fs::path root(outDir);
+    std::error_code ec;
+    fs::create_directories(root / "cameras", ec);
+    fs::create_directories(root / "meshes", ec);
+    fs::create_directories(root / "textures", ec);
+    if (ec) {
+        errorOut = "Failed to create M4b fixture directories: " + ec.message();
+        return false;
+    }
+
+    auto packRgba8 = [](float r, float g, float b, float a = 1.0f) -> uint32_t {
+        auto toByte = [](float v) -> uint32_t {
+            const float c = std::clamp(v, 0.0f, 1.0f);
+            return static_cast<uint32_t>(std::lround(c * 255.0f)) & 0xFFu;
+        };
+        return toByte(r) | (toByte(g) << 8u) | (toByte(b) << 16u) | (toByte(a) << 24u);
+    };
+
+    auto appendRlBoxLocal = [](std::vector<rlscene_v1::RlSceneVertex> &verts,
+                               std::vector<uint32_t> &indices,
+                               glm::vec3 pMin,
+                               glm::vec3 pMax,
+                               uint32_t colorRgba8,
+                               uint32_t textureId,
+                               uint32_t materialId,
+                               uint32_t packedFlags,
+                               float roughness,
+                               float uvScale = 0.5f) {
+        auto addFace = [&](glm::vec3 p0, glm::vec3 p1, glm::vec3 p2, glm::vec3 p3,
+                           glm::vec3 n, float uSpan, float vSpan) {
+            const uint32_t base = static_cast<uint32_t>(verts.size());
+            const glm::vec3 pts[4] = {p0, p1, p2, p3};
+            const glm::vec2 uvs[4] = {
+                {0.0f, vSpan},
+                {uSpan, vSpan},
+                {uSpan, 0.0f},
+                {0.0f, 0.0f},
+            };
+            for (int i = 0; i < 4; ++i) {
+                rlscene_v1::RlSceneVertex v{};
+                v.pos[0] = pts[i].x;
+                v.pos[1] = pts[i].y;
+                v.pos[2] = pts[i].z;
+                v.normal[0] = n.x;
+                v.normal[1] = n.y;
+                v.normal[2] = n.z;
+                v.uv[0] = uvs[i].x * uvScale;
+                v.uv[1] = uvs[i].y * uvScale;
+                v.colorRgba8 = colorRgba8;
+                v.textureId = textureId;
+                v.materialId = materialId;
+                v.packedFlags = packedFlags;
+                v.roughness = roughness;
+                v.emission = 0.0f;
+                v.lightUvPacked = 0x000F0000u;
+                verts.push_back(v);
+            }
+            indices.push_back(base + 0u);
+            indices.push_back(base + 1u);
+            indices.push_back(base + 2u);
+            indices.push_back(base + 0u);
+            indices.push_back(base + 2u);
+            indices.push_back(base + 3u);
+        };
+
+        const float x0 = pMin.x, y0 = pMin.y, z0 = pMin.z;
+        const float x1 = pMax.x, y1 = pMax.y, z1 = pMax.z;
+        const float dx = x1 - x0;
+        const float dy = y1 - y0;
+        const float dz = z1 - z0;
+
+        addFace({x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}, {0.0f, 0.0f, 1.0f}, dx, dy);
+        addFace({x1, y0, z0}, {x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {0.0f, 0.0f, -1.0f}, dx, dy);
+        addFace({x1, y0, z1}, {x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {1.0f, 0.0f, 0.0f}, dz, dy);
+        addFace({x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}, {-1.0f, 0.0f, 0.0f}, dz, dy);
+        addFace({x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}, {x0, y1, z0}, {0.0f, 1.0f, 0.0f}, dx, dz);
+        addFace({x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}, {0.0f, -1.0f, 0.0f}, dx, dz);
+    };
+
+    auto writeFileHashed = [&](const fs::path &p, const std::vector<uint8_t> &bytes, std::string &shaOut) -> bool {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            errorOut = "Failed to open file for writing: " + p.string();
+            return false;
+        }
+        if (!bytes.empty()) {
+            ofs.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        if (!ofs.good()) {
+            errorOut = "Failed while writing file: " + p.string();
+            return false;
+        }
+        shaOut = rlscene_v1::InlineSha256::hashBytesHex(bytes.data(), bytes.size());
+        return true;
+    };
+
+    auto encodeVerts = [](const std::vector<rlscene_v1::RlSceneVertex> &verts) {
+        std::vector<uint8_t> out(verts.size() * rlscene_v1::kVertexStrideBytes);
+        for (size_t i = 0; i < verts.size(); ++i) {
+            rlscene_v1::encodeRlSceneVertex(verts[i], out.data() + i * rlscene_v1::kVertexStrideBytes);
+        }
+        return out;
+    };
+
+    auto encodeIdxs = [](const std::vector<uint32_t> &indices) {
+        std::vector<uint8_t> out(indices.size() * 4u);
+        for (size_t i = 0; i < indices.size(); ++i) {
+            rlscene_v1::detail::writeU32LE(out.data() + i * 4u, indices[i]);
+        }
+        return out;
+    };
+
+    constexpr uint32_t kWidth = 1280u;
+    constexpr uint32_t kHeight = 720u;
+    constexpr uint32_t kTexDim = 64u;
+    constexpr double kOriginX = 4096.0;
+    constexpr double kOriginY = 64.0;
+    constexpr double kOriginZ = -4096.0;
+
+    // 1. Two deterministic neutral textures.
+    std::vector<uint8_t> tex0(static_cast<size_t>(kTexDim) * kTexDim * 4u, 255u);
+    std::vector<uint8_t> tex1(static_cast<size_t>(kTexDim) * kTexDim * 4u, 255u);
+    for (uint32_t y = 0; y < kTexDim; ++y) {
+        for (uint32_t x = 0; x < kTexDim; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * kTexDim + x) * 4u;
+            const bool checker = (((x / 8u) + (y / 8u)) & 1u) != 0u;
+            const uint8_t v0 = checker ? 176u : 152u;
+            tex0[idx + 0] = v0;
+            tex0[idx + 1] = v0;
+            tex0[idx + 2] = static_cast<uint8_t>(std::min<uint32_t>(v0 + 4u, 255u));
+            tex0[idx + 3] = 255u;
+
+            const bool seam = (y % 16u == 0u) || (x % 32u == 0u);
+            const uint8_t v1 = seam ? 120u : 184u;
+            tex1[idx + 0] = v1;
+            tex1[idx + 1] = static_cast<uint8_t>(v1 - 16u);
+            tex1[idx + 2] = static_cast<uint8_t>(v1 - 36u);
+            tex1[idx + 3] = 255u;
+        }
+    }
+
+    std::string tex0Sha, tex1Sha;
+    if (!writeFileHashed(root / "textures" / "tex_0.rgba8", tex0, tex0Sha) ||
+        !writeFileHashed(root / "textures" / "tex_1.rgba8", tex1, tex1Sha)) {
+        return false;
+    }
+
+    const uint32_t kTexTintFlags = rlscene_v1::kVertexFlagUseTexture | rlscene_v1::kVertexFlagUseColorLayer;
+    const uint32_t kColorOnlyFlags = rlscene_v1::kVertexFlagUseColorLayer;
+
+    // 2. Section 0: open-top dual-compartment enclosure (floor, back wall, outer side walls).
+    // Open top allows overhead sun sweep in Phase 4 while Phases 0..3 keep sun disabled and seal +X via sec_1.
+    std::vector<rlscene_v1::RlSceneVertex> sec0Verts;
+    std::vector<uint32_t> sec0Idx;
+    appendRlBoxLocal(sec0Verts, sec0Idx, {-6.0f, -0.5f, -4.5f}, {6.0f, 0.0f, 5.5f},
+                     packRgba8(0.88f, 0.88f, 0.90f), 0u, 1u, kTexTintFlags, 0.88f);
+    appendRlBoxLocal(sec0Verts, sec0Idx, {-6.0f, 0.0f, -4.5f}, {6.0f, 4.5f, -4.0f},
+                     packRgba8(0.92f, 0.90f, 0.88f), 1u, 2u, kTexTintFlags, 0.82f);
+    appendRlBoxLocal(sec0Verts, sec0Idx, {-6.0f, 0.0f, -4.0f}, {-5.5f, 4.5f, 4.5f},
+                     packRgba8(0.86f, 0.86f, 0.88f), 0u, 3u, kTexTintFlags, 0.85f);
+    appendRlBoxLocal(sec0Verts, sec0Idx, {5.5f, 0.0f, -4.0f}, {6.0f, 4.5f, 4.5f},
+                     packRgba8(0.86f, 0.86f, 0.88f), 0u, 3u, kTexTintFlags, 0.85f);
+
+    // 3. Section 1: solid 1-block-thick dividing wall x in [-0.5, 0.5], y in [0.0, 4.5], z in [-4.5, 5.5].
+    std::vector<rlscene_v1::RlSceneVertex> sec1Verts;
+    std::vector<uint32_t> sec1Idx;
+    appendRlBoxLocal(sec1Verts, sec1Idx, {-0.5f, 0.0f, -4.5f}, {0.5f, 4.5f, 5.5f},
+                     packRgba8(0.76f, 0.75f, 0.72f), 0u, 4u, kTexTintFlags, 0.84f);
+
+    // 4. Section 2 (patched in for Phase 4): floating pillar casting an elevated penumbra across the floor.
+    std::vector<rlscene_v1::RlSceneVertex> sec2Verts;
+    std::vector<uint32_t> sec2Idx;
+    appendRlBoxLocal(sec2Verts, sec2Idx, {-1.1f, 1.5f, -1.6f}, {1.1f, 3.6f, -0.2f},
+                     packRgba8(0.32f, 0.34f, 0.38f), rlscene_v1::kInvalidTextureId, 5u, kColorOnlyFlags, 0.86f);
+
+    const std::vector<uint8_t> sec0V = encodeVerts(sec0Verts);
+    const std::vector<uint8_t> sec0I = encodeIdxs(sec0Idx);
+    const std::vector<uint8_t> sec1V = encodeVerts(sec1Verts);
+    const std::vector<uint8_t> sec1I = encodeIdxs(sec1Idx);
+    const std::vector<uint8_t> sec2V = encodeVerts(sec2Verts);
+    const std::vector<uint8_t> sec2I = encodeIdxs(sec2Idx);
+
+    std::string sec0VSha, sec0ISha, sec1VSha, sec1ISha, sec2VSha, sec2ISha;
+    if (!writeFileHashed(root / "meshes" / "sec_0_r0.vbuf", sec0V, sec0VSha) ||
+        !writeFileHashed(root / "meshes" / "sec_0_r0.ibuf", sec0I, sec0ISha) ||
+        !writeFileHashed(root / "meshes" / "sec_1_r0.vbuf", sec1V, sec1VSha) ||
+        !writeFileHashed(root / "meshes" / "sec_1_r0.ibuf", sec1I, sec1ISha) ||
+        !writeFileHashed(root / "meshes" / "sec_2_r0.vbuf", sec2V, sec2VSha) ||
+        !writeFileHashed(root / "meshes" / "sec_2_r0.ibuf", sec2I, sec2ISha)) {
+        return false;
+    }
+
+    // Phase boundaries: exact [0..14], [15..24], [25..34], [35..44], [45..59] for default 60 frames.
+    const uint32_t fP1 = (numFrames == 60u) ? 15u : (numFrames * 15u) / 60u;
+    const uint32_t fP2 = (numFrames == 60u) ? 25u : std::max(fP1 + 1u, (numFrames * 25u) / 60u);
+    const uint32_t fP3 = (numFrames == 60u) ? 35u : std::max(fP2 + 1u, (numFrames * 35u) / 60u);
+    const uint32_t fP4 = (numFrames == 60u) ? 45u : std::max(fP3 + 1u, (numFrames * 45u) / 60u);
+
+    // 5. Camera records: stationary clear view covering both compartments & central floating pillar shadow.
+    std::vector<uint8_t> framesBytes(static_cast<size_t>(numFrames) * rlscene_v1::kFrameRecordBytes);
+    const glm::vec3 eyeLocal(0.0f, 3.2f, 8.6f);
+    const glm::vec3 targetLocal(0.0f, 1.4f, -1.2f);
+    const glm::mat4 viewMat = glm::lookAtRH(glm::vec3(0.0f), targetLocal - eyeLocal, glm::vec3(0.0f, 1.0f, 0.0f));
+    const float aspect = static_cast<float>(kWidth) / static_cast<float>(kHeight);
+    glm::mat4 projMat = glm::perspectiveRH_ZO(glm::radians(60.0f), aspect, 0.1f, 160.0f);
+    projMat[1][1] *= -1.0f; // Vulkan top-left Y-down
+
+    for (uint32_t f = 0; f < numFrames; ++f) {
+        rlscene_v1::RlFrameRecord rec{};
+        rec.frameIndex = f;
+        rec.seed = 40801u + f;
+        rec.width = kWidth;
+        rec.height = kHeight;
+        rec.cameraPos[0] = kOriginX + static_cast<double>(eyeLocal.x);
+        rec.cameraPos[1] = kOriginY + static_cast<double>(eyeLocal.y);
+        rec.cameraPos[2] = kOriginZ + static_cast<double>(eyeLocal.z);
+        std::memcpy(rec.cameraViewMat, &viewMat[0][0], 16u * sizeof(float));
+        std::memcpy(rec.cameraProjMat, &projMat[0][0], 16u * sizeof(float));
+        rec.gameTime = static_cast<float>(f) / 60.0f;
+        rec.rainGradient = 0.0f;
+        rec.skyType = 0u;
+        rec.exposure = 1.0f;
+        rec.fogColor[0] = 0.0f;
+        rec.fogColor[1] = 0.0f;
+        rec.fogColor[2] = 0.0f;
+        rec.fogColor[3] = 1.0f;
+        rec.fogStart = 64.0f;
+        rec.fogEnd = 160.0f;
+
+        if (f >= fP4 && fP4 < numFrames) {
+            const uint32_t span = std::max(numFrames - 1u - fP4, 1u);
+            const float t = static_cast<float>(f - fP4) / static_cast<float>(span);
+            const float azDeg = -32.0f + 64.0f * t;
+            const glm::vec3 sDir = sunDirectionFromAngles(azDeg, 42.0f);
+            rec.sunDirection[0] = sDir.x;
+            rec.sunDirection[1] = sDir.y;
+            rec.sunDirection[2] = sDir.z;
+            rec.fogColor[0] = 0.45f;
+            rec.fogColor[1] = 0.62f;
+            rec.fogColor[2] = 0.85f;
+            rec.flags = rlscene_v1::kFrameFlagSunEnabled;
+        } else {
+            rec.sunDirection[0] = 0.0f;
+            rec.sunDirection[1] = 1.0f;
+            rec.sunDirection[2] = 0.0f;
+            rec.flags = 0u;
+        }
+
+        rlscene_v1::encodeRlFrameRecord(
+            rec, framesBytes.data() + static_cast<size_t>(f) * rlscene_v1::kFrameRecordBytes);
+    }
+
+    std::string framesSha;
+    if (!writeFileHashed(root / "cameras" / "frames.bin", framesBytes, framesSha)) {
+        return false;
+    }
+
+    // 6. Phase 0: 4 static local lights in -X compartment (> maxLocalRays=2 so cache warms up lights #3 & #4).
+    auto makeWorldLight = [&](uint64_t id,
+                              double lx, double ly, double lz,
+                              float r, float g, float b,
+                              float range, float radius) -> RlLocalLight {
+        RlLocalLight l{};
+        l.id = id;
+        l.position = {kOriginX + lx, kOriginY + ly, kOriginZ + lz};
+        l.color = {r, g, b};
+        l.range = range;
+        l.radius = radius;
+        l.kind = rlscene_v1::kLightKindBlockPoint;
+        l.falloff = rlscene_v1::kLightFalloffFlame;
+        l.flags = 0u;
+        l.priorityBias = 1.0f;
+        return l;
+    };
+
+    const std::vector<RlLocalLight> initialLights = {
+        makeWorldLight(301ull, -4.2, 2.2, -2.8, 11.0f, 6.5f, 2.2f, 14.0f, 0.15f),
+        makeWorldLight(302ull, -1.6, 2.2, -2.8, 2.2f, 7.5f, 11.0f, 14.0f, 0.15f),
+        makeWorldLight(303ull, -4.0, 1.8, 0.2, 2.5f, 10.5f, 3.5f, 14.0f, 0.15f),
+        makeWorldLight(304ull, -1.8, 1.8, 0.2, 10.0f, 2.8f, 8.5f, 14.0f, 0.15f),
+    };
+
+    // 7. Build events.jsonl timeline with strictly monotonic (frame, seq) and pure numeric fields.
+    std::ostringstream evStream;
+    auto emitEv = [&](uint32_t frame, uint32_t seq, const std::string &op, nlohmann::json body) {
+        body["frame"] = frame;
+        body["seq"] = seq;
+        body["op"] = op;
+        evStream << body.dump() << "\n";
+    };
+
+    // Phase 1: continuous per-frame motion of Light #3 (id=303) to exercise sourceEpochLo invalidation.
+    if (fP1 < fP2 && fP1 < numFrames) {
+        const uint32_t endP1 = std::min(fP2, numFrames);
+        const uint32_t steps = std::max(endP1 - fP1, 1u);
+        for (uint32_t f = fP1; f < endP1; ++f) {
+            const double t = static_cast<double>(f - fP1 + 1u) / static_cast<double>(steps);
+            const double lx = -4.0 + 2.4 * t;
+            const double ly = 1.8 + 0.7 * t;
+            const double lz = 0.2 - 2.7 * t;
+            emitEv(f, 0u, "light.upsert", toRlLocalLightJson(
+                makeWorldLight(303ull, lx, ly, lz, 2.5f, 10.5f, 3.5f, 14.0f, 0.15f)));
+        }
+    }
+
+    // Phase 2: open dividing wall (section.remove) -> sceneVersion bump, immediate first-frame illumination.
+    if (fP2 < numFrames) {
+        emitEv(fP2, 0u, "section.remove", nlohmann::json{{"id", "sec_1"}});
+    }
+
+    // Phase 3: close dividing wall (section.patch) -> sceneVersion bump, immediate first-frame 0.0000 dark room.
+    if (fP3 < numFrames) {
+        emitEv(fP3, 0u, "section.patch", nlohmann::json{
+            {"id", "sec_1"},
+            {"originBlocks", {kOriginX, kOriginY, kOriginZ}},
+            {"vertexBuffer", "sec_1_r0_vbuf"},
+            {"indexBuffer", "sec_1_r0_ibuf"},
+            {"revision", 1u},
+            {"alphaMode", rlscene_v1::kAlphaModeOpaque},
+        });
+    }
+
+    // Phase 4: remove local lights & divider wall, add floating pillar sec_2, enable sweeping sun.
+    if (fP4 < numFrames) {
+        uint32_t seq = 0u;
+        emitEv(fP4, seq++, "light.remove", nlohmann::json{{"id", 301ull}});
+        emitEv(fP4, seq++, "light.remove", nlohmann::json{{"id", 302ull}});
+        emitEv(fP4, seq++, "light.remove", nlohmann::json{{"id", 303ull}});
+        emitEv(fP4, seq++, "light.remove", nlohmann::json{{"id", 304ull}});
+        emitEv(fP4, seq++, "section.remove", nlohmann::json{{"id", "sec_1"}});
+        emitEv(fP4, seq++, "section.patch", nlohmann::json{
+            {"id", "sec_2"},
+            {"originBlocks", {kOriginX, kOriginY, kOriginZ}},
+            {"vertexBuffer", "sec_2_r0_vbuf"},
+            {"indexBuffer", "sec_2_r0_ibuf"},
+            {"revision", 0u},
+            {"alphaMode", rlscene_v1::kAlphaModeOpaque},
+        });
+        emitEv(fP4, seq++, "weather.set", nlohmann::json{{"sunEnabled", true}});
+    }
+
+    {
+        std::ofstream efs(root / "events.jsonl", std::ios::binary | std::ios::trunc);
+        if (!efs.is_open()) {
+            errorOut = "Failed to open events.jsonl for writing.";
+            return false;
+        }
+        const std::string evText = evStream.str();
+        efs.write(evText.data(), static_cast<std::streamsize>(evText.size()));
+        if (!efs.good()) {
+            errorOut = "Failed while writing events.jsonl.";
+            return false;
+        }
+    }
+
+    auto makeBufJson = [](const std::string &id,
+                          const std::string &path,
+                          const std::string &kind,
+                          const std::string &format,
+                          uint64_t stride,
+                          uint64_t count,
+                          uint64_t byteLength,
+                          const std::string &sha) {
+        return nlohmann::json{
+            {"id", id},
+            {"path", path},
+            {"kind", kind},
+            {"format", format},
+            {"endian", "little"},
+            {"offset", 0u},
+            {"stride", stride},
+            {"count", count},
+            {"byteLength", byteLength},
+            {"sha256", sha},
+        };
+    };
+
+    nlohmann::json lightsJson = nlohmann::json::array();
+    for (const auto &l : initialLights) {
+        lightsJson.push_back(toRlLocalLightJson(l));
+    }
+
+    nlohmann::json manifest{
+        {"schema", rlscene_v1::kSchema},
+        {"majorVersion", rlscene_v1::kMajorVersion},
+        {"id", rlscene_v1::sanitizeSceneId("synth-cache-" + std::to_string(numFrames) + "f")},
+        {"source", {
+            {"kind", "procedural"},
+            {"generator", "renderlab_m4b_fixture"},
+            {"revision", 1u},
+        }},
+        {"units", {
+            {"blockMeters", 1.0},
+            {"up", "+Y"},
+            {"uvOrigin", "top-left"},
+        }},
+        {"worldOriginBlocks", {kOriginX, kOriginY, kOriginZ}},
+        {"frame", {
+            {"dt", 1.0 / 60.0},
+            {"seed", 40801u},
+            {"first", 0u},
+            {"last", numFrames - 1u},
+        }},
+        {"camera", {
+            {"framesBuffer", "cameras_frames"},
+        }},
+        {"weather", {
+            {"rain", 0.0},
+            {"sunEnabled", false},
+            {"skyType", 0u},
+        }},
+        {"events", "events.jsonl"},
+        {"lights", lightsJson},
+        {"buffers", nlohmann::json::array({
+            makeBufJson("cameras_frames", "cameras/frames.bin", "frame_records", "rl_frame_record_v1",
+                        rlscene_v1::kFrameRecordBytes, numFrames, framesBytes.size(), framesSha),
+            makeBufJson("tex_0", "textures/tex_0.rgba8", "texture", "rgba8_srgb",
+                        4u, static_cast<uint64_t>(kTexDim) * kTexDim, tex0.size(), tex0Sha),
+            makeBufJson("tex_1", "textures/tex_1.rgba8", "texture", "rgba8_srgb",
+                        4u, static_cast<uint64_t>(kTexDim) * kTexDim, tex1.size(), tex1Sha),
+            makeBufJson("sec_0_r0_vbuf", "meshes/sec_0_r0.vbuf", "vertex", "rl_scene_vertex_v1",
+                        rlscene_v1::kVertexStrideBytes, sec0Verts.size(), sec0V.size(), sec0VSha),
+            makeBufJson("sec_0_r0_ibuf", "meshes/sec_0_r0.ibuf", "index", "uint32",
+                        4u, sec0Idx.size(), sec0I.size(), sec0ISha),
+            makeBufJson("sec_1_r0_vbuf", "meshes/sec_1_r0.vbuf", "vertex", "rl_scene_vertex_v1",
+                        rlscene_v1::kVertexStrideBytes, sec1Verts.size(), sec1V.size(), sec1VSha),
+            makeBufJson("sec_1_r0_ibuf", "meshes/sec_1_r0.ibuf", "index", "uint32",
+                        4u, sec1Idx.size(), sec1I.size(), sec1ISha),
+            makeBufJson("sec_2_r0_vbuf", "meshes/sec_2_r0.vbuf", "vertex", "rl_scene_vertex_v1",
+                        rlscene_v1::kVertexStrideBytes, sec2Verts.size(), sec2V.size(), sec2VSha),
+            makeBufJson("sec_2_r0_ibuf", "meshes/sec_2_r0.ibuf", "index", "uint32",
+                        4u, sec2Idx.size(), sec2I.size(), sec2ISha),
+        })},
+        {"textures", nlohmann::json::array({
+            {
+                {"id", 0u},
+                {"name", "tex_0"},
+                {"width", kTexDim},
+                {"height", kTexDim},
+                {"format", "rgba8_srgb"},
+                {"buffer", "tex_0"},
+                {"path", "textures/tex_0.rgba8"},
+            },
+            {
+                {"id", 1u},
+                {"name", "tex_1"},
+                {"width", kTexDim},
+                {"height", kTexDim},
+                {"format", "rgba8_srgb"},
+                {"buffer", "tex_1"},
+                {"path", "textures/tex_1.rgba8"},
+            },
+        })},
+        {"sections", nlohmann::json::array({
+            {
+                {"id", "sec_0"},
+                {"originBlocks", {kOriginX, kOriginY, kOriginZ}},
+                {"vertexBuffer", "sec_0_r0_vbuf"},
+                {"indexBuffer", "sec_0_r0_ibuf"},
+                {"vertexCount", sec0Verts.size()},
+                {"indexCount", sec0Idx.size()},
+                {"revision", 0u},
+                {"alphaMode", rlscene_v1::kAlphaModeOpaque},
+            },
+            {
+                {"id", "sec_1"},
+                {"originBlocks", {kOriginX, kOriginY, kOriginZ}},
+                {"vertexBuffer", "sec_1_r0_vbuf"},
+                {"indexBuffer", "sec_1_r0_ibuf"},
+                {"vertexCount", sec1Verts.size()},
+                {"indexCount", sec1Idx.size()},
+                {"revision", 0u},
+                {"alphaMode", rlscene_v1::kAlphaModeOpaque},
+            },
+        })},
+    };
+
+    {
+        std::ofstream mfs(root / "manifest.json", std::ios::binary | std::ios::trunc);
+        if (!mfs.is_open()) {
+            errorOut = "Failed to open manifest.json for writing.";
+            return false;
+        }
+        const std::string mText = manifest.dump(2) + "\n";
+        mfs.write(mText.data(), static_cast<std::streamsize>(mText.size()));
+        if (!mfs.good()) {
+            errorOut = "Failed while writing manifest.json.";
+            return false;
+        }
+    }
+
+    errorOut.clear();
+    return true;
 }
 
 } // namespace hybrid_core

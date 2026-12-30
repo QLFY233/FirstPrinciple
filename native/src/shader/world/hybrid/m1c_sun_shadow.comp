@@ -30,6 +30,8 @@ layout(std140, set = 0, binding = 10) uniform LightingUniforms {
     vec4 params0;             // x = shadowBias, y = ambientScale, z = exposure, w = reserved
     vec4 fogColorAndRain;     // rgb = fog/horizon color, a = rainGradient [0..1]
     uvec4 flags;              // x = width, y = height, z = traceSunRays (1 = enabled, 0 = off), w = debugView
+    ivec4 cameraCellOrigin;   // xyz = splitCameraHalfCell origin, w = sceneVersion
+    vec4 cameraCellFrac;      // xyz = splitCameraHalfCell frac, w = softShadowSunHalfAngleRad (0.0 = hard ref)
 } ubo;
 
 layout(std430, set = 0, binding = 11) readonly buffer HybridLightList {
@@ -55,11 +57,19 @@ layout(std140, set = 0, binding = 13) uniform HybridClusterUBOBlock {
     uint screenHeight;
     uint maxLocalRaysPerPx;
     uint sceneVersion;
+    uint flags;
+    uint frameIndex;
+    uint visCacheMask;
+    uint visCacheMaxAge;
 } uCluster;
 
 layout(std430, set = 0, binding = 14) buffer HybridLocalLightStatsBlock {
     HybridLocalLightStats uLocalStats;
 };
+
+layout(std430, set = 0, binding = 15) buffer HybridVisCacheBuffer {
+    HybridVisCacheEntry entries[];
+} uVisCache;
 
 const uint HYBRID_DEBUG_OFF = 0u;
 const uint HYBRID_DEBUG_ALBEDO = 1u;
@@ -80,6 +90,9 @@ shared uint sLocalDispatched;
 shared uint sLocalLit;
 shared uint sLocalOccluded;
 shared uint sLocalSkipped;
+shared uint sVisCacheHits;
+shared uint sVisCacheMisses;
+shared uint sVisCacheWrites;
 
 vec3 linearToSrgb(vec3 c) {
     vec3 clamped = max(c, vec3(0.0));
@@ -109,6 +122,9 @@ void main() {
         sLocalLit = 0u;
         sLocalOccluded = 0u;
         sLocalSkipped = 0u;
+        sVisCacheHits = 0u;
+        sVisCacheMisses = 0u;
+        sVisCacheWrites = 0u;
     }
     memoryBarrierShared();
     barrier();
@@ -163,8 +179,18 @@ void main() {
             float ndotl = max(dot(N, sunDir), 0.0);
 
             float sunVisibility = 0.0;
+            bool softShadowsEnabled = (ubo.cameraCellFrac.w > 1e-6);
             if (ubo.flags.z == 1u && ndotl > 0.0) {
                 atomicAdd(sDispatchedRays, 1u);
+
+                vec3 sunRayDir = sunDir;
+                if (softShadowsEnabled) {
+                    vec2 uSun = hybridShadowNoise2D(uvec2(px), uCluster.frameIndex, 0u);
+                    vec3 jitteredDir = hybridSampleConeDirection(sunDir, ubo.cameraCellFrac.w, uSun);
+                    if (dot(N, jitteredDir) > 1e-4) {
+                        sunRayDir = jitteredDir;
+                    }
+                }
 
                 rayQueryEXT rq;
                 rayQueryInitializeEXT(
@@ -174,7 +200,7 @@ void main() {
                     0xFFu,
                     rayOrigin,
                     0.001,
-                    sunDir,
+                    sunRayDir,
                     512.0
                 );
                 while (rayQueryProceedEXT(rq)) {
@@ -189,7 +215,8 @@ void main() {
                 }
             }
 
-            // Clustered local lights + Top 1-2 hardware Ray Query hard shadows (never add unverified direct light).
+            // Clustered local lights + Top-K hardware Ray Query shadows + World-Space Visibility Cache & Rotation
+            // (Iron law: never add direct light without RT ray evidence or a valid version/epoch-matched cache hit).
             vec3 localDirect = vec3(0.0);
             uint clusterCount = 0u;
             uint clusterOverflow = 0u;
@@ -211,14 +238,14 @@ void main() {
                 clusterOverflow = cluster.overflow;
 
                 uint candCount = min(clusterCount, HYBRID_CLUSTER_MAX_LIGHTS);
-                uint maxBudget = min(uCluster.maxLocalRaysPerPx, 2u);
+                uint maxBudget = min(uCluster.maxLocalRaysPerPx, HYBRID_CLUSTER_MAX_LIGHTS);
                 float viewLen = length(camRelPos);
                 vec3 V = (viewLen > 1e-6) ? (-camRelPos / viewLen) : vec3(0.0, 0.0, 1.0);
 
-                uint selIdx[2] = uint[2](0xFFFFFFFFu, 0xFFFFFFFFu);
-                float selScore[2] = float[2](-1.0, -1.0);
-                vec3 selContrib[2] = vec3[2](vec3(0.0), vec3(0.0));
-                uint positiveCandidates = 0u;
+                uint cLightIdx[HYBRID_CLUSTER_MAX_LIGHTS];
+                float cScore[HYBRID_CLUSTER_MAX_LIGHTS];
+                vec3 cContrib[HYBRID_CLUSTER_MAX_LIGHTS];
+                uint posCount = 0u;
 
                 for (uint i = 0u; i < candCount; ++i) {
                     uint lightIdx = hybridUnpackClusterLightIndex(cluster.packedIdx, i);
@@ -231,68 +258,175 @@ void main() {
                     if (luma <= 1e-6) {
                         continue;
                     }
-                    positiveCandidates += 1u;
-                    if (maxBudget == 0u) {
-                        continue;
+                    cLightIdx[posCount] = lightIdx;
+                    cScore[posCount] = luma * max(l.priorityBias, 0.0);
+                    cContrib[posCount] = unshadowed;
+                    posCount += 1u;
+                }
+
+                // Descending insertion sort by priority-weighted score (deterministic tie-break by lightIdx ascending).
+                for (uint i = 1u; i < posCount; ++i) {
+                    uint keyIdx = cLightIdx[i];
+                    float keyScore = cScore[i];
+                    vec3 keyContrib = cContrib[i];
+                    uint j = i;
+                    while (j > 0u &&
+                           (cScore[j - 1u] < keyScore || (cScore[j - 1u] == keyScore && cLightIdx[j - 1u] > keyIdx))) {
+                        cLightIdx[j] = cLightIdx[j - 1u];
+                        cScore[j] = cScore[j - 1u];
+                        cContrib[j] = cContrib[j - 1u];
+                        j -= 1u;
                     }
-                    float score = luma * max(l.priorityBias, 0.0);
-                    if (score > selScore[0]) {
-                        if (maxBudget >= 2u) {
-                            selScore[1] = selScore[0];
-                            selIdx[1] = selIdx[0];
-                            selContrib[1] = selContrib[0];
+                    cLightIdx[j] = keyIdx;
+                    cScore[j] = keyScore;
+                    cContrib[j] = keyContrib;
+                }
+
+                // Half-block world quantization nudged 1 cm along N to stay strictly on the surface's side of block planes.
+                ivec3 worldHalfCell = ubo.cameraCellOrigin.xyz +
+                                      ivec3(floor((camRelPos + N * 0.01) * 2.0 + ubo.cameraCellFrac.xyz));
+                uint normalAxis = hybridNormalAxis6(N);
+                bool cacheEnabled = (uCluster.visCacheMask != 0u);
+
+                bool cHit[HYBRID_CLUSTER_MAX_LIGHTS];
+                vec3 cCachedVis[HYBRID_CLUSTER_MAX_LIGHTS];
+                uint cSlot[HYBRID_CLUSTER_MAX_LIGHTS];
+                uint cTag[HYBRID_CLUSTER_MAX_LIGHTS];
+                uint cVerEpoch[HYBRID_CLUSTER_MAX_LIGHTS];
+                bool cTrace[HYBRID_CLUSTER_MAX_LIGHTS];
+
+                for (uint c = 0u; c < posCount; ++c) {
+                    cHit[c] = false;
+                    cCachedVis[c] = vec3(0.0);
+                    cSlot[c] = 0u;
+                    cTag[c] = 0u;
+                    cVerEpoch[c] = 0u;
+                    cTrace[c] = false;
+
+                    if (cacheEnabled) {
+                        HybridLocalLight l = uLocalLights[cLightIdx[c]];
+                        uvec2 h = hybridVisCacheHash(l.stableIdLo, l.stableIdHi, worldHalfCell, normalAxis);
+                        uint slot = h.x & uCluster.visCacheMask;
+                        uint tag = h.y;
+                        uint verEpoch = hybridVisCacheVersionEpoch(uCluster.sceneVersion, hybridLightEpochLo(l));
+                        cSlot[c] = slot;
+                        cTag[c] = tag;
+                        cVerEpoch[c] = verEpoch;
+
+                        HybridVisCacheEntry e = uVisCache.entries[slot];
+                        if (e.keyTag == tag &&
+                            e.versionEpoch == verEpoch &&
+                            (uCluster.frameIndex - e.lastFrame) <= uCluster.visCacheMaxAge) {
+                            vec3 unpackedVis;
+                            if (hybridUnpackVisCacheValue(e.packedVisConf, tag, verEpoch, unpackedVis)) {
+                                cHit[c] = true;
+                                cCachedVis[c] = unpackedVis;
+                            }
                         }
-                        selScore[0] = score;
-                        selIdx[0] = lightIdx;
-                        selContrib[0] = unshadowed;
-                    } else if (maxBudget >= 2u && score > selScore[1]) {
-                        selScore[1] = score;
-                        selIdx[1] = lightIdx;
-                        selContrib[1] = unshadowed;
                     }
                 }
 
-                uint chosenCount = 0u;
-                for (uint s = 0u; s < maxBudget; ++s) {
-                    if (selIdx[s] == 0xFFFFFFFFu) {
-                        continue;
-                    }
-                    chosenCount += 1u;
-                    HybridLocalLight l = uLocalLights[selIdx[s]];
-                    vec3 toLightFromOrigin = l.posRange.xyz - rayOrigin;
-                    float rayDist = length(toLightFromOrigin);
-                    float tMax = hybridLocalShadowTMax(rayDist, l.colorRadius.w);
-
-                    atomicAdd(sLocalDispatched, 1u);
-                    if (rayDist > 0.002 && tMax > 0.001) {
-                        vec3 rayDir = toLightFromOrigin / rayDist;
-                        rayQueryEXT lrq;
-                        rayQueryInitializeEXT(
-                            lrq,
-                            uTopLevelAS,
-                            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-                            0xFFu,
-                            rayOrigin,
-                            0.001,
-                            rayDir,
-                            tMax
-                        );
-                        while (rayQueryProceedEXT(lrq)) {
+                // Allocate RT ray budget:
+                // 1) Top-1 candidate always receives a real RT ray (guaranteed first-frame response).
+                // 2) Remaining budget prioritizes highest-score cache misses so 3..8 lights warm up rapidly.
+                // 3) If all remaining candidates are cached, deterministically rotate refresh across candidates 1..N-1.
+                uint raysLeft = min(maxBudget, posCount);
+                if (raysLeft > 0u) {
+                    cTrace[0] = true;
+                    raysLeft -= 1u;
+                }
+                if (raysLeft > 0u && posCount > 1u) {
+                    for (uint c = 1u; c < posCount && raysLeft > 0u; ++c) {
+                        if (!cHit[c]) {
+                            cTrace[c] = true;
+                            raysLeft -= 1u;
                         }
-                        if (rayQueryGetIntersectionTypeEXT(lrq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-                            localDirect += selContrib[s];
-                            atomicAdd(sLocalLit, 1u);
+                    }
+                    if (raysLeft > 0u) {
+                        uint restCount = posCount - 1u;
+                        uint rotStart = uCluster.frameIndex % restCount;
+                        for (uint k = 0u; k < restCount && raysLeft > 0u; ++k) {
+                            uint c = 1u + ((rotStart + k) % restCount);
+                            if (!cTrace[c]) {
+                                cTrace[c] = true;
+                                raysLeft -= 1u;
+                            }
+                        }
+                    }
+                }
+
+                for (uint c = 0u; c < posCount; ++c) {
+                    if (cTrace[c]) {
+                        HybridLocalLight l = uLocalLights[cLightIdx[c]];
+                        vec3 toLightCenter = l.posRange.xyz - rayOrigin;
+                        float centerDist = length(toLightCenter);
+                        vec3 targetPos = l.posRange.xyz;
+
+                        if (softShadowsEnabled && centerDist > 0.6) {
+                            vec3 dirCenter = toLightCenter / centerDist;
+                            float diskRadius = min(clamp(l.colorRadius.w, 0.03, 0.45) * 0.65, 0.25);
+                            vec2 uLocal = hybridShadowNoise2D(uvec2(px), uCluster.frameIndex, c + 1u);
+                            vec3 candTarget = targetPos + hybridSampleDiskOffset(dirCenter, diskRadius, uLocal);
+                            vec3 candVec = candTarget - rayOrigin;
+                            float candDist = length(candVec);
+                            if (candDist > 0.002 && dot(N, candVec / candDist) > 1e-4) {
+                                targetPos = candTarget;
+                            }
+                        }
+
+                        vec3 toLightFromOrigin = targetPos - rayOrigin;
+                        float rayDist = length(toLightFromOrigin);
+                        float tMax = hybridLocalShadowTMax(rayDist, l.colorRadius.w);
+                        float localVis = 0.0;
+
+                        atomicAdd(sLocalDispatched, 1u);
+                        if (rayDist > 0.002 && tMax > 0.001) {
+                            vec3 rayDir = toLightFromOrigin / rayDist;
+                            rayQueryEXT lrq;
+                            rayQueryInitializeEXT(
+                                lrq,
+                                uTopLevelAS,
+                                gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                                0xFFu,
+                                rayOrigin,
+                                0.001,
+                                rayDir,
+                                tMax
+                            );
+                            while (rayQueryProceedEXT(lrq)) {
+                            }
+                            if (rayQueryGetIntersectionTypeEXT(lrq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+                                localVis = 1.0;
+                                atomicAdd(sLocalLit, 1u);
+                            } else {
+                                localVis = 0.0;
+                                atomicAdd(sLocalOccluded, 1u);
+                            }
                         } else {
-                            atomicAdd(sLocalOccluded, 1u);
+                            localVis = 1.0;
+                            atomicAdd(sLocalLit, 1u);
                         }
-                    } else {
-                        localDirect += selContrib[s];
-                        atomicAdd(sLocalLit, 1u);
-                    }
-                }
 
-                if (positiveCandidates > chosenCount) {
-                    atomicAdd(sLocalSkipped, positiveCandidates - chosenCount);
+                        localDirect += cContrib[c] * localVis;
+
+                        if (cacheEnabled) {
+                            uint slot = cSlot[c];
+                            uVisCache.entries[slot].versionEpoch = cVerEpoch[c];
+                            uVisCache.entries[slot].lastFrame = uCluster.frameIndex;
+                            uVisCache.entries[slot].packedVisConf =
+                                hybridPackVisCacheValue(vec3(localVis), cTag[c], cVerEpoch[c]);
+                            uVisCache.entries[slot].keyTag = cTag[c];
+                            atomicAdd(sVisCacheWrites, 1u);
+                        }
+                    } else if (cacheEnabled && cHit[c]) {
+                        localDirect += cContrib[c] * cCachedVis[c];
+                        atomicAdd(sVisCacheHits, 1u);
+                    } else {
+                        if (cacheEnabled) {
+                            atomicAdd(sVisCacheMisses, 1u);
+                        }
+                        atomicAdd(sLocalSkipped, 1u);
+                    }
                 }
             }
 
@@ -344,5 +478,8 @@ void main() {
         if (sLocalLit > 0u) atomicAdd(uLocalStats.localRaysLit, sLocalLit);
         if (sLocalOccluded > 0u) atomicAdd(uLocalStats.localRaysOccluded, sLocalOccluded);
         if (sLocalSkipped > 0u) atomicAdd(uLocalStats.skippedNoEvidence, sLocalSkipped);
+        if (sVisCacheHits > 0u) atomicAdd(uLocalStats.visCacheHits, sVisCacheHits);
+        if (sVisCacheMisses > 0u) atomicAdd(uLocalStats.visCacheMisses, sVisCacheMisses);
+        if (sVisCacheWrites > 0u) atomicAdd(uLocalStats.visCacheWrites, sVisCacheWrites);
     }
 }

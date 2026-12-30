@@ -1,0 +1,206 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define RADIANTE_NO_FLOAT64 1
+#include "common/shared.hpp"
+#include "world/hybrid/common/hybrid_material.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uInSun;
+layout(set = 0, binding = 1) uniform sampler2D uInLocal;
+layout(set = 0, binding = 2) uniform sampler2D uRawSunVis;
+layout(set = 0, binding = 3) uniform sampler2D uLinearDepth;
+layout(set = 0, binding = 4) uniform sampler2D uNormalRoughness;
+layout(set = 0, binding = 5) uniform usampler2D uMaterialId;
+layout(set = 0, binding = 6) uniform sampler2D uAlbedoEmission;
+
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uOutA;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D uOutB;
+
+layout(std140, set = 0, binding = 9) uniform HybridDenoiseUBO {
+    mat4 invProj;
+    mat4 invHandProj;
+    mat4 invRasterView;
+    mat4 prevInvProj;
+    mat4 prevInvHandProj;
+    mat4 prevInvRasterView;
+    vec4 cameraDelta;
+    uint width;
+    uint height;
+    uint hardReset;
+    uint localReset;
+    uint debugView;
+    uint lightingFlags;
+    uint frameIndex;
+    uint pad0;
+    vec4 styleParams;
+} denoiseUBO;
+
+layout(std140, set = 0, binding = 10) uniform WorldUniformBuffer {
+    WorldUBO worldUBO;
+};
+layout(std140, set = 0, binding = 11) uniform SkyUniformBuffer {
+    SkyUBO skyUBO;
+};
+
+layout(push_constant) uniform HybridAtrousPushConstants {
+    uint stepSize;    // 1 on step 0, 2 on step 1
+    uint isFinalPass; // 0 = write Pong sun/local, 1 = shade & write opaqueRadiance or outputs[Radiance]
+} pc;
+
+vec3 safeNormal(vec3 n) {
+    float l = length(n);
+    return (l > 1e-6) ? (n / l) : vec3(0.0, 1.0, 0.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int w = int(denoiseUBO.width);
+    int h = int(denoiseUBO.height);
+    if (px.x >= w || px.y >= h) {
+        return;
+    }
+
+    uint matWord_p = texelFetch(uMaterialId, px, 0).r;
+    uint matId_p = matWord_p & 0xFFFFu;
+    float depth_p = texelFetch(uLinearDepth, px, 0).r;
+
+    if (matId_p == 0u || depth_p >= INF_DISTANCE * 0.5) {
+        if (pc.isFinalPass == 0u) {
+            imageStore(uOutA, px, vec4(0.0));
+            imageStore(uOutB, px, vec4(0.0));
+        } else {
+            vec2 res = vec2(float(w), float(h));
+            vec2 ndcXY = ((vec2(px) + 0.5) / res) * 2.0 - 1.0;
+            vec4 rayH = denoiseUBO.invProj * vec4(ndcXY, 0.5, 1.0);
+            vec3 rayView = (abs(rayH.w) > 1e-6) ? (rayH.xyz / rayH.w) : vec3(0.0, 0.0, -1.0);
+            if (rayView.z > 0.0) {
+                rayView = -rayView;
+            }
+            vec3 worldRay = mat3(denoiseUBO.invRasterView) * rayView;
+            vec3 viewDir = (length(worldRay) > 1e-6) ? normalize(worldRay) : vec3(0.0, 1.0, 0.0);
+
+            float sLen = length(skyUBO.sunDirection);
+            vec3 sunDir = (sLen > 1e-6) ? (skyUBO.sunDirection / sLen) : vec3(0.0, 1.0, 0.0);
+
+            vec3 radiance = (denoiseUBO.debugView == HYBRID_DEBUG_OFF)
+                                ? hybridSkyRadiance(viewDir, skyUBO.baseColor, skyUBO.horizonColor, sunDir,
+                                                    skyUBO.skyType, skyUBO.rainGradient)
+                                : hybridDebugVisualize(denoiseUBO.debugView, true, vec3(0.0), vec3(0.0), INF_DISTANCE,
+                                                       vec3(0.0), vec2(0.0), 0u, vec3(0.0), vec3(0.0));
+            imageStore(uOutA, px, vec4(radiance, 1.0));
+        }
+        return;
+    }
+
+    vec4 centerSunData = texelFetch(uInSun, px, 0);
+    vec4 centerLocalData = texelFetch(uInLocal, px, 0);
+    vec3 centerSun = clamp(centerSunData.rgb, vec3(0.0), vec3(1.0));
+    vec3 centerLocal = hybridSanitizeRadiance(centerLocalData.rgb);
+    float sunHistLen = centerSunData.a;
+    float localHistLen = centerLocalData.a;
+
+    vec3 N_p = safeNormal(texelFetch(uNormalRoughness, px, 0).xyz);
+    uint matKey_p = matWord_p & 0x3FFFFu;
+    float hitDistNorm = clamp(texelFetch(uRawSunVis, px, 0).a, 0.0, 1.0);
+
+    // Contact hardening: keep near-contact shadows sharp while smoothing wide penumbras cleanly.
+    float contactScale = mix(0.20, 1.0, smoothstep(0.015, 0.14, hitDistNorm));
+    float sunSpatialGain = (pc.stepSize > 1u) ? contactScale : mix(0.45, 1.0, contactScale);
+
+    float centerLocalLuma = dot(centerLocal, vec3(0.2126, 0.7152, 0.0722));
+    float sigmaSun = mix(0.65, 0.35, clamp((sunHistLen - 1.0) / 8.0, 0.0, 1.0));
+
+    const float kKernel[3] = float[3](0.25, 0.5, 0.25);
+    vec3 sumSun = centerSun * 0.25;
+    float wSumSun = 0.25;
+    vec3 sumLocal = centerLocal * 0.25;
+    float wSumLocal = 0.25;
+
+    int stepPx = int(max(pc.stepSize, 1u));
+    float maxAbsDz = max(0.12, depth_p * 0.03);
+    float zScale = max(depth_p * 0.015 + 0.03, 1e-4);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            ivec2 q = px + ivec2(dx, dy) * stepPx;
+            if (q.x < 0 || q.x >= w || q.y < 0 || q.y >= h) {
+                continue;
+            }
+            uint matWord_q = texelFetch(uMaterialId, q, 0).r;
+            if ((matWord_q & 0xFFFFu) == 0u || (matWord_q & 0x3FFFFu) != matKey_p) {
+                continue;
+            }
+            float depth_q = texelFetch(uLinearDepth, q, 0).r;
+            float absDz = abs(depth_q - depth_p);
+            if (absDz > maxAbsDz) {
+                continue;
+            }
+            vec3 N_q = safeNormal(texelFetch(uNormalRoughness, q, 0).xyz);
+            float ndot = dot(N_p, N_q);
+            if (ndot < 0.85) {
+                continue;
+            }
+
+            float wN = pow(max(ndot, 0.0), 32.0);
+            float dz = absDz / zScale;
+            float wZ = exp(-dz * dz);
+            float wBase = kKernel[dx + 1] * kKernel[dy + 1] * wN * wZ;
+
+            vec3 sun_q = clamp(texelFetch(uInSun, q, 0).rgb, vec3(0.0), vec3(1.0));
+            float sunDiff = length(sun_q - centerSun);
+            float wSunColor = exp(-sunDiff / max(sigmaSun, 0.25));
+            float wSun = wBase * wSunColor * sunSpatialGain;
+            sumSun += sun_q * wSun;
+            wSumSun += wSun;
+
+            vec3 local_q = hybridSanitizeRadiance(texelFetch(uInLocal, q, 0).rgb);
+            float localLuma_q = dot(local_q, vec3(0.2126, 0.7152, 0.0722));
+            float sigmaLocal = max(0.35 * max(centerLocalLuma, localLuma_q) + 0.08, 0.08);
+            float wLocalColor = exp(-abs(localLuma_q - centerLocalLuma) / sigmaLocal);
+            float wLocal = wBase * wLocalColor;
+            sumLocal += local_q * wLocal;
+            wSumLocal += wLocal;
+        }
+    }
+
+    vec3 filteredSun = clamp(sumSun / max(wSumSun, 1e-6), vec3(0.0), vec3(1.0));
+    vec3 filteredLocal = hybridSanitizeRadiance(sumLocal / max(wSumLocal, 1e-6));
+
+    if (pc.isFinalPass == 0u) {
+        imageStore(uOutA, px, vec4(filteredSun, sunHistLen));
+        imageStore(uOutB, px, vec4(filteredLocal, localHistLen));
+        return;
+    }
+
+    vec4 albedoEmission = texelFetch(uAlbedoEmission, px, 0);
+    vec3 albedo = albedoEmission.rgb;
+    float emission = hybridDecodeEmission(albedoEmission.a);
+    float skyLight = hybridUnpackSkyLight(matWord_p);
+
+    float sLen = length(skyUBO.sunDirection);
+    vec3 sunDir = (sLen > 1e-6) ? (skyUBO.sunDirection / sLen) : vec3(0.0, 1.0, 0.0);
+    bool isMoon = (skyUBO.skyType == 1u) && (sunDir.y < -0.04);
+    vec3 sunVisFinal = isMoon ? vec3(0.0) : filteredSun;
+    float skyFactor = pow(clamp(skyLight, 0.0, 1.0), 1.6);
+    vec3 moonVisFinal = isMoon ? filteredSun : (vec3(skyFactor) * smoothstep(0.04, -0.04, sunDir.y));
+
+    vec3 radiance;
+    if (denoiseUBO.debugView == HYBRID_DEBUG_OFF) {
+        // Options.emissionBrightness defaults to 12 (sent as 0.12 in WorldUBO); normalize so default == 1.0x.
+        float emitScale = (worldUBO.emissionBrightness > 0.0) ? (worldUBO.emissionBrightness / 0.12) : 1.0;
+        radiance = hybridShadeSurface(albedo, N_p, emission, sunDir, sunVisFinal, moonVisFinal, filteredLocal,
+                                      skyUBO.baseColor, skyUBO.horizonColor, skyUBO.skyType, skyUBO.rainGradient,
+                                      worldUBO.sunBrightness, worldUBO.moonBrightness, emitScale, skyLight,
+                                      denoiseUBO.styleParams.x);
+    } else {
+        radiance = hybridDebugVisualize(denoiseUBO.debugView, false, albedo, N_p, depth_p, filteredSun, vec2(0.0),
+                                        matId_p, filteredLocal, vec3(0.0));
+    }
+
+    imageStore(uOutA, px, vec4(radiance, 1.0));
+}

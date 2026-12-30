@@ -164,14 +164,15 @@ void printHelp() {
         << "Usage:\n"
         << "  renderlab doctor [--json <path>] [--device <index>]\n"
         << "  renderlab validate --scene <dir> [--json <path>]\n"
-        << "  renderlab generate-fixture --out <dir> [--preset default|m4a-local-light] [--frames N]\n"
+        << "  renderlab generate-fixture --out <dir> [--preset default|m4a-local-light|m4b-soft-shadow-cache] [--frames N]\n"
         << "  renderlab render [--scene triangle|single-block|room] [--width 1280] [--height 720]\n"
         << "                   [--frames 5] [--device <index>] [--shader-dir <dir>] [--out <dir>]\n"
         << "                   [--config <json>] [--set key=value ...] [--dump all]\n"
         << "                   [--require-renderer hybrid]\n"
         << "  renderlab replay --scene <dir> [--frames A:B] [--dump-frames 0,60,120,179]\n"
         << "                   [--width W] [--height H] [--device <index>] [--shader-dir <dir>]\n"
-        << "                   [--config <json>] [--set key=value ...] [--require-renderer hybrid]\n"
+        << "                   [--config <json>] [--set key=value ...] [--soft-shadows [on|off]]\n"
+        << "                   [--active-cluster-mask on|off] [--require-renderer hybrid]\n"
         << "                   --out <dir>\n"
         << "  renderlab compare --reference <dirA> --candidate <dirB> [--profile inspect|regression]\n"
         << "                    [--expect-same-geometry] [--expect-shadow-diff]\n"
@@ -754,8 +755,11 @@ int cmdGenerateFixture(int argc, char **argv) {
     } else if (preset == "m4a-local-light") {
         if (frames == 0) frames = 80u;
         ok = hybrid_core::generateM4aLocalLightFixture(outDir, frames, err);
+    } else if (preset == "m4b-soft-shadow-cache") {
+        if (frames == 0) frames = 60u;
+        ok = hybrid_core::generateM4bSoftShadowCacheFixture(outDir, frames, err);
     } else {
-        std::cerr << "Unknown --preset '" << preset << "'. Supported: default, m4a-local-light\n";
+        std::cerr << "Unknown --preset '" << preset << "'. Supported: default, m4a-local-light, m4b-soft-shadow-cache\n";
         return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
     }
 
@@ -819,6 +823,26 @@ int cmdReplay(int argc, char **argv) {
         } else if (arg == "--set") {
             if (i + 1 >= argc) return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
             setOverrides.emplace_back(argv[++i]);
+        } else if (arg == "--soft-shadows") {
+            if (i + 1 < argc) {
+                const std::string next = argv[i + 1];
+                if (next == "on" || next == "off" || next == "true" || next == "false" || next == "1" || next == "0") {
+                    setOverrides.emplace_back("shadow.soft=" + next);
+                    ++i;
+                } else {
+                    setOverrides.emplace_back("shadow.soft=true");
+                }
+            } else {
+                setOverrides.emplace_back("shadow.soft=true");
+            }
+        } else if (arg == "--no-soft-shadows") {
+            setOverrides.emplace_back("shadow.soft=false");
+        } else if (arg == "--active-cluster-mask") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                setOverrides.emplace_back(std::string("cluster.active_mask=") + argv[++i]);
+            } else {
+                setOverrides.emplace_back("cluster.active_mask=true");
+            }
         } else if (arg == "--require-renderer") {
             if (i + 1 >= argc) return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
             requireRenderer = argv[++i];
@@ -873,11 +897,13 @@ int cmdReplay(int argc, char **argv) {
     std::cout << std::fixed << std::setprecision(4);
     std::cout << "GPU P50 (ms): as_build=" << timingSummary["asBuildMs"]["p50Ms"].get<double>()
               << " gbuffer=" << timingSummary["gbufferRasterMs"]["p50Ms"].get<double>()
+              << " cluster_mark=" << timingSummary["clusterMarkMs"]["p50Ms"].get<double>()
               << " light_cluster=" << timingSummary["lightClusterMs"]["p50Ms"].get<double>()
               << " sun_ray_query=" << timingSummary["sunShadowRayQueryMs"]["p50Ms"].get<double>()
               << " total=" << timingSummary["gpuTotalMs"]["p50Ms"].get<double>() << "\n";
     std::cout << "GPU P95 (ms): as_build=" << timingSummary["asBuildMs"]["p95Ms"].get<double>()
               << " gbuffer=" << timingSummary["gbufferRasterMs"]["p95Ms"].get<double>()
+              << " cluster_mark=" << timingSummary["clusterMarkMs"]["p95Ms"].get<double>()
               << " light_cluster=" << timingSummary["lightClusterMs"]["p95Ms"].get<double>()
               << " sun_ray_query=" << timingSummary["sunShadowRayQueryMs"]["p95Ms"].get<double>()
               << " total=" << timingSummary["gpuTotalMs"]["p95Ms"].get<double>() << "\n";

@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "world/hybrid/common/hybrid_local_light.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uDepthTex;
+layout(set = 0, binding = 1) uniform usampler2D uMaterialIdTex;
+
+layout(std430, set = 0, binding = 2) writeonly buffer HybridTileMaskBuffer {
+    uint tileActiveSliceMask[];
+};
+
+layout(std140, set = 0, binding = 3) uniform HybridClusterUBOBlock {
+    mat4 invUnjitteredProj;
+    mat4 rasterView;
+    uint gridX;
+    uint gridY;
+    uint gridZ;
+    uint activeLightCount;
+    float zNear;
+    float zFar;
+    float logDepthScale;
+    float logDepthBias;
+    uint screenWidth;
+    uint screenHeight;
+    uint maxLocalRaysPerPx;
+    uint sceneVersion;
+    uint flags;
+    uint frameIndex;
+    uint visCacheMask;
+    uint visCacheMaxAge;
+} clusterUBO;
+
+shared uint sTileMask;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sTileMask = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x < int(clusterUBO.screenWidth) && px.y < int(clusterUBO.screenHeight)) {
+        float depth = texelFetch(uDepthTex, px, 0).r;
+        uint matWord = texelFetch(uMaterialIdTex, px, 0).r;
+        uint matId = matWord & 0xFFFFu;
+
+        if (matId != 0u && depth > 0.0) {
+            bool partitioned = (clusterUBO.flags & HYBRID_CLUSTER_FLAG_DEPTH_PARTITIONED) != 0u;
+            bool isHand = partitioned && ((matWord & (1u << 17u)) != 0u);
+            if (isHand) {
+                // First-person hand uses HUD FOV in the upper reverse-Z half-range; conservatively mark near slices 0..5.
+                atomicOr(sTileMask, 0x3Fu);
+            } else {
+                float ndcZ = partitioned ? clamp(depth * 2.0, 0.0, 1.0) : clamp(depth, 0.0, 1.0);
+                vec2 uv = (vec2(px) + 0.5) /
+                          vec2(float(max(clusterUBO.screenWidth, 1u)), float(max(clusterUBO.screenHeight, 1u)));
+                vec2 ndcXY = uv * 2.0 - 1.0;
+                vec4 viewH = clusterUBO.invUnjitteredProj * vec4(ndcXY, ndcZ, 1.0);
+                float invW = (abs(viewH.w) > 1e-6) ? (1.0 / viewH.w) : 1.0;
+                float linearDepth = max(-(viewH.z * invW), 0.01);
+                uint sliceZ = hybridClusterSliceFromDepth(
+                    linearDepth,
+                    clusterUBO.zNear,
+                    clusterUBO.logDepthScale,
+                    clusterUBO.logDepthBias,
+                    max(clusterUBO.gridZ, 1u)
+                );
+                atomicOr(sTileMask, 1u << min(sliceZ, 31u));
+            }
+        }
+    }
+
+    memoryBarrierShared();
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0u &&
+        gl_WorkGroupID.x < clusterUBO.gridX &&
+        gl_WorkGroupID.y < clusterUBO.gridY) {
+        tileActiveSliceMask[gl_WorkGroupID.y * clusterUBO.gridX + gl_WorkGroupID.x] = sTileMask;
+    }
+}

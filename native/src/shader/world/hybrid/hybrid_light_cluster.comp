@@ -28,15 +28,24 @@ layout(std140, set = 0, binding = 2) uniform HybridClusterUBOBlock {
     uint screenHeight;
     uint maxLocalRaysPerPx;
     uint sceneVersion;
+    uint flags;
+    uint frameIndex;
+    uint visCacheMask;
+    uint visCacheMaxAge;
 } clusterUBO;
 
 layout(std430, set = 0, binding = 3) buffer HybridLocalLightStatsBlock {
     HybridLocalLightStats stats;
 };
 
+layout(std430, set = 0, binding = 4) readonly buffer HybridTileMaskBuffer {
+    uint tileActiveSliceMask[];
+};
+
 shared HybridLocalLight sLights[64];
 shared uint sWgOverflows;
 shared uint sWgMaxCount;
+shared uint sWgActiveCount;
 
 // Reconstructs a view-space point along the screen-space ray through ndcXY at positive linear depth (viewZ = -depth).
 // Uses ndcZ = 0.5 so unprojection is finite and well-conditioned for both finite/infinite Reverse-Z and Forward-Z,
@@ -55,11 +64,43 @@ void main() {
     if (localIdx == 0u) {
         sWgOverflows = 0u;
         sWgMaxCount = 0u;
+        sWgActiveCount = 0u;
     }
+    memoryBarrierShared();
     barrier();
 
     uvec3 cid = gl_GlobalInvocationID;
-    bool activeCluster = (cid.x < clusterUBO.gridX && cid.y < clusterUBO.gridY && cid.z < clusterUBO.gridZ);
+    bool inBounds = (cid.x < clusterUBO.gridX && cid.y < clusterUBO.gridY && cid.z < clusterUBO.gridZ);
+    bool activeCluster = false;
+    if (inBounds) {
+        bool useActiveMask = (clusterUBO.flags & HYBRID_CLUSTER_FLAG_ACTIVE_MASK_ENABLED) != 0u;
+        if (useActiveMask) {
+            uint tileMask = tileActiveSliceMask[cid.y * clusterUBO.gridX + cid.x];
+            activeCluster = ((tileMask >> min(cid.z, 31u)) & 1u) != 0u;
+        } else {
+            activeCluster = true;
+        }
+        if (activeCluster) {
+            atomicAdd(sWgActiveCount, 1u);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // Whole-workgroup early-out: skip all light loads & AABB tests when no cluster in this 4x4x4 brick is occupied.
+    if (sWgActiveCount == 0u) {
+        if (inBounds) {
+            HybridCluster emptyCluster;
+            emptyCluster.packedIdx = uvec4(0u);
+            emptyCluster.count = 0u;
+            emptyCluster.overflow = 0u;
+            emptyCluster.pad0 = 0u;
+            emptyCluster.pad1 = 0u;
+            uint clusterId = (cid.z * clusterUBO.gridY + cid.y) * clusterUBO.gridX + cid.x;
+            clusters[clusterId] = emptyCluster;
+        }
+        return;
+    }
 
     // Build exact view-space AABB for this 3D frustum cluster from its 8 view-space corners.
     vec3 aabbMin = vec3(0.0);
@@ -213,8 +254,18 @@ void main() {
         if (count > 0u) {
             atomicMax(sWgMaxCount, count);
         }
+    } else if (inBounds) {
+        HybridCluster emptyCluster;
+        emptyCluster.packedIdx = uvec4(0u);
+        emptyCluster.count = 0u;
+        emptyCluster.overflow = 0u;
+        emptyCluster.pad0 = 0u;
+        emptyCluster.pad1 = 0u;
+        uint clusterId = (cid.z * clusterUBO.gridY + cid.y) * clusterUBO.gridX + cid.x;
+        clusters[clusterId] = emptyCluster;
     }
 
+    memoryBarrierShared();
     barrier();
     if (localIdx == 0u) {
         if (sWgOverflows > 0u) {
@@ -223,5 +274,6 @@ void main() {
         if (sWgMaxCount > 0u) {
             atomicMax(stats.maxClusterCount, sWgMaxCount);
         }
+        atomicAdd(stats.activeClusterCount, sWgActiveCount);
     }
 }

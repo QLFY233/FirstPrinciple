@@ -29,6 +29,7 @@ enum OptionImpact {
         Map.entry("options.radiante.tracer", HIGH),
         Map.entry("options.radiante.hybrid_sun_shadow_mode", MEDIUM),
         Map.entry("options.radiante.hybrid_transparent_sun_shadows", LOW),
+        Map.entry("options.radiante.hybrid_soft_shadows", MEDIUM),
         Map.entry("options.radiante.tunable.hybrid_cave_ambient", NONE),
         Map.entry("options.radiante.tunable.hybrid_water_effects", LOW),
         Map.entry("options.radiante.flux_full_light", MEDIUM),

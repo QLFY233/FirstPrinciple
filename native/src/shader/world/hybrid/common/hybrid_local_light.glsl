@@ -8,6 +8,15 @@ const uint HYBRID_CLUSTER_TILE_SIZE = 16u;
 const uint HYBRID_CLUSTER_MAX_LIGHTS = 8u;
 const uint HYBRID_MAX_ACTIVE_LIGHTS = 1024u;
 
+const uint HYBRID_CLUSTER_FLAG_ACTIVE_MASK_ENABLED = 1u << 0u;
+const uint HYBRID_CLUSTER_FLAG_DEPTH_PARTITIONED = 1u << 1u;
+
+const uint HYBRID_VIS_CACHE_SLOTS = 65536u;
+const uint HYBRID_VIS_CACHE_MASK = HYBRID_VIS_CACHE_SLOTS - 1u;
+
+const float HYBRID_SUN_HALF_ANGLE_RAD = 0.019;
+const float HYBRID_MOON_HALF_ANGLE_RAD = 0.017;
+
 const uint HYBRID_LIGHT_KIND_BLOCK_FACE = 0u;
 const uint HYBRID_LIGHT_KIND_BLOCK_POINT = 1u;
 const uint HYBRID_LIGHT_KIND_HELD_MAIN = 2u;
@@ -50,6 +59,13 @@ struct HybridCluster {
     uint pad1;
 };
 
+struct HybridVisCacheEntry {
+    uint keyTag;        // non-zero 32-bit secondary hash tag (0 = empty)
+    uint packedVisConf; // R7 | (G7<<7) | (B7<<14) | (valid<<21) | (checksum10<<22)
+    uint lastFrame;     // frameIndex when written
+    uint versionEpoch;  // (sceneVersion & 0xFFFFu) | ((lightEpochLo & 0xFFFFu) << 16u)
+};
+
 struct HybridLocalLightStats {
     uint clusterOverflows;
     uint maxClusterCount;
@@ -59,7 +75,15 @@ struct HybridLocalLightStats {
     uint skippedNoEvidence;
     uint activeLightCount;
     uint droppedOverflowCount;
+    uint visCacheHits;
+    uint visCacheMisses;
+    uint visCacheWrites;
+    uint activeClusterCount;
 };
+
+uint hybridLightEpochLo(HybridLocalLight l) {
+    return (l.flagsAndKind >> 16u) & 0xFFFFu;
+}
 
 uint hybridLightKind(HybridLocalLight l) {
     return l.flagsAndKind & HYBRID_LIGHT_KIND_MASK;
@@ -249,6 +273,117 @@ vec3 hybridClusterDensityColor(uint count, uint overflow) {
         return mix(vec3(0.05, 0.72, 0.85), vec3(0.20, 0.85, 0.25), (t - 0.333) * 3.0);
     }
     return mix(vec3(0.20, 0.85, 0.25), vec3(0.98, 0.88, 0.12), (t - 0.666) * 3.0);
+}
+
+// Quantizes a unit normal to one of 6 dominant cardinal axes (0..5) so opposite faces of a 1-block wall
+// never alias inside the world-space visibility cache.
+uint hybridNormalAxis6(vec3 N) {
+    vec3 a = abs(N);
+    if (a.x >= a.y && a.x >= a.z) {
+        return (N.x >= 0.0) ? 0u : 1u;
+    }
+    if (a.y >= a.z) {
+        return (N.y >= 0.0) ? 2u : 3u;
+    }
+    return (N.z >= 0.0) ? 4u : 5u;
+}
+
+uint hybridHashU32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+// Computes independent (slotHash, nonZeroTag) for world-space local-light visibility cache lookup.
+uvec2 hybridVisCacheHash(uint stableIdLo, uint stableIdHi, ivec3 worldHalfCell, uint normalAxis6) {
+    uint cx = uint(worldHalfCell.x);
+    uint cy = uint(worldHalfCell.y);
+    uint cz = uint(worldHalfCell.z);
+    uint h0 = hybridHashU32(stableIdLo ^ hybridHashU32(cx * 0x9E3779B1u + cy * 0x85EBCA77u + cz * 0xC2B2AE3Du));
+    h0 = hybridHashU32(h0 ^ stableIdHi ^ (normalAxis6 * 0x27D4EB2Fu));
+
+    uint h1 = hybridHashU32(stableIdHi ^ 0xA511E9B3u ^ hybridHashU32(cz * 0x9E3779B1u + cx * 0x85EBCA77u + cy));
+    h1 = hybridHashU32(h1 ^ stableIdLo ^ ((normalAxis6 + 1u) * 0x165667B1u));
+    if (h1 == 0u) {
+        h1 = 1u;
+    }
+    return uvec2(h0, h1);
+}
+
+uint hybridVisCacheVersionEpoch(uint sceneVersion, uint lightEpochLo) {
+    return (sceneVersion & 0xFFFFu) | ((lightEpochLo & 0xFFFFu) << 16u);
+}
+
+uint hybridVisCacheChecksum10(uint keyTag, uint versionEpoch) {
+    return ((keyTag ^ versionEpoch) ^ ((keyTag >> 10u) ^ (versionEpoch >> 10u))) & 0x3FFu;
+}
+
+uint hybridPackVisCacheValue(vec3 vis, uint keyTag, uint versionEpoch) {
+    uvec3 q = uvec3(clamp(round(clamp(vis, vec3(0.0), vec3(1.0)) * 127.0), vec3(0.0), vec3(127.0)));
+    uint csum = hybridVisCacheChecksum10(keyTag, versionEpoch);
+    return (q.r & 0x7Fu) | ((q.g & 0x7Fu) << 7u) | ((q.b & 0x7Fu) << 14u) | (1u << 21u) | (csum << 22u);
+}
+
+bool hybridUnpackVisCacheValue(uint packedVal, uint keyTag, uint versionEpoch, out vec3 outVis) {
+    if (((packedVal >> 21u) & 1u) == 0u) {
+        outVis = vec3(0.0);
+        return false;
+    }
+    if (((packedVal >> 22u) & 0x3FFu) != hybridVisCacheChecksum10(keyTag, versionEpoch)) {
+        outVis = vec3(0.0);
+        return false;
+    }
+    float r = float(packedVal & 0x7Fu) / 127.0;
+    float g = float((packedVal >> 7u) & 0x7Fu) / 127.0;
+    float b = float((packedVal >> 14u) & 0x7Fu) / 127.0;
+    outVis = vec3(r, g, b);
+    return true;
+}
+
+// High-frequency screen-space spatiotemporal blue-noise-like 2D sample (IGN + R2 plastic constant).
+vec2 hybridShadowNoise2D(uvec2 px, uint frameIndex, uint salt) {
+    uint f = (frameIndex + salt * 17u) & 63u;
+    vec2 p = vec2(px) + vec2(float(f) * 5.588238, float(f) * 7.548776);
+    float n0 = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    float n1 = fract(52.9829189 * fract(dot(p + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+    // Add R2 Cranley-Patterson temporal rotation for rapid convergence across frames.
+    vec2 r2 = fract(vec2(float(f) * 0.7548776662, float(f) * 0.5698402909));
+    return fract(vec2(n0, n1) + r2);
+}
+
+void hybridBuildOrthonormalBasis(vec3 n, out vec3 t, out vec3 b) {
+    vec3 up = (abs(n.y) < 0.999) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = normalize(cross(up, n));
+    b = cross(n, t);
+}
+
+// Uniformly samples a direction inside a cone of angular half-radius `halfAngleRad` around unit `axis`.
+vec3 hybridSampleConeDirection(vec3 axis, float halfAngleRad, vec2 u) {
+    if (halfAngleRad <= 1e-6) {
+        return axis;
+    }
+    float cosMax = cos(clamp(halfAngleRad, 0.0, 0.25));
+    float cosTheta = mix(1.0, cosMax, clamp(u.x, 0.0, 1.0));
+    float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+    float phi = 6.28318530718 * u.y;
+    vec3 t, b;
+    hybridBuildOrthonormalBasis(axis, t, b);
+    return normalize(t * (cos(phi) * sinTheta) + b * (sin(phi) * sinTheta) + axis * cosTheta);
+}
+
+// Uniformly samples a 3D offset on the tangent disk perpendicular to `dirToLight` with given radius.
+vec3 hybridSampleDiskOffset(vec3 dirToLight, float diskRadius, vec2 u) {
+    if (diskRadius <= 1e-5) {
+        return vec3(0.0);
+    }
+    float r = diskRadius * sqrt(clamp(u.x, 0.0, 1.0));
+    float phi = 6.28318530718 * u.y;
+    vec3 t, b;
+    hybridBuildOrthonormalBasis(dirToLight, t, b);
+    return t * (r * cos(phi)) + b * (r * sin(phi));
 }
 
 #endif

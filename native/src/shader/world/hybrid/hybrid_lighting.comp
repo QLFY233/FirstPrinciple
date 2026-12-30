@@ -53,8 +53,10 @@ layout(std140, set = 0, binding = 13) uniform HybridLightingUBO {
     uint hasTlas;           // 1 when uTopLevelAS is bound
     uint hasPrevCamera;     // 1 when prevRasterViewProj is valid
     uint hasGeometryTables; // 1 when WorldPrepare geometry address tables are bound
-    uint lightingFlags;     // bit0 = transparent_sun_shadows
+    uint lightingFlags;     // bit0 = transparent_sun_shadows, bit1 = soft_shadows
     vec4 styleParams;       // x = cave_ambient_brightness, y = water_effect_strength, z/w = reserved
+    ivec4 cameraCellOrigin; // xyz = splitCameraHalfCell origin, w = frameCounter
+    vec4 cameraCellFrac;    // xyz = splitCameraHalfCell frac, w = sunHalfAngleRad (0 when soft shadows off)
 } hybridUBO;
 layout(set = 0, binding = 14) uniform sampler2D uDynamicMotionTex;
 
@@ -96,15 +98,29 @@ layout(std140, set = 0, binding = 23) uniform HybridClusterUBOBlock {
     uint screenHeight;
     uint maxLocalRaysPerPx;
     uint sceneVersion;
+    uint flags;
+    uint frameIndex;
+    uint visCacheMask;
+    uint visCacheMaxAge;
 } uClusterUBO;
 layout(std430, set = 0, binding = 24) buffer HybridLocalLightStatsBlock {
     HybridLocalLightStats stats;
 } uLocalStats;
 
+// World-space local-light visibility cache & raw denoiser inputs (M4b, appended at bindings 25..27).
+layout(std430, set = 0, binding = 25) buffer HybridVisCacheBuffer {
+    HybridVisCacheEntry entries[];
+} uVisCache;
+layout(set = 0, binding = 26, rgba16f) uniform writeonly image2D uOutRawSunVis;
+layout(set = 0, binding = 27, rgba16f) uniform writeonly image2D uOutRawLocalDirect;
+
 shared uint sWgLocalRaysDispatched;
 shared uint sWgLocalRaysLit;
 shared uint sWgLocalRaysOccluded;
 shared uint sWgSkippedNoEvidence;
+shared uint sWgVisCacheHits;
+shared uint sWgVisCacheMisses;
+shared uint sWgVisCacheWrites;
 
 layout(std430, buffer_reference, buffer_reference_align = 4) readonly buffer UintBuffer {
     uint w[];
@@ -342,6 +358,9 @@ void main() {
         sWgLocalRaysLit = 0u;
         sWgLocalRaysOccluded = 0u;
         sWgSkippedNoEvidence = 0u;
+        sWgVisCacheHits = 0u;
+        sWgVisCacheMisses = 0u;
+        sWgVisCacheWrites = 0u;
     }
     barrier();
 
@@ -349,6 +368,15 @@ void main() {
     uint pxRaysLit = 0u;
     uint pxRaysOccluded = 0u;
     uint pxSkippedNoEvidence = 0u;
+    uint pxVisCacheHits = 0u;
+    uint pxVisCacheMisses = 0u;
+    uint pxVisCacheWrites = 0u;
+
+    bool softShadows = (hybridUBO.lightingFlags & HYBRID_LIGHTING_FLAG_SOFT_SHADOWS) != 0u;
+    bool runDenoise = softShadows &&
+                      (hybridUBO.debugView == HYBRID_DEBUG_OFF ||
+                       hybridUBO.debugView == HYBRID_DEBUG_SUN_VIS ||
+                       hybridUBO.debugView == HYBRID_DEBUG_LOCAL_LIGHT);
 
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x < int(hybridUBO.width) && px.y < int(hybridUBO.height)) {
@@ -391,16 +419,20 @@ void main() {
                 }
             }
 
-            vec3 radiance = (hybridUBO.debugView == HYBRID_DEBUG_OFF)
-                                ? hybridSkyRadiance(viewDir, skyUBO.baseColor, skyUBO.horizonColor, sunDir,
-                                                    skyUBO.skyType, skyUBO.rainGradient)
-                                : hybridDebugVisualize(hybridUBO.debugView, true, vec3(0.0), vec3(0.0), INF_DISTANCE,
-                                                       vec3(0.0), motion, 0u, vec3(0.0), vec3(0.0));
-
-            if (hybridUBO.debugView == HYBRID_DEBUG_OFF) {
-                imageStore(uOutOpaqueRadiance, px, vec4(radiance, 1.0));
+            if (runDenoise) {
+                imageStore(uOutRawSunVis, px, vec4(0.0));
+                imageStore(uOutRawLocalDirect, px, vec4(0.0));
             } else {
-                imageStore(uOutRadiance, px, vec4(radiance, 1.0));
+                vec3 radiance = (hybridUBO.debugView == HYBRID_DEBUG_OFF)
+                                    ? hybridSkyRadiance(viewDir, skyUBO.baseColor, skyUBO.horizonColor, sunDir,
+                                                        skyUBO.skyType, skyUBO.rainGradient)
+                                    : hybridDebugVisualize(hybridUBO.debugView, true, vec3(0.0), vec3(0.0),
+                                                           INF_DISTANCE, vec3(0.0), motion, 0u, vec3(0.0), vec3(0.0));
+                if (hybridUBO.debugView == HYBRID_DEBUG_OFF) {
+                    imageStore(uOutOpaqueRadiance, px, vec4(radiance, 1.0));
+                } else {
+                    imageStore(uOutRadiance, px, vec4(radiance, 1.0));
+                }
             }
             imageStore(uOutLinearDepth, px, vec4(INF_DISTANCE, 0.0, 0.0, 0.0));
             imageStore(uOutFirstHitDepth, px, vec4(INF_DISTANCE, 0.0, 0.0, 0.0));
@@ -454,14 +486,14 @@ void main() {
             uint clusterCount = min(cluster.count, HYBRID_CLUSTER_MAX_LIGHTS);
             uint clusterOverflow = cluster.overflow;
 
-            // Rank cluster candidates by pixelScore = luma(unshadowed) * priorityBias and select Top K (default 2).
+            // Evaluate all cluster candidates (up to 8) and keep sorted descending by score = luma * priorityBias.
             const uint kMaxPixelLocalRays = 4u;
-            uint maxLocalRays = min(uClusterUBO.maxLocalRaysPerPx, kMaxPixelLocalRays);
-            uint winLightIdx[4];
-            vec3 winContrib[4];
-            float winScore[4];
-            uint winCount = 0u;
-            uint contributingCandidates = 0u;
+            uint maxLocalRays =
+                (hybridUBO.hasTlas != 0u) ? min(uClusterUBO.maxLocalRaysPerPx, kMaxPixelLocalRays) : 0u;
+            uint candLightIdx[8];
+            vec3 candContrib[8];
+            float candScore[8];
+            uint candCount = 0u;
 
             bool evalLocalLights = (hybridUBO.debugView == HYBRID_DEBUG_OFF ||
                                     hybridUBO.debugView == HYBRID_DEBUG_LOCAL_LIGHT);
@@ -478,50 +510,115 @@ void main() {
                     if (luma <= 1e-5) {
                         continue;
                     }
-                    contributingCandidates++;
                     float score = luma * max(cand.priorityBias, 1e-3);
 
-                    if (winCount < maxLocalRays) {
-                        winLightIdx[winCount] = lightIdx;
-                        winContrib[winCount] = contrib;
-                        winScore[winCount] = score;
-                        winCount++;
-                    } else if (maxLocalRays > 0u) {
-                        uint minSlot = 0u;
-                        float minScore = winScore[0];
-                        for (uint w = 1u; w < maxLocalRays; ++w) {
-                            if (winScore[w] < minScore) {
-                                minScore = winScore[w];
-                                minSlot = w;
+                    uint pos = candCount;
+                    while (pos > 0u && candScore[pos - 1u] < score) {
+                        candLightIdx[pos] = candLightIdx[pos - 1u];
+                        candContrib[pos] = candContrib[pos - 1u];
+                        candScore[pos] = candScore[pos - 1u];
+                        pos--;
+                    }
+                    candLightIdx[pos] = lightIdx;
+                    candContrib[pos] = contrib;
+                    candScore[pos] = score;
+                    candCount++;
+                }
+            }
+
+            // World-space local-light visibility cache probe & RT ray budget allocation.
+            uint candCacheSlot[8];
+            uint candCacheTag[8];
+            uint candVerEpoch[8];
+            bool candCacheHit[8];
+            vec3 candCachedVis[8];
+
+            bool visCacheEnabled = (uClusterUBO.visCacheMask != 0u) && (maxLocalRays > 0u);
+            uint clusterFrameIdx = uClusterUBO.frameIndex;
+            uint sceneVer = uClusterUBO.sceneVersion;
+            uint maxCacheAge = max(uClusterUBO.visCacheMaxAge, 1u);
+
+            if (candCount > 0u) {
+                ivec3 worldHalfCell =
+                    hybridUBO.cameraCellOrigin.xyz + ivec3(floor(camRelPos * 2.0 + hybridUBO.cameraCellFrac.xyz));
+                uint normalAxis = hybridNormalAxis6(N);
+                for (uint i = 0u; i < candCount; ++i) {
+                    candCacheSlot[i] = 0u;
+                    candCacheTag[i] = 0u;
+                    candVerEpoch[i] = 0u;
+                    candCacheHit[i] = false;
+                    candCachedVis[i] = vec3(0.0);
+                    if (visCacheEnabled) {
+                        HybridLocalLight l = uLocalLights.lights[candLightIdx[i]];
+                        uvec2 h = hybridVisCacheHash(l.stableIdLo, l.stableIdHi, worldHalfCell, normalAxis);
+                        uint slot = h.x & uClusterUBO.visCacheMask;
+                        uint tag = h.y;
+                        uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(l));
+                        candCacheSlot[i] = slot;
+                        candCacheTag[i] = tag;
+                        candVerEpoch[i] = verEpoch;
+                        // Top-1 candidate (i == 0) always traces a real RT ray; probe cache for remaining candidates.
+                        if (i > 0u) {
+                            HybridVisCacheEntry entry = uVisCache.entries[slot];
+                            uint age = clusterFrameIdx - entry.lastFrame;
+                            if (entry.keyTag == tag && entry.versionEpoch == verEpoch && age <= maxCacheAge) {
+                                vec3 unpackedVis;
+                                if (hybridUnpackVisCacheValue(entry.packedVisConf, tag, verEpoch, unpackedVis)) {
+                                    candCacheHit[i] = true;
+                                    candCachedVis[i] = unpackedVis;
+                                }
                             }
-                        }
-                        if (score > minScore) {
-                            winLightIdx[minSlot] = lightIdx;
-                            winContrib[minSlot] = contrib;
-                            winScore[minSlot] = score;
                         }
                     }
                 }
             }
 
-            // Iron law: candidates beyond the RT ray quota NEVER contribute unshadowed direct light.
-            pxSkippedNoEvidence = (contributingCandidates > winCount) ? (contributingCandidates - winCount) : 0u;
-            if (winCount > 0u && hybridUBO.hasTlas == 0u) {
-                pxSkippedNoEvidence += winCount;
-                winCount = 0u;
+            uint traceCandIdx[4];
+            uint traceCount = 0u;
+            uint tracedMask = 0u;
+            if (candCount > 0u && maxLocalRays > 0u) {
+                // Slot 0 (top-1 candidate) always traces a fresh RT ray.
+                traceCandIdx[traceCount++] = 0u;
+                tracedMask |= 1u;
+
+                // Prioritize highest-score cache-miss candidates for the remaining RT ray budget.
+                for (uint i = 1u; i < candCount && traceCount < maxLocalRays; ++i) {
+                    if (!candCacheHit[i]) {
+                        traceCandIdx[traceCount++] = i;
+                        tracedMask |= (1u << i);
+                    }
+                }
+
+                // If all remaining candidates hit the cache, rotate refresh across 1..candCount-1 smoothly.
+                if (traceCount < maxLocalRays && candCount > 1u) {
+                    uint rem = candCount - 1u;
+                    uint startRot = (clusterFrameIdx + uint(px.x) + uint(px.y)) % rem;
+                    for (uint r = 0u; r < rem && traceCount < maxLocalRays; ++r) {
+                        uint candSlot = 1u + ((startRot + r) % rem);
+                        if ((tracedMask & (1u << candSlot)) == 0u) {
+                            traceCandIdx[traceCount++] = candSlot;
+                            tracedMask |= (1u << candSlot);
+                        }
+                    }
+                }
             }
 
-            float ndotl = max(dot(N, sunDir), 0.0);
-            bool sunActive = (skyUBO.skyType == 1u) && (sunDir.y > -0.05) && (ndotl > 0.0);
-            vec3 sunVis = sunActive ? vec3(1.0) : vec3(0.0);
-            bool needSunRay = sunActive && (hybridUBO.sunShadowMode != HYBRID_SUN_SHADOW_OFF) &&
-                              (hybridUBO.hasTlas != 0u);
-            bool needLocalRays = (winCount > 0u) && (hybridUBO.hasTlas != 0u);
+            // Primary celestial light: Sun by day (sunDir.y >= -0.04), Moon by night (sunDir.y < -0.04).
+            bool isOverworld = (skyUBO.skyType == 1u);
+            bool isMoon = isOverworld && (sunDir.y < -0.04);
+            vec3 primaryDir = isMoon ? normalize(-sunDir) : sunDir;
+            float primaryNdotL = max(dot(N, primaryDir), 0.0);
+            bool primaryActive = isOverworld && (primaryNdotL > 0.0);
+            vec3 primaryVis = primaryActive ? vec3(1.0) : vec3(0.0);
+            float hitDistNorm = 1.0;
+            bool needPrimaryRay = primaryActive && (hybridUBO.sunShadowMode != HYBRID_SUN_SHADOW_OFF) &&
+                                  (hybridUBO.hasTlas != 0u);
+            bool needLocalRays = (traceCount > 0u) && (hybridUBO.hasTlas != 0u);
 
             // Distance-adaptive geometric-normal + view-ray pullback bias prevents shadow acne and
-            // concave 90-degree corner leaks on 1-block-thick walls; shared by sun and local shadow rays.
+            // concave 90-degree corner leaks on 1-block-thick walls; shared by sun/moon and local shadow rays.
             vec3 shadowOrigin = camRelPos;
-            if (needSunRay || needLocalRays) {
+            if (needPrimaryRay || needLocalRays) {
                 vec3 shadowPos = camRelPos;
                 vec3 shadowToSurf = toSurf;
                 float shadowDist = eyeDist;
@@ -558,9 +655,23 @@ void main() {
             bool simpleShadow = (hybridUBO.sunShadowMode == HYBRID_SUN_SHADOW_SIMPLE);
             bool coloredTransparentShadows =
                 (hybridUBO.lightingFlags & HYBRID_LIGHTING_FLAG_TRANSPARENT_SUN_SHADOWS) != 0u;
+            uint rngFrame = uint(hybridUBO.cameraCellOrigin.w);
 
-            // Hardware Ray Query sun visibility with per-texel cutout & RGB transmission (1 ray per sunlit pixel).
-            if (needSunRay) {
+            // Hardware Ray Query Sun/Moon visibility with cone-jittered soft shadows & RGB stained-glass transmission.
+            if (needPrimaryRay) {
+                vec3 rayDir = primaryDir;
+                if (softShadows) {
+                    float halfAngle = isMoon
+                                          ? HYBRID_MOON_HALF_ANGLE_RAD
+                                          : ((hybridUBO.cameraCellFrac.w > 0.0) ? hybridUBO.cameraCellFrac.w
+                                                                                : HYBRID_SUN_HALF_ANGLE_RAD);
+                    vec2 uPrimary = hybridShadowNoise2D(uvec2(px), rngFrame, 0u);
+                    vec3 jitteredDir = hybridSampleConeDirection(primaryDir, halfAngle, uPrimary);
+                    if (dot(jitteredDir, N) > 0.005) {
+                        rayDir = jitteredDir;
+                    }
+                }
+
                 float maxDist = max(hybridUBO.jitterAndBias.w, 1.0);
                 uint rayFlags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
                 if (simpleShadow || hybridUBO.hasGeometryTables == 0u) {
@@ -574,7 +685,7 @@ void main() {
                     uint(WORLD_MASK | PLAYER_MASK),
                     shadowOrigin,
                     0.0001,
-                    sunDir,
+                    rayDir,
                     maxDist
                 );
 
@@ -586,19 +697,24 @@ void main() {
                 while (rayQueryProceedEXT(rq)) {
                     if (!simpleShadow &&
                         rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-                        if (accumulateShadowCandidate(rq, sunDir, coloredTransparentShadows, shadowTrans, waterTint,
+                        if (accumulateShadowCandidate(rq, rayDir, coloredTransparentShadows, shadowTrans, waterTint,
                                                       nearestWaterT, transSteps) ||
                             ++candSteps >= 32u) {
                             rayQueryConfirmIntersectionEXT(rq);
                         }
                     }
                 }
-                sunVis = (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-                             ? (shadowTrans * waterTint)
-                             : vec3(0.0);
+                if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+                    primaryVis = shadowTrans * waterTint;
+                    hitDistNorm = 1.0;
+                } else {
+                    primaryVis = vec3(0.0);
+                    float hitT = rayQueryGetIntersectionTEXT(rq, true);
+                    hitDistNorm = clamp(hitT / 32.0, 0.0, 1.0);
+                }
             }
 
-            // Hardware Ray Query local hard shadows for Top 1..2 cluster winners (reusing accumulateShadowCandidate).
+            // Hardware Ray Query local shadows (disk-jittered soft when enabled) + visibility cache writes.
             vec3 directLocal = vec3(0.0);
             if (needLocalRays) {
                 bool isFirstPerson = (worldUBO.isFirstPerson & 1u) != 0u;
@@ -606,15 +722,42 @@ void main() {
                 if (simpleShadow || hybridUBO.hasGeometryTables == 0u) {
                     localRayFlags |= gl_RayFlagsOpaqueEXT;
                 }
-                for (uint w = 0u; w < winCount; ++w) {
-                    HybridLocalLight light = uLocalLights.lights[winLightIdx[w]];
-                    vec3 toLight = light.posRange.xyz - shadowOrigin;
-                    float lightDist = length(toLight);
-                    if (lightDist <= 1e-4) {
-                        directLocal += winContrib[w];
+                for (uint w = 0u; w < traceCount; ++w) {
+                    uint ci = traceCandIdx[w];
+                    HybridLocalLight light = uLocalLights.lights[candLightIdx[ci]];
+                    vec3 toLightCenter = light.posRange.xyz - shadowOrigin;
+                    float centerDist = length(toLightCenter);
+                    if (centerDist <= 1e-4) {
+                        directLocal += candContrib[ci];
+                        if (visCacheEnabled) {
+                            uint slot = candCacheSlot[ci];
+                            uint tag = candCacheTag[ci];
+                            uint verEpoch = candVerEpoch[ci];
+                            uVisCache.entries[slot].keyTag = tag;
+                            uVisCache.entries[slot].versionEpoch = verEpoch;
+                            uVisCache.entries[slot].lastFrame = clusterFrameIdx;
+                            uVisCache.entries[slot].packedVisConf = hybridPackVisCacheValue(vec3(1.0), tag, verEpoch);
+                            pxVisCacheWrites++;
+                        }
                         continue;
                     }
-                    vec3 lightDir = toLight / lightDist;
+
+                    vec3 centerDir = toLightCenter / centerDist;
+                    vec3 targetPos = light.posRange.xyz;
+                    if (softShadows) {
+                        float diskRadius = min(clamp(light.colorRadius.w * 0.55, 0.015, 0.25), centerDist * 0.25);
+                        vec2 uLocal = hybridShadowNoise2D(uvec2(px), rngFrame, 1u + w);
+                        vec3 jitteredTarget = light.posRange.xyz + hybridSampleDiskOffset(centerDir, diskRadius, uLocal);
+                        vec3 toJittered = jitteredTarget - shadowOrigin;
+                        float jLen = length(toJittered);
+                        if (jLen > 1e-4 && dot(toJittered / jLen, N) > 0.01) {
+                            targetPos = jitteredTarget;
+                        }
+                    }
+
+                    vec3 toLight = targetPos - shadowOrigin;
+                    float lightDist = length(toLight);
+                    vec3 lightDir = toLight / max(lightDist, 1e-5);
                     float tMax = hybridLocalShadowTMax(lightDist, light.colorRadius.w);
                     if (hybridLightKind(light) == HYBRID_LIGHT_KIND_BLOCK_FACE &&
                         !hybridLightIsOneSided(light) &&
@@ -661,40 +804,79 @@ void main() {
                     }
 
                     pxRaysDispatched++;
+                    vec3 localVis = vec3(0.0);
                     if (rayQueryGetIntersectionTypeEXT(lrq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-                        vec3 localVis = shadowTrans * waterTint;
+                        localVis = shadowTrans * waterTint;
                         if (max(localVis.r, max(localVis.g, localVis.b)) > 1e-4) {
-                            directLocal += winContrib[w] * localVis;
+                            directLocal += candContrib[ci] * localVis;
                             pxRaysLit++;
                         } else {
+                            localVis = vec3(0.0);
                             pxRaysOccluded++;
                         }
                     } else {
                         pxRaysOccluded++;
                     }
+
+                    if (visCacheEnabled) {
+                        uint slot = candCacheSlot[ci];
+                        uint tag = candCacheTag[ci];
+                        uint verEpoch = candVerEpoch[ci];
+                        uVisCache.entries[slot].keyTag = tag;
+                        uVisCache.entries[slot].versionEpoch = verEpoch;
+                        uVisCache.entries[slot].lastFrame = clusterFrameIdx;
+                        uVisCache.entries[slot].packedVisConf = hybridPackVisCacheValue(localVis, tag, verEpoch);
+                        pxVisCacheWrites++;
+                    }
                 }
             }
 
-            vec3 radiance;
-            if (hybridUBO.debugView == HYBRID_DEBUG_OFF) {
-                // Options.emissionBrightness defaults to 12 (sent as 0.12 in WorldUBO); normalize so default == 1.0x.
-                float emitScale = (worldUBO.emissionBrightness > 0.0) ? (worldUBO.emissionBrightness / 0.12) : 1.0;
-                radiance = hybridShadeSurface(albedo, N, emission, sunDir, sunVis, directLocal, skyUBO.baseColor,
-                                              skyUBO.horizonColor, skyUBO.skyType, skyUBO.rainGradient,
-                                              worldUBO.sunBrightness, worldUBO.moonBrightness, emitScale, skyLight,
-                                              hybridUBO.styleParams.x);
-            } else {
-                vec3 densityColor = (hybridUBO.debugView == HYBRID_DEBUG_CLUSTER_DENSITY)
-                                        ? hybridClusterDensityColor(clusterCount, clusterOverflow)
-                                        : vec3(0.0);
-                radiance = hybridDebugVisualize(hybridUBO.debugView, false, albedo, N, linearDepth, sunVis, motion,
-                                                matId, directLocal, densityColor);
+            // Evaluate remaining non-traced candidates strictly from validated visibility cache hits (iron law: no
+            // unshadowed direct light is ever added on a cache miss).
+            for (uint i = 0u; i < candCount; ++i) {
+                if ((tracedMask & (1u << i)) != 0u) {
+                    continue;
+                }
+                if (candCacheHit[i]) {
+                    directLocal += candContrib[i] * candCachedVis[i];
+                    pxVisCacheHits++;
+                } else {
+                    pxVisCacheMisses++;
+                    pxSkippedNoEvidence++;
+                }
             }
 
-            if (hybridUBO.debugView == HYBRID_DEBUG_OFF) {
-                imageStore(uOutOpaqueRadiance, px, vec4(radiance, 1.0));
+            if (runDenoise) {
+                imageStore(uOutRawSunVis, px, vec4(clamp(primaryVis, vec3(0.0), vec3(1.0)), hitDistNorm));
+                imageStore(uOutRawLocalDirect, px,
+                           vec4(hybridSanitizeRadiance(directLocal), (candCount > 0u) ? 1.0 : 0.0));
             } else {
-                imageStore(uOutRadiance, px, vec4(radiance, 1.0));
+                vec3 sunVisFinal = isMoon ? vec3(0.0) : primaryVis;
+                float skyFactor = pow(clamp(skyLight, 0.0, 1.0), 1.6);
+                vec3 moonVisFinal =
+                    isMoon ? primaryVis : (vec3(skyFactor) * smoothstep(0.04, -0.04, sunDir.y));
+
+                vec3 radiance;
+                if (hybridUBO.debugView == HYBRID_DEBUG_OFF) {
+                    // Options.emissionBrightness defaults to 12 (sent as 0.12 in WorldUBO); normalize so default == 1.0x.
+                    float emitScale = (worldUBO.emissionBrightness > 0.0) ? (worldUBO.emissionBrightness / 0.12) : 1.0;
+                    radiance = hybridShadeSurface(albedo, N, emission, sunDir, sunVisFinal, moonVisFinal, directLocal,
+                                                  skyUBO.baseColor, skyUBO.horizonColor, skyUBO.skyType,
+                                                  skyUBO.rainGradient, worldUBO.sunBrightness, worldUBO.moonBrightness,
+                                                  emitScale, skyLight, hybridUBO.styleParams.x);
+                } else {
+                    vec3 densityColor = (hybridUBO.debugView == HYBRID_DEBUG_CLUSTER_DENSITY)
+                                            ? hybridClusterDensityColor(clusterCount, clusterOverflow)
+                                            : vec3(0.0);
+                    radiance = hybridDebugVisualize(hybridUBO.debugView, false, albedo, N, linearDepth, primaryVis,
+                                                    motion, matId, directLocal, densityColor);
+                }
+
+                if (hybridUBO.debugView == HYBRID_DEBUG_OFF) {
+                    imageStore(uOutOpaqueRadiance, px, vec4(radiance, 1.0));
+                } else {
+                    imageStore(uOutRadiance, px, vec4(radiance, 1.0));
+                }
             }
             imageStore(uOutLinearDepth, px, vec4(linearDepth, 0.0, 0.0, 0.0));
             imageStore(uOutFirstHitDepth, px, vec4(linearDepth, 0.0, 0.0, 0.0));
@@ -716,6 +898,15 @@ void main() {
     if (pxSkippedNoEvidence > 0u) {
         atomicAdd(sWgSkippedNoEvidence, pxSkippedNoEvidence);
     }
+    if (pxVisCacheHits > 0u) {
+        atomicAdd(sWgVisCacheHits, pxVisCacheHits);
+    }
+    if (pxVisCacheMisses > 0u) {
+        atomicAdd(sWgVisCacheMisses, pxVisCacheMisses);
+    }
+    if (pxVisCacheWrites > 0u) {
+        atomicAdd(sWgVisCacheWrites, pxVisCacheWrites);
+    }
     barrier();
     if (localIdx == 0u) {
         if (sWgLocalRaysDispatched > 0u) {
@@ -729,6 +920,15 @@ void main() {
         }
         if (sWgSkippedNoEvidence > 0u) {
             atomicAdd(uLocalStats.stats.skippedNoEvidence, sWgSkippedNoEvidence);
+        }
+        if (sWgVisCacheHits > 0u) {
+            atomicAdd(uLocalStats.stats.visCacheHits, sWgVisCacheHits);
+        }
+        if (sWgVisCacheMisses > 0u) {
+            atomicAdd(uLocalStats.stats.visCacheMisses, sWgVisCacheMisses);
+        }
+        if (sWgVisCacheWrites > 0u) {
+            atomicAdd(uLocalStats.stats.visCacheWrites, sWgVisCacheWrites);
         }
     }
 }

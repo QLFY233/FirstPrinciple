@@ -563,6 +563,12 @@ class PresetAssemblyTest {
         assertEquals("render_pipeline.true", transparentShadows.value);
         assertTrue(transparentShadows.runtime);
 
+        AttributeConfig softShadows = byName.get(Pipeline.HYBRID_SOFT_SHADOWS_ATTR);
+        assertNotNull(softShadows);
+        assertEquals("bool", softShadows.type);
+        assertEquals("render_pipeline.true", softShadows.value);
+        assertTrue(softShadows.runtime);
+
         AttributeConfig caveAmbient = byName.get(Pipeline.HYBRID_CAVE_AMBIENT_BRIGHTNESS_ATTR);
         assertNotNull(caveAmbient);
         assertEquals("float_range:0.0-10.0", caveAmbient.type);
@@ -583,11 +589,13 @@ class PresetAssemblyTest {
         assertTrue(PipelineSettings.setModuleValue(
             Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_TRANSPARENT_SUN_SHADOWS_ATTR, "render_pipeline.false"));
         assertTrue(PipelineSettings.setModuleValue(
+            Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_SOFT_SHADOWS_ATTR, "render_pipeline.false"));
+        assertTrue(PipelineSettings.setModuleValue(
             Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_CAVE_AMBIENT_BRIGHTNESS_ATTR, "3.0"));
         assertTrue(PipelineSettings.setModuleValue(
             Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_WATER_EFFECT_STRENGTH_ATTR, "0.0"));
         assertFalse(Pipeline.INSTANCE.structuralChange);
-        assertEquals(4, Pipeline.INSTANCE.pendingRuntimeChanges.size());
+        assertEquals(5, Pipeline.INSTANCE.pendingRuntimeChanges.size());
 
         // Switching back to PT and Flux leaves their modules intact with no Hybrid attributes leaking.
         Pipeline.switchRenderer(Pipeline.PATH_TRACER, Presets.RT_NRD_FSR.key);

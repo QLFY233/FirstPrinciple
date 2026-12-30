@@ -32,6 +32,7 @@ constexpr std::string_view kUseJitterAttribute = "render_pipeline.module.hybrid.
 constexpr std::string_view kSunShadowModeAttribute = "render_pipeline.module.hybrid.attribute.sun_shadow_mode";
 constexpr std::string_view kTransparentSunShadowsAttribute =
     "render_pipeline.module.hybrid.attribute.transparent_sun_shadows";
+constexpr std::string_view kSoftShadowsAttribute = "render_pipeline.module.hybrid.attribute.soft_shadows";
 constexpr std::string_view kCaveAmbientBrightnessAttribute =
     "render_pipeline.module.hybrid.attribute.cave_ambient_brightness";
 constexpr std::string_view kWaterEffectStrengthAttribute =
@@ -48,6 +49,7 @@ constexpr uint32_t kMaxLocalRaysHardCap = 4u;
 constexpr float kHybridLocalLightGain = 7.5f;
 
 constexpr uint32_t kLightingFlagTransparentSunShadows = 1u << 0u;
+constexpr uint32_t kLightingFlagSoftShadows = 1u << 1u;
 
 float hybridLocalLumaCpu(const glm::vec3 &c) noexcept {
     return glm::dot(glm::max(c, glm::vec3(0.0f)), glm::vec3(0.2126f, 0.7152f, 0.0722f));
@@ -205,9 +207,40 @@ struct HybridLightingUniforms {
     uint32_t hasPrevCamera;
     uint32_t hasGeometryTables;
     uint32_t lightingFlags;
-    glm::vec4 styleParams; // x = caveAmbientBrightness, y = waterEffectStrength, z/w = reserved
+    glm::vec4 styleParams;      // x = caveAmbientBrightness, y = waterEffectStrength, z/w = reserved
+    glm::ivec4 cameraCellOrigin; // xyz = splitCameraHalfCell origin, w = frameCounter
+    glm::vec4 cameraCellFrac;    // xyz = splitCameraHalfCell frac, w = sunHalfAngleRad (0 when soft shadows off)
 };
-static_assert(sizeof(HybridLightingUniforms) == 336, "HybridLightingUniforms must match hybrid_lighting.comp");
+static_assert(sizeof(HybridLightingUniforms) == 368, "HybridLightingUniforms must match hybrid_lighting.comp");
+
+// Matches hybrid_shadow_temporal.comp & hybrid_shadow_atrous.comp HybridDenoiseUBO (std140).
+struct HybridDenoiseUniforms {
+    glm::mat4 invProj;
+    glm::mat4 invHandProj;
+    glm::mat4 invRasterView;
+    glm::mat4 prevInvProj;
+    glm::mat4 prevInvHandProj;
+    glm::mat4 prevInvRasterView;
+    glm::vec4 cameraDelta;
+    uint32_t width;
+    uint32_t height;
+    uint32_t hardReset;
+    uint32_t localReset;
+    uint32_t debugView;
+    uint32_t lightingFlags;
+    uint32_t frameIndex;
+    uint32_t pad0;
+    glm::vec4 styleParams;
+};
+static_assert(sizeof(HybridDenoiseUniforms) == 448,
+              "HybridDenoiseUniforms must match hybrid_shadow_temporal.comp and hybrid_shadow_atrous.comp");
+
+// Matches hybrid_shadow_atrous.comp HybridAtrousPushConstants.
+struct HybridAtrousPushConstants {
+    uint32_t stepSize;
+    uint32_t isFinalPass;
+};
+static_assert(sizeof(HybridAtrousPushConstants) == 8);
 
 glm::vec4 transformRow(const VkTransformMatrixKHR &t, int row) noexcept {
     return glm::vec4(t.matrix[row][0], t.matrix[row][1], t.matrix[row][2], t.matrix[row][3]);
@@ -264,6 +297,39 @@ std::shared_ptr<gpu::DescriptorTable> makeGBufferDescriptorTable(const std::shar
         .build(device);
 }
 
+std::shared_ptr<gpu::DescriptorTable> makeClusterMarkDescriptorTable(const std::shared_ptr<gpu::Device> &device) {
+    return gpu::DescriptorTableBuilder{}
+        .beginDescriptorLayoutSet()
+        .beginDescriptorLayoutSetBinding()
+        .defineDescriptorLayoutSetBinding({
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 2,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 3,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        })
+        .endDescriptorLayoutSetBinding()
+        .endDescriptorLayoutSet()
+        .build(device);
+}
+
 std::shared_ptr<gpu::DescriptorTable> makeClusterDescriptorTable(const std::shared_ptr<gpu::Device> &device) {
     return gpu::DescriptorTableBuilder{}
         .beginDescriptorLayoutSet()
@@ -288,6 +354,12 @@ std::shared_ptr<gpu::DescriptorTable> makeClusterDescriptorTable(const std::shar
         })
         .defineDescriptorLayoutSetBinding({
             .binding = 3,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 4,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .descriptorCount = 1,
             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -382,8 +454,92 @@ std::shared_ptr<gpu::DescriptorTable> makeLightingDescriptorTable(const std::sha
         .descriptorCount = 1,
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
     });
+    // Visibility cache & raw denoiser outputs (M4b, appended at 25..27 without disturbing 0..24).
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 25,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 26,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 27,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
 
     bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
+    return builder.build(device);
+}
+
+std::shared_ptr<gpu::DescriptorTable> makeShadowTemporalDescriptorTable(const std::shared_ptr<gpu::Device> &device) {
+    gpu::DescriptorTableBuilder builder;
+    auto &bindings = builder.beginDescriptorLayoutSet().beginDescriptorLayoutSetBinding();
+    for (uint32_t b = 0; b <= 10; ++b) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
+    for (uint32_t b = 11; b <= 12; ++b) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 13,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
+    bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
+    return builder.build(device);
+}
+
+std::shared_ptr<gpu::DescriptorTable> makeShadowAtrousDescriptorTable(const std::shared_ptr<gpu::Device> &device) {
+    gpu::DescriptorTableBuilder builder;
+    auto &bindings = builder.beginDescriptorLayoutSet().beginDescriptorLayoutSetBinding();
+    for (uint32_t b = 0; b <= 6; ++b) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
+    for (uint32_t b = 7; b <= 8; ++b) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
+    for (uint32_t b = 9; b <= 11; ++b) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
+    bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
+    builder.definePushConstant({
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        .offset = 0,
+        .size = sizeof(HybridAtrousPushConstants),
+    });
     return builder.build(device);
 }
 
@@ -530,6 +686,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     bool useJitter = true;
     hybrid_core::HybridSunShadowMode sunShadowMode = hybrid_core::HybridSunShadowMode::RayQuery;
     bool transparentSunShadows = true;
+    bool softShadows = true;
     float caveAmbientBrightness = 1.0f;
     float waterEffectStrength = 1.0f;
     hybrid_core::HybridDebugView debugView = hybrid_core::HybridDebugView::Off;
@@ -543,6 +700,9 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     }
     if (const std::string *v = valueOf(kTransparentSunShadowsAttribute)) {
         transparentSunShadows = (*v == kTrue);
+    }
+    if (const std::string *v = valueOf(kSoftShadowsAttribute)) {
+        softShadows = (*v == kTrue);
     }
     if (const std::string *v = valueOf(kCaveAmbientBrightnessAttribute)) {
         parseClampedFloat(*v, kMinCaveAmbientBrightness, kMaxCaveAmbientBrightness, caveAmbientBrightness);
@@ -560,6 +720,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     useJitter_.store(useJitter, std::memory_order_relaxed);
     sunShadowMode_.store(static_cast<uint32_t>(sunShadowMode), std::memory_order_relaxed);
     transparentSunShadows_.store(transparentSunShadows, std::memory_order_relaxed);
+    softShadows_.store(softShadows, std::memory_order_relaxed);
     caveAmbientBrightness_.store(caveAmbientBrightness, std::memory_order_relaxed);
     waterEffectStrength_.store(waterEffectStrength, std::memory_order_relaxed);
     debugView_.store(static_cast<uint32_t>(debugView), std::memory_order_relaxed);
@@ -589,6 +750,11 @@ bool HybridModule::setRuntimeAttribute(const std::string &key, const std::string
     if (key == kTransparentSunShadowsAttribute) {
         if (value != kTrue && value != kFalse) return false;
         transparentSunShadows_.store(value == kTrue, std::memory_order_relaxed);
+        return true;
+    }
+    if (key == kSoftShadowsAttribute) {
+        if (value != kTrue && value != kFalse) return false;
+        softShadows_.store(value == kTrue, std::memory_order_relaxed);
         return true;
     }
     if (key == kCaveAmbientBrightnessAttribute) {
@@ -630,16 +796,27 @@ void HybridModule::build() {
     prevRasterViewProj_ = glm::mat4(1.0f);
     prevHandRasterViewProj_ = glm::mat4(1.0f);
     prevCameraView_ = glm::mat4(1.0f);
+    prevInvProj_ = glm::mat4(1.0f);
+    prevInvHandProj_ = glm::mat4(1.0f);
+    prevInvRasterView_ = glm::mat4(1.0f);
     prevCameraPos_ = glm::dvec3(0.0);
+    prevPrimaryDir_ = glm::vec3(0.0f, 1.0f, 0.0f);
+    prevPrimaryIsMoon_ = false;
+    prevDenoiseFrameIndex_ = -1;
     prevWindTime_ = 0.0f;
     prevWindStrength_ = 0.0f;
     prevWindWeather_ = 1.0f;
-    localLightSceneVersion_ = 0u;
+    localLightSceneVersion_ = 1u;
+    localLightFrameCounter_ = 0u;
+    lastGeometryVersion_ = ~0ull;
     lastChunksGeneration_ = ~0ull;
+    prevLightChangeAges_.fill(255.0f);
     prevActiveLightIds_.clear();
+    prevLightStates_.clear();
     activeLocalLightsCpu_.clear();
     localLightStatsFrameCounter_ = 0u;
     lastReadbackStats_ = {};
+    resetVisCachePending_ = true;
 
     worldPrepare_->build();
     gbufferSampler_ = gpu::Sampler::create(device, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -663,7 +840,8 @@ void HybridModule::build() {
                     << hybrid_core::hybridSunShadowModeName(
                            static_cast<hybrid_core::HybridSunShadowMode>(sunShadowMode_.load(std::memory_order_relaxed)))
                     << ", transparent_sun_shadows="
-                    << (transparentSunShadows_.load(std::memory_order_relaxed) ? "on" : "off")
+                    << (transparentSunShadows_.load(std::memory_order_relaxed) ? "on" : "off") << ", soft_shadows="
+                    << (softShadows_.load(std::memory_order_relaxed) ? "on" : "off")
                     << ", cave_ambient=" << caveAmbientBrightness_.load(std::memory_order_relaxed)
                     << ", water_effects=" << waterEffectStrength_.load(std::memory_order_relaxed)
                     << ", debug_view="
@@ -707,17 +885,23 @@ void HybridModule::preClose() {
     entityGBufferPipeline_ = nullptr;
     handGBufferPipeline_ = nullptr;
     transparentPipeline_ = nullptr;
+    clusterMarkPipeline_ = nullptr;
     lightClusterPipeline_ = nullptr;
     lightingPipeline_ = nullptr;
+    shadowTemporalPipeline_ = nullptr;
+    shadowAtrousPipeline_ = nullptr;
     transparentCompositePipeline_ = nullptr;
     gbufferRenderPass_ = nullptr;
     transparentRenderPass_ = nullptr;
+    visCacheBuffer_ = nullptr;
     defaultDummySsbo_ = nullptr;
     defaultTextureMappingBuffer_ = nullptr;
     linearSampler_ = nullptr;
     gbufferSampler_ = nullptr;
     prevActiveLightIds_.clear();
+    prevLightStates_.clear();
     activeLocalLightsCpu_.clear();
+    prevDenoiseFrameIndex_ = -1;
     frames_.clear();
     worldPrepare_ = nullptr;
 }
@@ -836,7 +1020,17 @@ void HybridModule::createFrameResources(Framework &framework) {
         (std::max(width_, 1u) + hybrid_core::kHybridClusterTileSize - 1u) / hybrid_core::kHybridClusterTileSize;
     const uint32_t initGridY =
         (std::max(height_, 1u) + hybrid_core::kHybridClusterTileSize - 1u) / hybrid_core::kHybridClusterTileSize;
-    const uint32_t initClusterCount = std::max(initGridX * initGridY * hybrid_core::kHybridClusterGridZ, 1u);
+    const uint32_t initTileCount = std::max(initGridX * initGridY, 1u);
+    const uint32_t initClusterCount = std::max(initTileCount * hybrid_core::kHybridClusterGridZ, 1u);
+
+    // Persistent 1 MiB world-space local-light visibility cache (zero-filled on first frame via vkCmdFillBuffer).
+    visCacheBuffer_ = gpu::DeviceLocalBuffer::create(
+        vma, device, false,
+        static_cast<size_t>(hybrid_core::kHybridVisCacheSlots) * sizeof(hybrid_core::HybridVisCacheEntry),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    resetVisCachePending_ = true;
+
+    constexpr VkImageUsageFlags kStorageSampledUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
     for (Frame &frame : frames_) {
         frame.albedoEmission = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
@@ -861,8 +1055,19 @@ void HybridModule::createFrameResources(Framework &framework) {
                                 .build(device, gbufferRenderPass_);
 
         frame.opaqueRadiance = gpu::DeviceLocalImage::create(
-            device, vma, false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            device, vma, false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageSampledUsage);
+        frame.rawSunVis = gpu::DeviceLocalImage::create(
+            device, vma, false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageSampledUsage);
+        frame.rawLocalDirect = gpu::DeviceLocalImage::create(
+            device, vma, false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageSampledUsage);
+        frame.denoiseSunPing = gpu::DeviceLocalImage::create(
+            device, vma, false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageSampledUsage);
+        frame.denoiseLocalPing = gpu::DeviceLocalImage::create(
+            device, vma, false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageSampledUsage);
+        frame.denoiseSunPong = gpu::DeviceLocalImage::create(
+            device, vma, false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageSampledUsage);
+        frame.denoiseLocalPong = gpu::DeviceLocalImage::create(
+            device, vma, false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageSampledUsage);
         frame.transAccum = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
                                                          VK_FORMAT_R16G16B16A16_SFLOAT, kColorAttachmentUsage);
         frame.transModulate = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
@@ -885,9 +1090,15 @@ void HybridModule::createFrameResources(Framework &framework) {
             vma, device, frame.entityDrawCapacity * sizeof(EntityDrawRecord), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         frame.lightingUbo = gpu::HostVisibleBuffer::create(vma, device, sizeof(HybridLightingUniforms),
                                                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        frame.denoiseUbo = gpu::HostVisibleBuffer::create(vma, device, sizeof(HybridDenoiseUniforms),
+                                                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         frame.localLightsBuffer = gpu::HostVisibleBuffer::create(
             vma, device,
             static_cast<size_t>(hybrid_core::kHybridMaxActiveLights) * sizeof(hybrid_core::HybridLocalLight),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        frame.tileActiveSliceMaskCapacity = initTileCount;
+        frame.tileActiveSliceMaskBuffer = gpu::DeviceLocalBuffer::create(
+            vma, device, false, static_cast<size_t>(initTileCount) * sizeof(uint32_t),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         frame.clusterGridCapacity = initClusterCount;
         frame.clusterGridBuffer = gpu::DeviceLocalBuffer::create(
@@ -909,11 +1120,19 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindBuffer(defaultTextureMappingBuffer_, 0, 3);
         frame.boundTextureMappingBuffer = defaultTextureMappingBuffer_->vkBuffer();
 
+        frame.clusterMarkTable = makeClusterMarkDescriptorTable(device);
+        frame.clusterMarkTable
+            ->bindSamplerImage(gbufferSampler_, frame.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.materialId, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1, 0)
+            ->bindBuffer(frame.tileActiveSliceMaskBuffer, 0, 2)
+            ->bindBuffer(frame.clusterUboBuffer, 0, 3);
+
         frame.clusterTable = makeClusterDescriptorTable(device);
         frame.clusterTable->bindBuffer(frame.localLightsBuffer, 0, 0)
             ->bindBuffer(frame.clusterGridBuffer, 0, 1)
             ->bindBuffer(frame.clusterUboBuffer, 0, 2)
-            ->bindBuffer(frame.localStatsBuffer, 0, 3);
+            ->bindBuffer(frame.localStatsBuffer, 0, 3)
+            ->bindBuffer(frame.tileActiveSliceMaskBuffer, 0, 4);
 
         frame.lightingTable = makeLightingDescriptorTable(device);
         frame.lightingTable
@@ -937,8 +1156,68 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindBuffer(frame.localLightsBuffer, 0, 21)
             ->bindBuffer(frame.clusterGridBuffer, 0, 22)
             ->bindBuffer(frame.clusterUboBuffer, 0, 23)
-            ->bindBuffer(frame.localStatsBuffer, 0, 24);
+            ->bindBuffer(frame.localStatsBuffer, 0, 24)
+            ->bindBuffer(visCacheBuffer_, 0, 25)
+            ->bindImage(frame.rawSunVis, VK_IMAGE_LAYOUT_GENERAL, 0, 26)
+            ->bindImage(frame.rawLocalDirect, VK_IMAGE_LAYOUT_GENERAL, 0, 27);
         frame.boundGeometryTables.fill(defaultDummySsbo_->vkBuffer());
+
+        frame.shadowTemporalTable = makeShadowTemporalDescriptorTable(device);
+        frame.shadowTemporalTable
+            ->bindSamplerImage(gbufferSampler_, frame.rawSunVis, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.rawLocalDirect, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[LinearDepth], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                               2, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[NormalRoughness],
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 3, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.materialId, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 4, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[MotionVector], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               0, 5, 0)
+            // Bind safe dummy previous-frame descriptors until a valid previous frame exists.
+            ->bindSamplerImage(gbufferSampler_, frame.rawSunVis, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 6, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.rawLocalDirect, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 7, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[LinearDepth], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                               8, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[NormalRoughness],
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 9, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.materialId, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 10, 0)
+            ->bindImage(frame.denoiseSunPing, VK_IMAGE_LAYOUT_GENERAL, 0, 11)
+            ->bindImage(frame.denoiseLocalPing, VK_IMAGE_LAYOUT_GENERAL, 0, 12)
+            ->bindBuffer(frame.denoiseUbo, 0, 13);
+        frame.boundPrevHistorySlot = -1;
+
+        frame.shadowAtrousStep0Table = makeShadowAtrousDescriptorTable(device);
+        frame.shadowAtrousStep0Table
+            ->bindSamplerImage(gbufferSampler_, frame.denoiseSunPing, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.denoiseLocalPing, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1,
+                               0)
+            ->bindSamplerImage(gbufferSampler_, frame.rawSunVis, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 2, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[LinearDepth], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                               3, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[NormalRoughness],
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 4, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.materialId, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 5, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.albedoEmission, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 6, 0)
+            ->bindImage(frame.denoiseSunPong, VK_IMAGE_LAYOUT_GENERAL, 0, 7)
+            ->bindImage(frame.denoiseLocalPong, VK_IMAGE_LAYOUT_GENERAL, 0, 8)
+            ->bindBuffer(frame.denoiseUbo, 0, 9);
+
+        frame.shadowAtrousStep1Table = makeShadowAtrousDescriptorTable(device);
+        frame.shadowAtrousStep1Table
+            ->bindSamplerImage(gbufferSampler_, frame.denoiseSunPong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.denoiseLocalPong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1,
+                               0)
+            ->bindSamplerImage(gbufferSampler_, frame.rawSunVis, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 2, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[LinearDepth], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                               3, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[NormalRoughness],
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 4, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.materialId, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 5, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.albedoEmission, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 6, 0)
+            ->bindImage(frame.opaqueRadiance, VK_IMAGE_LAYOUT_GENERAL, 0, 7)
+            ->bindImage(frame.opaqueRadiance, VK_IMAGE_LAYOUT_GENERAL, 0, 8)
+            ->bindBuffer(frame.denoiseUbo, 0, 9);
+        frame.boundAtrousFinalImage = frame.opaqueRadiance->vkImage();
 
         frame.transparentTable = makeTransparentDescriptorTable(device);
         frame.transparentTable->bindBuffer(frame.gbufferFrameUbo, 0, 1)
@@ -971,10 +1250,16 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_transparent_vert.spv").string());
     auto transFragShader = gpu::Shader::create(
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_transparent_frag.spv").string());
+    auto clusterMarkShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_cluster_mark_comp.spv").string());
     auto lightClusterShader = gpu::Shader::create(
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_light_cluster_comp.spv").string());
     auto compShader =
         gpu::Shader::create(device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_lighting_comp.spv").string());
+    auto shadowTemporalShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_shadow_temporal_comp.spv").string());
+    auto shadowAtrousShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_shadow_atrous_comp.spv").string());
     auto transCompShader = gpu::Shader::create(
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_transparent_composite_comp.spv").string());
 
@@ -1147,6 +1432,11 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .definePipelineLayout(frames_.front().gbufferTable)
             .build(device);
 
+    clusterMarkPipeline_ = gpu::ComputePipelineBuilder{}
+                               .defineShader(clusterMarkShader)
+                               .definePipelineLayout(frames_.front().clusterMarkTable)
+                               .build(device);
+
     lightClusterPipeline_ = gpu::ComputePipelineBuilder{}
                                 .defineShader(lightClusterShader)
                                 .definePipelineLayout(frames_.front().clusterTable)
@@ -1156,6 +1446,16 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
                             .defineShader(compShader)
                             .definePipelineLayout(frames_.front().lightingTable)
                             .build(device);
+
+    shadowTemporalPipeline_ = gpu::ComputePipelineBuilder{}
+                                  .defineShader(shadowTemporalShader)
+                                  .definePipelineLayout(frames_.front().shadowTemporalTable)
+                                  .build(device);
+
+    shadowAtrousPipeline_ = gpu::ComputePipelineBuilder{}
+                                .defineShader(shadowAtrousShader)
+                                .definePipelineLayout(frames_.front().shadowAtrousStep0Table)
+                                .build(device);
 
     const gpu::GraphicsPipelineBuilder::DepthStencilState reverseZReadOnlyDepth{
         .depthTestEnable = VK_TRUE,
@@ -1230,8 +1530,9 @@ void HybridModule::render(HybridModuleContext &context) {
         context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr ||
         doubleSidedGBufferPipeline_ == nullptr || windyGBufferPipeline_ == nullptr ||
         windyDoubleSidedGBufferPipeline_ == nullptr || entityGBufferPipeline_ == nullptr ||
-        handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr || lightClusterPipeline_ == nullptr ||
-        lightingPipeline_ == nullptr || transparentCompositePipeline_ == nullptr) {
+        handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr || clusterMarkPipeline_ == nullptr ||
+        lightClusterPipeline_ == nullptr || lightingPipeline_ == nullptr || shadowTemporalPipeline_ == nullptr ||
+        shadowAtrousPipeline_ == nullptr || transparentCompositePipeline_ == nullptr) {
         return;
     }
 
@@ -1249,12 +1550,16 @@ void HybridModule::render(HybridModuleContext &context) {
             if ((++localLightStatsFrameCounter_ % 300u == 0u) && (devProfile || lastReadbackStats_.activeLightCount > 0u)) {
                 radiante::out() << "[HybridLocalLight] active=" << lastReadbackStats_.activeLightCount
                                 << " dropped=" << lastReadbackStats_.droppedOverflowCount
+                                << " activeClusters=" << lastReadbackStats_.activeClusterCount
                                 << " maxCluster=" << lastReadbackStats_.maxClusterCount
                                 << " clusterOverflows=" << lastReadbackStats_.clusterOverflows
                                 << " rays=" << lastReadbackStats_.localRaysDispatched
                                 << " lit=" << lastReadbackStats_.localRaysLit
                                 << " occluded=" << lastReadbackStats_.localRaysOccluded
-                                << " skipped=" << lastReadbackStats_.skippedNoEvidence << std::endl;
+                                << " skipped=" << lastReadbackStats_.skippedNoEvidence
+                                << " visHits=" << lastReadbackStats_.visCacheHits
+                                << " visMisses=" << lastReadbackStats_.visCacheMisses
+                                << " visWrites=" << lastReadbackStats_.visCacheWrites << std::endl;
             }
         }
         frame.localStatsPendingReadback = false;
@@ -1268,6 +1573,9 @@ void HybridModule::render(HybridModuleContext &context) {
     const auto *worldUboPtr = static_cast<const gpu::Data::WorldUBO *>(worldUniformBuf->mappedPtr());
     const gpu::Data::WorldUBO worldUbo =
         worldUboPtr != nullptr ? *worldUboPtr : buffers->lastWrittenWorldUniform();
+    const auto *skyUboPtr = static_cast<const gpu::Data::SkyUBO *>(skyUniformBuf->mappedPtr());
+    const gpu::Data::SkyUBO skyUbo =
+        skyUboPtr != nullptr ? *skyUboPtr : buffers->lastWrittenSkyUniform();
 
     const std::shared_ptr<gpu::CommandBuffer> &cmd = frameworkContext->worldCommandBuffer;
     const VkCommandBuffer vkCmd = cmd->vkCommandBuffer();
@@ -1299,6 +1607,9 @@ void HybridModule::render(HybridModuleContext &context) {
         hybrid_core::applyVulkanPixelJitter(reverseZProj, appliedJitter, width_, height_);
     const glm::mat4 jitteredHandProj =
         hybrid_core::applyVulkanPixelJitter(handReverseZProj, appliedJitter, width_, height_);
+    const glm::mat4 invJitteredProj = glm::inverse(jitteredProj);
+    const glm::mat4 invJitteredHandProj = glm::inverse(jitteredHandProj);
+    const glm::mat4 invRasterView = glm::inverse(rasterView);
     const glm::mat4 rasterViewProj = jitteredProj * rasterView;
     const glm::mat4 unjitteredViewProj = reverseZProj * rasterView;
     const glm::mat4 rasterViewProjInv = glm::inverse(rasterViewProj);
@@ -1312,19 +1623,62 @@ void HybridModule::render(HybridModuleContext &context) {
 
     const glm::dvec3 cameraPos(worldUbo.cameraPos.x, worldUbo.cameraPos.y, worldUbo.cameraPos.z);
     const glm::vec3 cameraDelta = hasPrevCamera_ ? glm::vec3(cameraPos - prevCameraPos_) : glm::vec3(0.0f);
+    const bool cameraTeleported = hasPrevCamera_ && (glm::length(cameraDelta) > 16.0f);
 
     const bool windHistoryInvalid = !hasPrevCamera_ ||
                                     std::abs(worldUbo.windTime - prevWindTime_) > 2.0f ||
                                     std::abs(worldUbo.windStrength - prevWindStrength_) > 0.25f ||
-                                    glm::length(cameraDelta) > 16.0f;
+                                    cameraTeleported;
 
     const bool transparentSunShadows = transparentSunShadows_.load(std::memory_order_relaxed);
+    const bool softShadows = softShadows_.load(std::memory_order_relaxed);
     const float caveAmbientBrightness =
         std::clamp(caveAmbientBrightness_.load(std::memory_order_relaxed), kMinCaveAmbientBrightness,
                    kMaxCaveAmbientBrightness);
     const float waterEffectStrength =
         std::clamp(waterEffectStrength_.load(std::memory_order_relaxed), kMinWaterEffectStrength,
                    kMaxWaterEffectStrength);
+
+    // Track primary celestial direction (Sun by day, Moon by night) for instant temporal reset on /time set or flip.
+    const float sunDirLen = glm::length(skyUbo.sunDirection);
+    const glm::vec3 currSunDir =
+        (sunDirLen > 1e-6f) ? (skyUbo.sunDirection / sunDirLen) : glm::vec3(0.0f, 1.0f, 0.0f);
+    const bool currPrimaryIsMoon = (skyUbo.skyType == 1u) && (currSunDir.y < -0.04f);
+    const glm::vec3 currPrimaryDir = currPrimaryIsMoon ? glm::normalize(-currSunDir) : currSunDir;
+    const bool primaryDirJumped = !hasPrevCamera_ || (currPrimaryIsMoon != prevPrimaryIsMoon_) ||
+                                  (glm::dot(currPrimaryDir, prevPrimaryDir_) < 0.9995f) ||
+                                  (buffers->framesSinceTimeSet() <= 1u);
+
+    // Track dynamic scene invalidation: bump localLightSceneVersion_ ONLY when geometry/generation/lightChanges
+    // actually change or camera teleports (never blindly every frame so the world-space visibility cache stays hot).
+    const uint64_t currGeomVersion = Chunks::geometryVersion();
+    const uint64_t currChunksGen = chunks->generation();
+    bool lightChangeTriggered = false;
+    for (size_t i = 0; i < 4; ++i) {
+        const float w = worldUbo.lightChanges[i].w;
+        const float reach = std::floor(std::max(w, 0.0f) / 256.0f);
+        const float age = std::fmod(std::max(w, 0.0f), 256.0f);
+        if (reach > 0.0f && (age < 1.5f || age < prevLightChangeAges_[i])) {
+            lightChangeTriggered = true;
+        }
+        prevLightChangeAges_[i] = (reach > 0.0f) ? age : 255.0f;
+    }
+    const bool chunksGenChanged = (currChunksGen != lastChunksGeneration_);
+    const bool sceneInvalidated = !hasPrevCamera_ || (currGeomVersion != lastGeometryVersion_) || chunksGenChanged ||
+                                  cameraTeleported || lightChangeTriggered;
+    if (sceneInvalidated) {
+        ++localLightSceneVersion_;
+        if ((localLightSceneVersion_ & 0xFFFFu) == 0u) {
+            ++localLightSceneVersion_;
+        }
+    }
+    lastGeometryVersion_ = currGeomVersion;
+    lastChunksGeneration_ = currChunksGen;
+    ++localLightFrameCounter_;
+
+    glm::ivec3 camCellOrigin{0};
+    glm::vec3 camCellFrac{0.0f};
+    hybrid_core::splitCameraHalfCell(cameraPos, camCellOrigin, camCellFrac);
 
     HybridFrameUniforms frameUniforms{};
     frameUniforms.rasterViewProj = rasterViewProj;
@@ -1367,6 +1721,10 @@ void HybridModule::render(HybridModuleContext &context) {
     const bool hasGeometryTables = hasTlas && blasOffsetsBuf != nullptr && indexAddrsBuf != nullptr &&
                                    materialAddrsBuf != nullptr && positionAddrsBuf != nullptr;
 
+    uint32_t lightingFlags = 0u;
+    if (transparentSunShadows) lightingFlags |= kLightingFlagTransparentSunShadows;
+    if (softShadows) lightingFlags |= kLightingFlagSoftShadows;
+
     HybridLightingUniforms lightingUniforms{};
     lightingUniforms.rasterViewProjInv = rasterViewProjInv;
     lightingUniforms.handRasterViewProjInv = handRasterViewProjInv;
@@ -1382,8 +1740,13 @@ void HybridModule::render(HybridModuleContext &context) {
     lightingUniforms.hasTlas = hasTlas ? 1u : 0u;
     lightingUniforms.hasPrevCamera = hasPrevCamera_ ? 1u : 0u;
     lightingUniforms.hasGeometryTables = hasGeometryTables ? 1u : 0u;
-    lightingUniforms.lightingFlags = transparentSunShadows ? kLightingFlagTransparentSunShadows : 0u;
+    lightingUniforms.lightingFlags = lightingFlags;
     lightingUniforms.styleParams = glm::vec4(caveAmbientBrightness, waterEffectStrength, 0.0f, 0.0f);
+    lightingUniforms.cameraCellOrigin =
+        glm::ivec4(camCellOrigin.x, camCellOrigin.y, camCellOrigin.z, static_cast<int32_t>(localLightFrameCounter_));
+    lightingUniforms.cameraCellFrac =
+        glm::vec4(camCellFrac.x, camCellFrac.y, camCellFrac.z,
+                  softShadows ? hybrid_core::kHybridSunHalfAngleRad : 0.0f);
     frame.lightingUbo->uploadToBuffer(&lightingUniforms);
 
     // 2b. Gather world entities, block entities, dropped items, sign text, and first-person hands into the draw SSBO.
@@ -1741,13 +2104,15 @@ void HybridModule::render(HybridModuleContext &context) {
     GpuProfiler::mark(vkCmd, "hybrid:gbuffer");
 
     // 3d. Assemble global active local lights (dual held + chunk proxies + entity/dropped-item proxies),
-    // upload per-frame SSBO/UBO, and dispatch 3D frustum clustering before hybrid_lighting.comp.
+    // update per-light world-space invalidation epochs, mark active depth slices, and dispatch 3D frustum clustering.
+    constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    bool localLightHistoryChanged = sceneInvalidated;
     {
-        const uint64_t currChunksGen = chunks->generation();
-        if (!hasPrevCamera_ || currChunksGen != lastChunksGeneration_ || glm::length(cameraDelta) > 16.0f) {
+        if (!hasPrevCamera_ || chunksGenChanged || cameraTeleported) {
             prevActiveLightIds_.clear();
+            prevLightStates_.clear();
+            localLightHistoryChanged = true;
         }
-        lastChunksGeneration_ = currChunksGen;
 
         struct RankedLocalLight {
             hybrid_core::HybridLocalLight light;
@@ -2049,18 +2414,75 @@ void HybridModule::render(HybridModuleContext &context) {
         activeLocalLightsCpu_.reserve(candidates.size());
         prevActiveLightIds_.clear();
         prevActiveLightIds_.reserve(candidates.size());
-        for (const RankedLocalLight &c : candidates) {
+        for (RankedLocalLight &c : candidates) {
+            const glm::dvec3 worldPos = cameraPos + glm::dvec3(c.light.posRange.x, c.light.posRange.y,
+                                                               c.light.posRange.z);
+            const float luma = hybridLocalLumaCpu(glm::vec3(c.light.colorRadius));
+            auto it = prevLightStates_.find(c.stableId);
+            uint16_t epochLo = 1u;
+            if (it == prevLightStates_.end()) {
+                prevLightStates_.emplace(c.stableId, PrevLightState{worldPos, luma, 1u, localLightFrameCounter_});
+                localLightHistoryChanged = true;
+            } else {
+                const bool reappeared = (it->second.lastSeenFrame + 1u != localLightFrameCounter_);
+                const double movedDist = glm::length(worldPos - it->second.worldPos);
+                const float relLumaDiff =
+                    std::abs(luma - it->second.luma) / std::max(std::max(luma, it->second.luma), 1e-5f);
+                if (reappeared || movedDist > 0.02 || relLumaDiff > 0.03f) {
+                    it->second.epochLo = static_cast<uint16_t>(it->second.epochLo + 1u);
+                    if (it->second.epochLo == 0u) {
+                        it->second.epochLo = 1u;
+                    }
+                    it->second.worldPos = worldPos;
+                    it->second.luma = luma;
+                }
+                if (reappeared || movedDist > 0.15 || relLumaDiff > 0.10f) {
+                    localLightHistoryChanged = true;
+                }
+                it->second.lastSeenFrame = localLightFrameCounter_;
+                epochLo = it->second.epochLo;
+            }
+            hybrid_core::setHybridLightEpochLo(c.light, epochLo);
             activeLocalLightsCpu_.push_back(c.light);
             if (!c.isHeld) {
                 prevActiveLightIds_.insert(c.stableId);
             }
         }
 
+        // Detect any active light extinguished/picked up on this frame (first-frame zero residual) and prune stale map
+        // entries unseen for > 32 frames so memory stays bounded.
+        for (auto it = prevLightStates_.begin(); it != prevLightStates_.end();) {
+            const uint32_t unseen = localLightFrameCounter_ - it->second.lastSeenFrame;
+            if (unseen == 1u) {
+                localLightHistoryChanged = true;
+            }
+            if (unseen > 32u) {
+                it = prevLightStates_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        const uint32_t clusterFlags = hybrid_core::kHybridClusterFlagActiveMaskEnabled |
+                                      hybrid_core::kHybridClusterFlagDepthPartitioned;
         const hybrid_core::HybridClusterUBO clusterUbo = hybrid_core::makeHybridClusterUBO(
             reverseZProj, rasterView, width_, height_, static_cast<uint32_t>(activeLocalLightsCpu_.size()),
-            maxLocalRaysPerPx_.load(std::memory_order_relaxed), ++localLightSceneVersion_);
+            maxLocalRaysPerPx_.load(std::memory_order_relaxed), localLightSceneVersion_,
+            hybrid_core::kHybridClusterZNear, hybrid_core::kHybridClusterZFar, hybrid_core::kHybridClusterGridZ,
+            clusterFlags, localLightFrameCounter_, hybrid_core::kHybridVisCacheMask,
+            hybrid_core::kHybridVisCacheDefaultMaxAge);
 
-        const uint32_t requiredClusters = std::max(clusterUbo.gridX * clusterUbo.gridY * clusterUbo.gridZ, 1u);
+        const uint32_t requiredTiles = std::max(clusterUbo.gridX * clusterUbo.gridY, 1u);
+        if (frame.tileActiveSliceMaskBuffer == nullptr || frame.tileActiveSliceMaskCapacity < requiredTiles) {
+            frame.tileActiveSliceMaskCapacity = requiredTiles;
+            frame.tileActiveSliceMaskBuffer = gpu::DeviceLocalBuffer::create(
+                framework->vma(), framework->device(), false, static_cast<size_t>(requiredTiles) * sizeof(uint32_t),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            frame.clusterMarkTable->bindBuffer(frame.tileActiveSliceMaskBuffer, 0, 2);
+            frame.clusterTable->bindBuffer(frame.tileActiveSliceMaskBuffer, 0, 4);
+        }
+
+        const uint32_t requiredClusters = std::max(requiredTiles * clusterUbo.gridZ, 1u);
         if (frame.clusterGridBuffer == nullptr || frame.clusterGridCapacity < requiredClusters) {
             frame.clusterGridCapacity = requiredClusters;
             frame.clusterGridBuffer = gpu::DeviceLocalBuffer::create(
@@ -2085,29 +2507,57 @@ void HybridModule::render(HybridModuleContext &context) {
         frame.localStatsBuffer->uploadToBuffer(&initStats, sizeof(initStats), 0);
         frame.localStatsPendingReadback = true;
 
+        // Zero-initialize the persistent 1 MiB world-space visibility cache once after build().
+        if (resetVisCachePending_ && visCacheBuffer_ != nullptr) {
+            vkCmdFillBuffer(vkCmd, visCacheBuffer_->vkBuffer(), 0, VK_WHOLE_SIZE, 0u);
+            cmd->memoryBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                               kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+            resetVisCachePending_ = false;
+        }
+
+        // Transition G-buffer depth & materialId for active-cluster depth slice marking.
+        cmd->sync({
+            {frame.depth, gpu::ImageUsage::Sampled, kCompute},
+            {frame.materialId, gpu::ImageUsage::Sampled, kCompute},
+        });
+
+        cmd->bindDescriptorTable(frame.clusterMarkTable, VK_PIPELINE_BIND_POINT_COMPUTE)
+            ->bindComputePipeline(clusterMarkPipeline_);
+        vkCmdDispatch(vkCmd, clusterUbo.gridX, clusterUbo.gridY, 1u);
+        GpuProfiler::mark(vkCmd, "hybrid:cluster_mark");
+
+        cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT);
+
         cmd->bindDescriptorTable(frame.clusterTable, VK_PIPELINE_BIND_POINT_COMPUTE)
             ->bindComputePipeline(lightClusterPipeline_);
         vkCmdDispatch(vkCmd, (clusterUbo.gridX + 3u) / 4u, (clusterUbo.gridY + 3u) / 4u, (clusterUbo.gridZ + 3u) / 4u);
         GpuProfiler::mark(vkCmd, "hybrid:light_cluster");
 
-        cmd->memoryBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute,
                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     }
 
-    // 4. Shade G-buffer with Ray Query sun shadows and clustered local hard shadows, writing the 5 upstream output
-    // images (or opaqueRadiance when debug_view == off so the forward transparent pass can composite water & glass).
+    // 4. Shade G-buffer with Ray Query sun/moon shadows and clustered local shadows (with visibility cache).
+    // When soft_shadows is enabled for lighting/shadow views, writes raw shadow buffers and delegates final shading
+    // to the spatiotemporal shadow denoiser; otherwise bypasses denoiser with zero overhead.
     const bool runTransparentPass =
         (lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::Off));
-    constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    const bool runDenoise =
+        softShadows &&
+        (lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::Off) ||
+         lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::SunVis) ||
+         lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::LocalLight));
+    const auto &finalOpaqueOrDebugTarget = runTransparentPass ? frame.opaqueRadiance : frame.outputs[Radiance];
+
     cmd->sync({
         {frame.depth, gpu::ImageUsage::Sampled, kCompute},
         {frame.albedoEmission, gpu::ImageUsage::Sampled, kCompute},
         {frame.normalRoughness, gpu::ImageUsage::Sampled, kCompute},
         {frame.materialId, gpu::ImageUsage::Sampled, kCompute},
         {frame.dynamicMotion, gpu::ImageUsage::Sampled, kCompute},
-        {runTransparentPass ? frame.opaqueRadiance : frame.outputs[Radiance], gpu::ImageUsage::StorageWrite, kCompute,
-         true},
+        {finalOpaqueOrDebugTarget, gpu::ImageUsage::StorageWrite, kCompute, true},
+        {frame.rawSunVis, gpu::ImageUsage::StorageWrite, kCompute, true},
+        {frame.rawLocalDirect, gpu::ImageUsage::StorageWrite, kCompute, true},
         {frame.outputs[LinearDepth], gpu::ImageUsage::StorageWrite, kCompute, true},
         {frame.outputs[FirstHitDepth], gpu::ImageUsage::StorageWrite, kCompute, true},
         {frame.outputs[MotionVector], gpu::ImageUsage::StorageWrite, kCompute, true},
@@ -2141,9 +2591,135 @@ void HybridModule::render(HybridModuleContext &context) {
     cmd->bindDescriptorTable(frame.lightingTable, VK_PIPELINE_BIND_POINT_COMPUTE)
         ->bindComputePipeline(lightingPipeline_);
     vkCmdDispatch(vkCmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
-    cmd->memoryBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                       VK_ACCESS_2_HOST_READ_BIT);
     GpuProfiler::mark(vkCmd, "hybrid:lighting");
+
+    // 4b. Lightweight spatiotemporal shadow denoiser (temporal accumulation + 2-step À-Trous + final shading).
+    if (runDenoise) {
+        const bool hasValidPrevDenoise = (prevDenoiseFrameIndex_ >= 0) &&
+                                         (prevDenoiseFrameIndex_ < static_cast<int>(frames_.size())) &&
+                                         (prevDenoiseFrameIndex_ != static_cast<int>(frameIndex)) &&
+                                         hasPrevCamera_;
+        const bool denoiseHardReset = !hasValidPrevDenoise || sceneInvalidated || primaryDirJumped;
+        const bool denoiseLocalReset =
+            denoiseHardReset || localLightHistoryChanged || buffers->heldLightHistoryReset();
+
+        HybridDenoiseUniforms denoiseUniforms{};
+        denoiseUniforms.invProj = invJitteredProj;
+        denoiseUniforms.invHandProj = invJitteredHandProj;
+        denoiseUniforms.invRasterView = invRasterView;
+        denoiseUniforms.prevInvProj = hasPrevCamera_ ? prevInvProj_ : invJitteredProj;
+        denoiseUniforms.prevInvHandProj = hasPrevCamera_ ? prevInvHandProj_ : invJitteredHandProj;
+        denoiseUniforms.prevInvRasterView = hasPrevCamera_ ? prevInvRasterView_ : invRasterView;
+        denoiseUniforms.cameraDelta = glm::vec4(cameraDelta, 0.0f);
+        denoiseUniforms.width = width_;
+        denoiseUniforms.height = height_;
+        denoiseUniforms.hardReset = denoiseHardReset ? 1u : 0u;
+        denoiseUniforms.localReset = denoiseLocalReset ? 1u : 0u;
+        denoiseUniforms.debugView = lightingUniforms.debugView;
+        denoiseUniforms.lightingFlags = lightingFlags;
+        denoiseUniforms.frameIndex = localLightFrameCounter_;
+        denoiseUniforms.pad0 = 0u;
+        denoiseUniforms.styleParams = glm::vec4(caveAmbientBrightness, waterEffectStrength, 0.0f, 0.0f);
+        frame.denoiseUbo->uploadToBuffer(&denoiseUniforms);
+
+        const int targetPrevSlot = hasValidPrevDenoise ? prevDenoiseFrameIndex_ : -1;
+        if (frame.boundPrevHistorySlot != targetPrevSlot) {
+            if (hasValidPrevDenoise) {
+                const Frame &prevFrame = frames_[static_cast<size_t>(prevDenoiseFrameIndex_)];
+                frame.shadowTemporalTable
+                    ->bindSamplerImage(gbufferSampler_, prevFrame.denoiseSunPing,
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 6, 0)
+                    ->bindSamplerImage(gbufferSampler_, prevFrame.denoiseLocalPing,
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 7, 0)
+                    ->bindSamplerImage(gbufferSampler_, prevFrame.outputs[LinearDepth],
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 8, 0)
+                    ->bindSamplerImage(gbufferSampler_, prevFrame.outputs[NormalRoughness],
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 9, 0)
+                    ->bindSamplerImage(gbufferSampler_, prevFrame.materialId,
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 10, 0);
+            } else {
+                frame.shadowTemporalTable
+                    ->bindSamplerImage(gbufferSampler_, frame.rawSunVis, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                                       6, 0)
+                    ->bindSamplerImage(gbufferSampler_, frame.rawLocalDirect, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                       0, 7, 0)
+                    ->bindSamplerImage(gbufferSampler_, frame.outputs[LinearDepth],
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 8, 0)
+                    ->bindSamplerImage(gbufferSampler_, frame.outputs[NormalRoughness],
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 9, 0)
+                    ->bindSamplerImage(gbufferSampler_, frame.materialId, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                                       10, 0);
+            }
+            frame.boundPrevHistorySlot = targetPrevSlot;
+        }
+
+        // Pass A: Temporal shadow accumulation with strict plane-distance rejection & 3x3 variance clamping.
+        std::vector<gpu::ImageUse> temporalSync;
+        temporalSync.reserve(13u);
+        temporalSync.emplace_back(frame.rawSunVis, gpu::ImageUsage::Sampled, kCompute);
+        temporalSync.emplace_back(frame.rawLocalDirect, gpu::ImageUsage::Sampled, kCompute);
+        temporalSync.emplace_back(frame.outputs[LinearDepth], gpu::ImageUsage::Sampled, kCompute);
+        temporalSync.emplace_back(frame.outputs[NormalRoughness], gpu::ImageUsage::Sampled, kCompute);
+        temporalSync.emplace_back(frame.outputs[MotionVector], gpu::ImageUsage::Sampled, kCompute);
+        temporalSync.emplace_back(frame.denoiseSunPing, gpu::ImageUsage::StorageWrite, kCompute, true);
+        temporalSync.emplace_back(frame.denoiseLocalPing, gpu::ImageUsage::StorageWrite, kCompute, true);
+        if (hasValidPrevDenoise) {
+            const Frame &prevFrame = frames_[static_cast<size_t>(prevDenoiseFrameIndex_)];
+            temporalSync.emplace_back(prevFrame.denoiseSunPing, gpu::ImageUsage::Sampled, kCompute);
+            temporalSync.emplace_back(prevFrame.denoiseLocalPing, gpu::ImageUsage::Sampled, kCompute);
+            temporalSync.emplace_back(prevFrame.outputs[LinearDepth], gpu::ImageUsage::Sampled, kCompute);
+            temporalSync.emplace_back(prevFrame.outputs[NormalRoughness], gpu::ImageUsage::Sampled, kCompute);
+            temporalSync.emplace_back(prevFrame.materialId, gpu::ImageUsage::Sampled, kCompute);
+        }
+        cmd->sync(temporalSync);
+
+        const uint32_t gx = (width_ + 7u) / 8u;
+        const uint32_t gy = (height_ + 7u) / 8u;
+
+        cmd->bindDescriptorTable(frame.shadowTemporalTable, VK_PIPELINE_BIND_POINT_COMPUTE)
+            ->bindComputePipeline(shadowTemporalPipeline_);
+        vkCmdDispatch(vkCmd, gx, gy, 1u);
+
+        // Pass B (Step 0): Edge-stopping 3x3 À-Trous filter (stepSize = 1, Ping -> Pong).
+        cmd->sync({
+            {frame.denoiseSunPing, gpu::ImageUsage::Sampled, kCompute},
+            {frame.denoiseLocalPing, gpu::ImageUsage::Sampled, kCompute},
+            {frame.denoiseSunPong, gpu::ImageUsage::StorageWrite, kCompute, true},
+            {frame.denoiseLocalPong, gpu::ImageUsage::StorageWrite, kCompute, true},
+        });
+
+        frame.shadowAtrousStep0Table->bindBuffer(worldUniformBuf, 0, 10)->bindBuffer(skyUniformBuf, 0, 11);
+        const HybridAtrousPushConstants atrousPc0{.stepSize = 1u, .isFinalPass = 0u};
+        cmd->bindDescriptorTable(frame.shadowAtrousStep0Table, VK_PIPELINE_BIND_POINT_COMPUTE)
+            ->bindComputePipeline(shadowAtrousPipeline_);
+        vkCmdPushConstants(vkCmd, frame.shadowAtrousStep0Table->vkPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(atrousPc0), &atrousPc0);
+        vkCmdDispatch(vkCmd, gx, gy, 1u);
+
+        // Pass B (Step 1): Edge-stopping 3x3 À-Trous filter (stepSize = 2, Pong -> final shaded output).
+        if (frame.boundAtrousFinalImage != finalOpaqueOrDebugTarget->vkImage()) {
+            frame.shadowAtrousStep1Table->bindImage(finalOpaqueOrDebugTarget, VK_IMAGE_LAYOUT_GENERAL, 0, 7)
+                ->bindImage(finalOpaqueOrDebugTarget, VK_IMAGE_LAYOUT_GENERAL, 0, 8);
+            frame.boundAtrousFinalImage = finalOpaqueOrDebugTarget->vkImage();
+        }
+        frame.shadowAtrousStep1Table->bindBuffer(worldUniformBuf, 0, 10)->bindBuffer(skyUniformBuf, 0, 11);
+
+        cmd->sync({
+            {frame.denoiseSunPong, gpu::ImageUsage::Sampled, kCompute},
+            {frame.denoiseLocalPong, gpu::ImageUsage::Sampled, kCompute},
+            {finalOpaqueOrDebugTarget, gpu::ImageUsage::StorageWrite, kCompute, true},
+        });
+
+        const HybridAtrousPushConstants atrousPc1{.stepSize = 2u, .isFinalPass = 1u};
+        cmd->bindDescriptorTable(frame.shadowAtrousStep1Table, VK_PIPELINE_BIND_POINT_COMPUTE)
+            ->bindComputePipeline(shadowAtrousPipeline_);
+        vkCmdPushConstants(vkCmd, frame.shadowAtrousStep1Table->vkPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(atrousPc1), &atrousPc1);
+        vkCmdDispatch(vkCmd, gx, gy, 1u);
+        GpuProfiler::mark(vkCmd, "hybrid:shadow_denoise");
+    }
 
     // 5. Forward transparent pass (water, glass, stained/tinted glass, ice, slime, honey) + depth-guarded composite.
     if (runTransparentPass) {
@@ -2212,7 +2788,13 @@ void HybridModule::render(HybridModuleContext &context) {
     prevRasterViewProj_ = unjitteredViewProj;
     prevHandRasterViewProj_ = unjitteredHandViewProj;
     prevCameraView_ = worldUbo.cameraViewMat;
+    prevInvProj_ = invJitteredProj;
+    prevInvHandProj_ = invJitteredHandProj;
+    prevInvRasterView_ = invRasterView;
     prevCameraPos_ = cameraPos;
+    prevPrimaryDir_ = currPrimaryDir;
+    prevPrimaryIsMoon_ = currPrimaryIsMoon;
+    prevDenoiseFrameIndex_ = runDenoise ? static_cast<int>(frameIndex) : -1;
     prevWindTime_ = worldUbo.windTime;
     prevWindStrength_ = worldUbo.windStrength;
     prevWindWeather_ = worldUbo.windWeather;

@@ -9,6 +9,7 @@ const uint HYBRID_SUN_SHADOW_RAY_QUERY = 1u;
 const uint HYBRID_SUN_SHADOW_SIMPLE = 2u;
 
 const uint HYBRID_LIGHTING_FLAG_TRANSPARENT_SUN_SHADOWS = 1u << 0u;
+const uint HYBRID_LIGHTING_FLAG_SOFT_SHADOWS = 1u << 1u;
 
 const uint HYBRID_DEBUG_OFF = 0u;
 const uint HYBRID_DEBUG_ALBEDO = 1u;
@@ -76,13 +77,14 @@ vec3 hybridSkyRadiance(vec3 viewDir,
     return hybridSanitizeRadiance(sky);
 }
 
-// Evaluates linear HDR surface radiance (direct sun Lambertian with RGB transmission + direct local lights +
+// Evaluates linear HDR surface radiance (direct sun/moon Lambertian with RGB transmission + direct local lights +
 // sky-modulated hemisphere ambient + emissive). Single ownership of L_surface energy composition.
 vec3 hybridShadeSurface(vec3 albedo,
                         vec3 N,
                         float emission,
                         vec3 sunDir,
                         vec3 sunVisibility,
+                        vec3 moonVisibility,
                         vec3 directLocal,
                         vec3 skyBaseColor,
                         vec4 horizonColor,
@@ -113,12 +115,12 @@ vec3 hybridShadeSurface(vec3 albedo,
         float sunIrradiance = 4.6 * sunScale * dayFactor * rainAtten;
         direct += (albedo * HYBRID_INV_PI) * (sunColor * sunIrradiance * ndotl * sunVisibility);
 
-        // Gentle moonlight fill when sun is below the horizon (gated by sky exposure so sealed rooms stay dark).
+        // Moonlight direct illumination with RT shadow visibility when sun is below the horizon.
         float nightFactor = 1.0 - dayFactor;
         vec3 moonDir = normalize(-sunDir);
         float moonNdotl = max(dot(N, moonDir), 0.0);
         direct += (albedo * HYBRID_INV_PI) *
-                  (vec3(0.35, 0.48, 0.78) * 0.22 * moonScale * nightFactor * moonNdotl * skyFactor);
+                  (vec3(0.35, 0.48, 0.78) * 0.28 * moonScale * nightFactor * rainAtten * moonNdotl * moonVisibility);
 
         // Sky-exposure-modulated hemisphere ambient fill: open sky stays bright while sealed caves/darkrooms go dark.
         vec3 skyFill = mix(vec3(0.025, 0.035, 0.065), mix(vec3(0.28, 0.38, 0.55), vec3(0.22, 0.24, 0.27), rain),
@@ -148,6 +150,27 @@ vec3 hybridShadeSurface(vec3 albedo,
     vec3 emissive = albedo * emitVal * 2.5 * emitScale;
     vec3 localTerm = max(directLocal, vec3(0.0));
     return hybridSanitizeRadiance((direct + localTerm + ambient) * litShare + emissive);
+}
+
+vec3 hybridShadeSurface(vec3 albedo,
+                        vec3 N,
+                        float emission,
+                        vec3 sunDir,
+                        vec3 sunVisibility,
+                        vec3 directLocal,
+                        vec3 skyBaseColor,
+                        vec4 horizonColor,
+                        uint skyType,
+                        float rainGradient,
+                        float sunBrightness,
+                        float moonBrightness,
+                        float emissionBrightness,
+                        float skyLight,
+                        float caveAmbientScale) {
+    float skyFactor = pow(clamp(skyLight, 0.0, 1.0), 1.6);
+    return hybridShadeSurface(albedo, N, emission, sunDir, sunVisibility, vec3(skyFactor), directLocal, skyBaseColor,
+                              horizonColor, skyType, rainGradient, sunBrightness, moonBrightness, emissionBrightness,
+                              skyLight, caveAmbientScale);
 }
 
 vec3 hybridShadeSurface(vec3 albedo,

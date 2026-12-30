@@ -216,8 +216,8 @@ float computeProxyMaxRange(const glm::vec3 &baseRadiance,
                            hybrid_core::HybridLocalLightFalloff falloff,
                            float minRange,
                            float maxRange) {
-    // Mirrors HybridModule's kHybridLocalLightGain = 2.8 so range culling aligns with runtime shading.
-    constexpr float kGain = 2.8f;
+    // Mirrors HybridModule's kHybridLocalLightGain = 7.5 so range culling aligns with runtime shading.
+    constexpr float kGain = 7.5f;
     const float peak = std::max({baseRadiance.r, baseRadiance.g, baseRadiance.b}) * kGain;
     if (falloff == hybrid_core::HybridLocalLightFalloff::Beam) {
         return std::clamp(26.0f, minRange, maxRange);
@@ -441,10 +441,10 @@ void reduceHybridChunkLights(const std::vector<LightInfo> &lights,
             glm::vec3 power(0.0f);
             if (f.stdArea > 1e-6f) {
                 const float boost = std::clamp(std::sqrt(0.5f / std::max(f.stdArea, 1e-4f)), 1.0f, 5.0f);
-                power += hybridEmissiveColor(f.stdRadArea) * (1.92f * boost);
+                power += hybridEmissiveColor(f.stdRadArea) * (2.4f * boost);
             }
             if (std::max({f.exactRadArea.r, f.exactRadArea.g, f.exactRadArea.b}) > 1e-6f) {
-                power += hybridEmissiveColor(f.exactRadArea) * 5.0f;
+                power += hybridEmissiveColor(f.exactRadArea) * 14.0f;
             }
             const float luma = hybridCpuLuma(power);
             if (luma <= 1e-6f) continue;
@@ -482,8 +482,9 @@ void reduceHybridChunkLights(const std::vector<LightInfo> &lights,
                 isFullBlock ? glm::vec3(static_cast<float>(blk.bx) + 0.5f, static_cast<float>(blk.by) + 0.5f,
                                         static_cast<float>(blk.bz) + 0.5f)
                             : 0.5f * (blk.bboxMin + blk.bboxMax);
-            // Cauchy projected-area conservation: a unit cube projects ~1.43 faces on average toward any point.
-            const glm::vec3 omniRadiance = sumPower / std::max(static_cast<float>(activeCount) * 0.7f, 1.0f);
+            // Full-block level-15 emitters (glowstone, sea lantern, redstone lamp) project ~2.5-3 faces toward
+            // nearby surfaces; normalize by activeCount * 0.35 so they match Bedrock RTX relative to a level-14 torch.
+            const glm::vec3 omniRadiance = sumPower / std::max(static_cast<float>(activeCount) * 0.35f, 1.0f);
             const float rEmit = isFullBlock ? 0.55f : std::clamp(0.5f * maxExtent, 0.12f, 0.45f);
 
             HybridChunkLight proxy{};

@@ -158,11 +158,13 @@ float hybridEvalLightEmitterDir(HybridLocalLight l, vec3 toLight) {
     return 1.0;
 }
 
-// Computes local shadow ray tMax truncated inside emitter radius so lantern cages / torch sticks do not self-occlude,
-// while remaining far smaller than a 1-block wall so lights never leak through single-block walls.
+// Computes center-aimed local shadow ray tMax truncated outside the emitter's own geometry (torch top/stick
+// corners ~0.18-0.21 blocks, lantern cage ~0.35 blocks), while capped strictly below 0.48 blocks so a light inside
+// a block can never cross a 1-block-thick solid wall.
 float hybridLocalShadowTMax(float lightDist, float emitRadius) {
     float r = clamp(emitRadius, 0.03, 0.45);
-    return max(lightDist - 0.02 - 0.7 * r, 0.0002);
+    float clearance = min(0.05 + 1.50 * r, 0.46);
+    return max(lightDist - clearance, 0.0002);
 }
 
 // Evaluates unshadowed direct local lighting contribution (Lambert diffuse + GGX specular + Schlick Fresnel)

@@ -45,7 +45,7 @@ constexpr float kMinWaterEffectStrength = 0.0f;
 constexpr float kMaxWaterEffectStrength = 2.0f;
 constexpr uint32_t kMaxLocalRaysHardCap = 4u;
 
-constexpr float kHybridLocalLightGain = 2.8f;
+constexpr float kHybridLocalLightGain = 7.5f;
 
 constexpr uint32_t kLightingFlagTransparentSunShadows = 1u << 0u;
 
@@ -1763,7 +1763,7 @@ void HybridModule::render(HybridModuleContext &context) {
         const float heldBrightness =
             (worldUbo.heldLightBrightness > 0.0f) ? worldUbo.heldLightBrightness : 0.12f;
         const float blockLightScale = emitScale * kHybridLocalLightGain;
-        const float heldLightScale = 16.0f * heldBrightness * kHybridLocalLightGain;
+        const float heldLightScale = (heldBrightness / 0.12f) * kHybridLocalLightGain;
 
         const auto pushCandidate = [&](hybrid_core::HybridLocalLight l, uint64_t stableId, bool isHeld) {
             if (!isHeld) {

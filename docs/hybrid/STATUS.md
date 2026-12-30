@@ -6,14 +6,14 @@
 
 | 字段 | 当前值 |
 |---|---|
-| 当前里程碑 | `M0` ✅ · `M1a` ✅ · `M1b` ✅ · `M1c` ✅ · `M2` ✅ · **`M3a` ✅ · `M3b` ✅ · `M3c` ✅ · `M3d` 设置和原生实测通过，DLSS 对照待补** |
-| 当前任务 | `T01–T17 (M0–M3)` ✅ · **下一步补齐 M3d DLSS 对照，再进入 `M4`（日月与室内直接光：RT 软影、发光面代理、分簇灯与手持灯）** |
+| 当前里程碑 | `M0` ✅ · `M1a` ✅ · `M1b` ✅ · `M1c` ✅ · `M2` ✅ · `M3a–M3c` + 固定双层树冠 ✅ · `M3d` 原生通过（DLSS 待补）· **`M4a` ✅（局部直接光、分簇与 RT 硬影通过）** |
+| 当前任务 | `T01–T17 (M0–M3)` + 固定双层树冠 + `M4a` ✅ · **下一步进入 `M4b`（活跃簇深度裁剪优化、局部灯可见性缓存、日月/局部 RT 软影与降噪）** |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
-| 最后通过的轻量 RenderLab CI | Run [`52673976796`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52673976796) · SHA `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（`2m 10s`，L0 全绿） |
-| 最后通过的全量 Fabric CI | Run [`52723111239`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52723111239) · SHA `3f38bc6f0f4bd9f111a8e843fb0f0c6caa0dcaeb`（`11m 59s`，L0 + L2 全绿） |
-| 可回退基线 | `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
+| 最后通过的轻量 RenderLab CI | Run [`52749269571`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52749269571) · SHA `1c3a9f173604d2cdbf38a7807df9ce98d1a5df1d`（`2m 47s`，L0 + M4a 局部灯测试全绿） |
+| 最后通过的全量 Fabric CI | Run [`52754059400`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52754059400) · SHA `18d4d43ae359bb70aa694713972c37ab5a608535`（**`6m 14s` 暖缓存**，L0 + L2 全绿） |
+| 可回退基线 | `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
 | 最后更新日期 | `2026-12-30` |
 
@@ -33,15 +33,43 @@
   - `prismrt` 正式链接 `hybrid_core`；新增独立 `HybridModule`（`0` 输入 / `5` 输出）、零拷贝 BDA G-buffer、共享 `hybrid_lighting.glsl` + 距离自适应法线/视向回拉阴影偏置、`hybrid.yaml`、`PresetAssembly` / `Pipeline` / UI `Tracer` / 三语 `lang/*.json`（1,106 键零差异）及 `PresetAssemblyTest`。
   - 全量 CI Run `52661474558`（`14m 41s`）全绿通过原生测试与上游四大单测；修复游戏内 Y 轴底部原点对齐与离线 `HybridCapture` 1:1 视角对齐。
   - **`RadianteHybridBench` 实机验收**：`d01` 正向与 RenderLab 离线回放 1:1 一致，`d02b` 镜头外拆/补柱通过，**`d03b` 暗室 `sun_vis` 100% 纯黑（0 像素漏光）**，`d04`/`d05c`/`d06` 与 Hybrid + FSR3、Flux、PT 切换全绿。
-  - **检查点 #2（`RadianteM0Terrain` `1920×1080` `RD=12` 关 FG）**：Hybrid Native（开 Ray Query 阴影）实测 **`310.6 FPS`（GPU `2.44 ms`，VRAM `905 MB`）**，对比同局 Flux Native `113.8 FPS`（GPU `7.96 ms`）与 M0 PT Native `20.5 FPS`（GPU `48.57 ms`）；1080p 全屏阴影净增量仅 **`0.13 ms`**。详见 [M2 实验记录](experiments/20261230-M2-hybrid-module-and-checkpoint2.md)。
+  - **检查点 #2（`RadianteM0Terrain` `1920×1080` `RD=12` 关 FG）**：Hybrid Native（开 Ray Query 阴影）实测 **`310.6 FPS`（GPU `2.44 ms`，VRAM `905 MB`）**，对比同局 Flux Native `113.8 FPS`（GPU `7.96 ms`）与 M0 PT Native `20.5 FPS`（GPU `48.57 ms`）；开关阴影时光照阶段 GPU 摘要相差 **`0.13 ms`**，两档均准备 AS。详见 [M2 实验记录](experiments/20261230-M2-hybrid-module-and-checkpoint2.md)。
+
+### M2 后设计复盘（文档决策）
+
+保留 RT 太阳阴影为开发基线。当前只验证基础区块光栅与二值遮挡，d03b 零漏光仅指太阳可见性。尚未比较 CSM、验证纹理级透射或完成全效果性能测试。见[决策记录](experiments/20261230-M2-design-review.md)。
+
+### M3a（深度与运动）
+- [x] **T12 (Reverse-Z)**：内部 `D32_SFLOAT` 深度全面切换至 Reverse-Z（近 `1.0`、远 `0.0`、清 `0.0`、`VK_COMPARE_OP_GREATER_OR_EQUAL`），新增 `normalizeVulkanReverseZProj()` 兼容 `.rlscene` v1 正向投影与 MC 26.4 `glToVulkan` 投影（含有限/无限远平面），同步天空判定（`depth <= 0.0`）与 `1.0 → 0.5` 天空光线反投影，保持上游 5 输出与 `.rlscene` v1 格式不变。RenderLab CI Run `52670377340`（`2m 34s`）与 Fabric CI Run `52670381868`（`11m 39s`）全绿；S00 解析深度误差 `0.0000000`，`m2_d01_align` 离线回放与 M2 逐字节一致，游戏内 `d01` `sun_vis` 掩码 0 失配、`d02b` 拆补柱通过、`d03b` `sun_vis` 0 像素漏光、`d06` 横移视差运动与 FSR3 全绿。详见 [M3a T12 实验记录](experiments/20261230-M3a-T12-reverse-z.md)。
+- [x] **T13（实体、方块实体、掉落物、第一人称手持物与动态运动矢量）**：零拷贝复用 `WorldPrepareContext` 实体快照与跨帧 BDA 匹配，新增 `hybrid_entity_gbuffer.{vert,frag}`、Reverse-Z `[0, 0.5]`/`[0.5, 1.0]` 手持物深度分区、`applyHandFovScale()`、手持物贴墙清障与内部 `dynamicMotion` 附件（静态区块 `colorWriteMask = 0` 零额外带宽）。RenderLab CI Run `52673976796`（`2m 10s`）与 Fabric CI Run `52673981102`（`13m 50s`）全绿；游戏内村民/猪/箱子/掉落物/告示牌文字、`FOV=70/110` 手持物、动态运动矢量、FSR3 及 `d01`/`d03b` 回归全部通过。详见 [M3a T13 实验记录](experiments/20261230-M3a-T13-entities-hands-motion.md)。
+
+### M3b（纹素材质与植被风动）
+- [x] **T14（共享材质解码与分像素自发光）**：新增无绑定 `world/hybrid/common/hybrid_material.glsl`，接入 `Buffers::textureMappingBuffer()`（附默认 `-1` 回退缓冲），强制 LOD 0 采样 `specular`/`rawMer` 及发光纹素 albedo，采用平方根编码与 `emissionBrightness / 0.12` 标定，支持原版 `EmissionTiles` 分像素遮罩、LabPBR 1.3 / Bedrock MER 与保守材质回退。Fabric CI Run `52678170646`（`14m 26s`）全绿；游戏内点燃熔炉火苗/暗框、火把火焰/木棍、灯笼灯芯/铁框、海晶灯与红石矿斑点逐纹素分离精准（`material_id` 仅发光纹素为 `5u`），`d03b` 暗室 0 像素漏光，1280×720 关 FG 实测 `852 fps`。详见 [M3b T14 实验记录](experiments/20261230-M3b-T14-material-emission.md)。
+- [x] **T15（光栅/RT 镂空对齐与双面植被风动/历史拒绝）**：拆分 `ChunkGeometryMeta` 实时风动与静态快照位置偏移，向 `hybrid_lighting.comp` 接入 `WorldPrepareContext` 几何 BDA 地址表与 bindless 纹理实现光栅/RT 镂空 1:1 对齐，新增风动专用 `windyGBufferPipeline_`、交叉植被法线抬升、两步 `util/wind.glsl` 动态运动矢量与离群历史拒绝，并修复 `PipelineSettings.isWindEnabled()` 在 Hybrid 下启用风动编码与 `windStrength = 1.0`。Fabric CI Run `52701375561`（`11m 39s`）全绿；实机验证 `d05c` 树叶与草花镂空投影 1:1 吻合、静止镜头风动位移 `147,006 px`、动态风动运动矢量 `190,108 px`、FSR3 锐利无拖影、`d01` 0 失配、`d03b` 0 漏光（1280×720 关 FG `669 fps`）。详见 [M3b T15 实验记录](experiments/20261230-M3b-T15-cutout-foliage-wind.md)。
+
+### M3c（前向透明与按纹理 RGB 透射）
+- [x] **T16（前向水与玻璃、水深吸收与折射）**：新增 `hybrid_transparent.{vert,frag}` 与 `hybrid_transparent_composite.comp` 顺序无关前向透明管线（`transAccum` / `transModulate` / `transRefract`），支持解析水波法线（`common/fft_water.glsl`）、水深 Beer-Lambert 吸收、深度保护屏幕空间折射、水下体积吸收与斯涅尔窗、以及透明/染色/遮光玻璃与冰/史莱姆/蜂蜜前向透射。Fabric CI Run `52703800804`（`18m 06s`）全绿；实机验证 `d05` 1/2/4/8 格水池单调深度吸收与水下斯涅尔窗、`d05b` 三组玻璃后水平灰条笔直贯通与 FSR3 稳定、`d01` 0 失配、`d03b` 0 漏光（1280×720 关 FG `470 fps`）。详见 [M3c T16 实验记录](experiments/20261230-M3c-T16-water-glass-refraction.md)。
+- [x] **T17（按纹理累积 RGB 透射与花窗彩色太阳阴影）**：升级 `hybrid_lighting.{glsl,comp}` 为 `vec3` RGB 太阳透射，基于 `uPositionAddrs` 实现双面不透明边框与遮光玻璃（`tinted_glass`）全阻挡、入口面单次计数 RGB 花窗透射阴影（单层与异色叠层无双倍过滤）及最近水平水面 Beer-Lambert 光照衰减。Fabric CI Run `52707408356`（`18m 36s`）全绿；实机验证 `d05b` 蓝/橙花窗光斑与窗框细影、移动太阳投影位移、红+蓝叠层深紫透射与遮光玻璃全黑阻挡、`d05` 水底蓝绿衰减、`d01` 0 失配与 `d03b` 0 像素漏光（1280×720 关 FG `299 fps`）。详见 [M3c T17 实验记录](experiments/20261230-M3c-T17-rgb-transmission-shadows.md)。
+- [x] **M3 实机体验反馈修复（7 项视觉打磨）**：开启区块 G-buffer 背面剔除消除草/花/紫水晶/冰刺共面 Z-fighting；Hybrid 模式按邻接剔除树叶↔树叶、玻璃块↔玻璃块及玻璃板水平/垂直相邻内面；恢复染色玻璃原版像素边框/斜纹与白/浅灰/灰/黑递进半透软影（显式区分 `tinted_glass` 全阻挡）；顶点打包 6-bit `skyLight` 修复密封暗室过亮（`d03b` 均值亮度 `0.0078`、`sun_vis` 0 漏光）；前向水体叠加原版动态水像素纹理。Fabric CI Run `52718575508`（`17m 37s`）全绿，1280×720 关 FG `1025 fps`（GPU `0.64 ms`），`d01` 0 失配。详见 [M3 实机反馈修复记录](experiments/20261230-M3-polish-fixes.md)。
 
 - [x] **M3d 设置和采集** 默认画面回归、重启持久化、三维度六段原生测试通过。见[实验记录](experiments/20261230-M3d.md)和[运行说明](../../tests/hybrid/perf/README.md)。
+- [x] **Hybrid 固定双层树冠**（`cae1cf6d` / Run `52746720345`）：抽取 `HybridLeafCulling` 与完整单测，两格厚树冠共用唯一正轴向中间面并走 `"cutout_double_sided"` 双面管线。`forest` 1080p RD=12 Native 关 FG 实测 `273.4 FPS`（GPU `3.13 ms`，相对单层 `+0.25 ms`），厚树冠透天消除且 `d01`/`d03b`/`d05c` 全绿。详见[双层树冠实测](experiments/20261230-two-layer-leaves.md)。
 
-## 当前阻塞 / 未验证项（BLOCKED / NOT RUN）
+### M4a（局部直接光、3D 分簇、手持/实体/掉落物灯与 RT 硬影 + CI 提速）
+- [x] **M4a 局部直接光与硬影**（`5588bad5` + `18d4d43a` / Fabric Run `52754059400` / RenderLab Run `52749269571`）：
+  - CI 切换 `Ninja Multi-Config` + `sccache` + SDK 缓存并关闭 NRD DXIL/DXBC，全量 Fabric 构建从 `17m 09s` 压至 **`6m 14s`**（Native `3m 51s`）。
+  - 唤醒 Hybrid `castsBedrockGlow()`，落地 `DroppedLightAggregator`（同格同色归组、抗 bobbing、封顶不乘堆叠、Top-32 限额）、他方玩家持灯/自发光实体与零 JNI `hybridSourceTag`；`Chunk1::hybridLights` 独立归约点光/发光面/岩浆 4×4 合并；共享 `hybrid_light_cluster.comp`（`16×16×24` Reverse-Z Top-8）与 `hybrid_lighting.comp` Top 1–2 硬件 Ray Query 局部硬影（复用镂空/RGB 透射、无证据不加直射）。
+  - **L1 RenderLab 无标签 8 阶段 GPU 验收**：单墙双室暗室 `0.0000`（`0/255` 漏光）、开/移/拆/补/关灯首有效帧响应、背后灯入簇与 16+1 灯海溢出全绿，分簇 P50 `0.0184 ms`。
+  - **L2 实机验收（1080p RD=12 Native 关 FG）**：`d03b` 单墙暗室 `0.00/0` 漏光、`d03` 海晶灯/火把无自遮挡且亮度层级自然、双手持灯与掉落火把即时开关归零；`forest` 实测 **`234.1 FPS`**（GPU `3.71 ms`），下界熔岩海满载（`active=1024`, `2.13M` 局部射线）实测 **`211.0 FPS`**（GPU `4.19 ms`）。详见 [M4a 实验记录](experiments/20261230-M4a-local-direct-lights.md)。
 
-- M3d DLSS SR Quality 已离线配置，采集中断，待允许启动游戏后补测。RR 和 XeSS 未验证。
+## 当前阻塞 / 未验证项（BLOCKED）
+
+- M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照；RR 和 XeSS 未验证。
 - `voxy_mc_26_4`: Voxy 尚无 MC 26.4.1 发布版本，M7 前复查。
 
-## 下一步 · M4（日月与室内直接光）
+## 下一步 · M4b（活跃簇优化、可见性缓存、RT 软影与降噪）
 
-在 `3f38bc6f` 补齐 DLSS 对照后进入 **M4**（见[路线图](guides/roadmap-and-compliance.md)）：先用硬影验局部灯能量和遮挡（发光面代理、分簇灯、手持灯、RT 局部阴影与开灯/拆墙/移动灯首有效帧响应），再逐项加入缓存、RT 软影和降噪。
+进入 **M4b**（见[路线图](guides/roadmap-and-compliance.md)）：先加入 G-buffer 活跃簇深度标记裁剪空簇（把下界满载 `hybrid:light_cluster` 从 `1.86 ms` 压至 `< 0.25 ms`），随后逐项落地局部灯可见性缓存（含 `sceneVersion` / `lightChanges` 动态失效）、太阳/月亮与局部灯 RT 软影及降噪。
+
+
+[通用渲染与天气设计决策](experiments/20261230-weather-rendering-principles.md)已将无场景标签的 RenderLab 验收纳入计划。[天气与体积云](guides/weather-and-clouds.md)覆盖原版天气约束、立体积雨云和分阶段优化。云与云影零硬件光追，雾仅近景精细光束可追加限额查询。均待实现，末地天空风格待定，云雾、晴雨和灯海增量尚未实测。

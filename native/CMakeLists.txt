@@ -168,6 +168,8 @@ if(PRISM_ENABLE_NRD)
 
     set(NRD_STATIC_LIBRARY ON CACHE BOOL "Build NRD as a static library" FORCE)
     set(NRD_DISABLE_SHADER_COMPILATION ON CACHE BOOL "Disable NRD shader compilation" FORCE)
+    set(NRD_EMBEDS_DXIL_SHADERS OFF CACHE BOOL "PrismRT uses Vulkan SPIRV only" FORCE)
+    set(NRD_EMBEDS_DXBC_SHADERS OFF CACHE BOOL "PrismRT uses Vulkan SPIRV only" FORCE)
     set(NRD_SHADERS_PATH "${PROJECT_SOURCE_DIR}/extern/nrd/_Shaders" CACHE STRING "NRD shader headers path" FORCE)
     set(NRD_NORMAL_ENCODING "2" CACHE STRING "Normal encoding variant (0-4, matches nrd::NormalEncoding)" FORCE)
     set(NRD_ROUGHNESS_ENCODING "1" CACHE STRING "Roughness encoding variant (0-2, matches nrd::RoughnessEncoding)" FORCE)
@@ -187,6 +189,8 @@ if(PRISM_ENABLE_NRD)
         # code that is not ours must not stop the build.
         if(MSVC)
             target_compile_options(NRD PRIVATE /wd4834)
+            # NRD hardcodes /Zi with a shared NRD.pdb; bypass sccache on its 7 sources so cl.exe /FS serializes PDB writes.
+            set_target_properties(NRD PROPERTIES CXX_COMPILER_LAUNCHER "" C_COMPILER_LAUNCHER "")
         endif()
     endif()
 else()

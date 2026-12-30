@@ -31,11 +31,13 @@
 | `normal_roughness` | `R16G16B16A16_SFLOAT` | `DLSS/FSR/XeSS/NRD/PostRender.normal_roughness` | `xyz` = 单位世界/相机相对着色法线，`w` = 感知粗糙度 `[0..1]`；天空 = `vec4(0.0)` |
 | `diffuse_albedo_metallic` / `specular_albedo` / `specular_hit_depth` | `RGBA8` / `RGBA8` / `R16F` | 仅 `DLSS`（RR）/ `NRD` | Hybrid 仅使用 DLSS SR（`ray_reconstruction=false`），需在 `PipelineBuild.mayStayOpen()` 与 `DLSSModule` 1×1 占位分支放行 |
 
-### 上游相机矩阵关键约定（M1c 实测核实）
+### 上游相机矩阵与帧缓冲 Y 轴关键约定（M1c & M2 实测核实）
 
 - `RadianteRenderer.toRendererView(mcView)` 对 MC 标准 `-Z` 前向视图矩阵左乘了 `diag(-1, 1, -1)` 存入 `WorldUBO.cameraViewMat` / `cameraEffectedViewMat`（使上游光追视空间沿 `+Z` 前向）。
-- `Buffers::setAndUploadWorldUniformBuffer` 仅对 MC 投影矩阵左乘 `glToVulkan`（`Y` 翻转、`Z` 映至 `[0, 1]`），因此 `WorldUBO.cameraProjMat` 仍期望标准 `-Z` 前向视空间！
-- **结论**：标准光栅管线（`HybridModule` G-buffer 与 `HybridCapture` `.rlscene` 导出）必须对 `WorldUBO.cameraEffectedViewMat` 左乘 `diag(-1, 1, -1)` 还原为标准 `-Z` 视图矩阵再与 `cameraProjMat` 相乘；写出 `linear_depth` / `first_hit_depth` 时取 `-z_raster = +z_radiante`（正值）。
+- `Buffers::setAndUploadWorldUniformBuffer` 对 MC 26.4 的投影矩阵左乘 `glToVulkan`，需经 `normalizeVulkanForwardZProj()` 归整至 `[0, 1]` 深度。
+- **游戏内 vs 离线 PNG 的 Y 轴方向差异（M2 实测核实）**：
+  - **游戏内 `HybridModule`**：Radiante 内部 `image2D`（`world.rgen`、`phoneCameraRay`、FSR3、`PostRender` 及 MC 帧缓冲）均以 `pixel.y = 0` 为屏幕**底部**（OpenGL 原点），因此游戏内光栅化须额外调用 `flipProjectionY()` 翻转行 1。
+  - **离线 `RenderLab`（`.rlscene`）**：离屏 PNG 以 `pixel.y = 0` 为图像**顶部**（Vulkan 原点），因此 `HybridCapture` 保持未翻转的顶左 Vulkan 投影，保证离线回放与游戏内 1:1 正向对齐。
 
 ## 3. Hybrid 模块布局与契约
 

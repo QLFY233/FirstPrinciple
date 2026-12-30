@@ -18,6 +18,10 @@
 2. 确认锁定的上游提交与依赖版本：[docs/hybrid/upstream-lock.json](docs/hybrid/upstream-lock.json)
 3. 在 GitHub Actions 手动运行 **Hybrid Windows development build**（分支 `hybrid/dev`），下载 `hybrid-win64-<SHA>-<attempt>`，校验 `build-info.json` 与 JAR SHA-256 后放入独立测试实例。详细流程见 [docs/hybrid/guides/ci-and-workflow.md](docs/hybrid/guides/ci-and-workflow.md)。
 
+## 光影测试地图
+
+在独立测试实例的单人游戏中打开 `RadianteHybridBench`，输入 `/function bench:menu` 选择机位。详见[地图使用指南](tests/hybrid/bench/README.md)，包含场景开关、拆柱对照、自动截图和存档恢复。
+
 ## 分层文档导航
 
 本项目采用 4 层轻量文档结构，按需阅读，详见 [docs/hybrid/README.md](docs/hybrid/README.md)：

@@ -18,6 +18,7 @@
 | 跑云端构建、取包校验、同步上游 | [guides/ci-and-workflow.md](guides/ci-and-workflow.md) | §03、§4.3、§11.1 |
 | 了解架构边界、帧管线、数据契约、性能预算 | [guides/architecture-and-pipeline.md](guides/architecture-and-pipeline.md) | §02、§04、§05、§08 |
 | 调光照、材质、CSM/RT、DDGI、水体、DLSS、DH/Voxy | [guides/rendering-and-lod.md](guides/rendering-and-lod.md) | §06、§07 |
+| 进入 RadianteHybridBench、选机位、切换和还原场景、自动截图 | [光影测试地图使用指南](../../tests/hybrid/bench/README.md) | 本机 L2 实操 |
 | 做 RenderLab 离屏回放、场景格式、自动回归、A/B 实验 | [guides/renderlab-and-testing.md](guides/renderlab-and-testing.md) | §09、§10、§11 |
 | 看 M0–M8 路线图、T01–T08 首轮任务、开源复用与许可 | [guides/roadmap-and-compliance.md](guides/roadmap-and-compliance.md) | §12、§13、§14 |
 

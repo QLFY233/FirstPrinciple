@@ -37,6 +37,10 @@
   - 关闭 MC 后 `renderlab.exe validate` 与 `replay` 180 帧全绿跑通，RTX 5060（`1280x720`，关 FG）实测 **`gpu_total P50 = 1.9938 ms`（`as_build 0.0723` / `gbuffer 0.5234` / `sun_ray_query 1.3471` ms）**，累计追踪 5072 万条硬件阴影射线；workgroup 原子规约使阴影 Pass 较 M1b 提速 >2×。
   - 视觉对比捕获 `RadianteRenderer.toRendererView()` 的 `diag(-1, 1, -1)` 180° 约定差异，已纳入 M2 同步修复。详见 [M1c 实验记录](experiments/20261229-M1c-rlscene-and-real-chunk-replay.md)。
 
+### 独立光影测试世界
+
+- [RadianteHybridBench](../../tests/hybrid/bench/README.md) 已装入本机独立实例，进图输入 `/function bench:menu`。M1c Flux 关 FG 完成 8 区、15 机位巡检与拆补柱复测。暗室墙角有细亮线，墙面方块对照通过，原因待定位。M2 对齐先用 d01、d02b。详见[建图实验](experiments/20261229-hybrid-bench.md)。
+
 ## 当前阻塞 / 未验证项（BLOCKED / NOT RUN）
 
 - `dlss_xess_presets (L2)`: JAR 默认不含可选 `dlss` / `libxess.dll` 二进制，离线实测仅覆盖 `rt_nrd_fsr` 与 `rt_nrd`；如需 DLSS RR/SR 实机对照，需先按需下载官方组件。

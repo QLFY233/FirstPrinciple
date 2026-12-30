@@ -649,10 +649,20 @@ public final class ChunkManager {
         // there only its emission map lights it (Java's texture, each texel by its yellow: EmissionTiles). The even
         // glow on top washed it out into a flat orange.
         boolean lavaGlow = !pointLights;
-        FluidRenderer.Output fluidOutput = VersionCompat.fluidOutput(
+        FluidRenderer.Output baseFluidOutput = VersionCompat.fluidOutput(
             layer -> scratch.writer(layer, atlasId).water(scratch.fluidIsWater).lava(scratch.fluidIsLava).computeQuadNormals(true)
                 .unshadeQuads(unshade ? cardinal : null)
                 .albedoEmission(scratch.fluidIsLava && lavaGlow ? Glow.LAVA : 0.0f));
+        // FluidRenderer emits a second reversed quad on top and non-glass water side faces for vanilla back-face culling.
+        // Hybrid renders water double-sided and separates entry vs exit via dot(geoN, viewDir), so drop the duplicate
+        // reversed water quads to avoid bogus entry faces flickering against coplanar farmland/slab side faces.
+        FluidRenderer.Output fluidOutput = !hybridCull ? baseFluidOutput
+            : (layer, fx, fy, fz, quad, tint, brightness, light) -> {
+                if (scratch.fluidIsWater && scratch.isDuplicateReversedFluidQuad(fx, fy, fz, quad)) {
+                    return;
+                }
+                baseFluidOutput.put(layer, fx, fy, fz, quad, tint, brightness, light);
+            };
 
         for (BlockPos pos : BlockPos.betweenClosed(origin, max)) {
             BlockState blockState = region.getBlockState(pos);
@@ -724,6 +734,7 @@ public final class ChunkManager {
                 scratch.windKind = PBRVertexWriter.WIND_NONE;
                 scratch.fluidIsWater = fluidState.is(net.minecraft.tags.FluidTags.WATER);
                 scratch.fluidIsLava = fluidState.is(net.minecraft.tags.FluidTags.LAVA);
+                scratch.resetFluidPrevQuad();
                 fluidRenderer.tesselate(region, pos, fluidOutput, blockState, fluidState);
                 scratch.blockIsGlass = isGlass(blockState);
                 scratch.blockIsBlend = isBlend(blockState);
@@ -1158,11 +1169,58 @@ public final class ChunkManager {
         private boolean paneCapUp;
         private boolean paneCapDown;
         private int adjacentCullMask;
+        private Direction fluidPrevDir;
+        private float fluidPrevX;
+        private float fluidPrevY;
+        private float fluidPrevZ;
+        private float fluidPrevP0x;
+        private float fluidPrevP0y;
+        private float fluidPrevP0z;
+        private float fluidPrevP2x;
+        private float fluidPrevP2y;
+        private float fluidPrevP2z;
         private final List<BakedQuad> panelQuads = new ArrayList<>();
         /** The block's faces are kept for the frost laid on its glass (GlassFrost). */
         boolean collectFrost;
 
+        void resetFluidPrevQuad() {
+            this.fluidPrevDir = null;
+        }
+
+        /**
+         * True when {@code quad} is the reversed back-face duplicate that {@code FluidRenderer.addFace} emits
+         * immediately after a front quad (same origin, opposite direction, same diagonal corners 0 and 2).
+         */
+        boolean isDuplicateReversedFluidQuad(float fx, float fy, float fz, BakedQuad quad) {
+            Direction dir = quad.direction();
+            Vector3fc p0 = quad.position(0);
+            Vector3fc p2 = quad.position(2);
+            if (this.fluidPrevDir != null && dir == this.fluidPrevDir.getOpposite()
+                && fx == this.fluidPrevX && fy == this.fluidPrevY && fz == this.fluidPrevZ
+                && Math.abs(p0.x() - this.fluidPrevP0x) < 1.0E-5f
+                && Math.abs(p0.y() - this.fluidPrevP0y) < 1.0E-5f
+                && Math.abs(p0.z() - this.fluidPrevP0z) < 1.0E-5f
+                && Math.abs(p2.x() - this.fluidPrevP2x) < 1.0E-5f
+                && Math.abs(p2.y() - this.fluidPrevP2y) < 1.0E-5f
+                && Math.abs(p2.z() - this.fluidPrevP2z) < 1.0E-5f) {
+                this.fluidPrevDir = null;
+                return true;
+            }
+            this.fluidPrevDir = dir;
+            this.fluidPrevX = fx;
+            this.fluidPrevY = fy;
+            this.fluidPrevZ = fz;
+            this.fluidPrevP0x = p0.x();
+            this.fluidPrevP0y = p0.y();
+            this.fluidPrevP0z = p0.z();
+            this.fluidPrevP2x = p2.x();
+            this.fluidPrevP2y = p2.y();
+            this.fluidPrevP2z = p2.z();
+            return false;
+        }
+
         void reset() {
+            this.fluidPrevDir = null;
             for (PBRVertexWriter writer : this.writers.values()) {
                 writer.reset();
             }

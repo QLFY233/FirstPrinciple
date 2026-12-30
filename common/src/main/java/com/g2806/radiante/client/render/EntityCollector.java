@@ -458,7 +458,7 @@ public class EntityCollector implements SubmitNodeCollector {
             this.nameTagLayers.add(renderType);
         }
         PBRVertexWriter writer = this.writer(renderType);
-        writer.layerOffset(layer * LAYER_OFFSET);
+        writer.layerOffset(layer * LAYER_OFFSET, true);
         if (waterMask) {
             // A boat's water patch sits at the water line, level with the water surface around it. Rays have to
             // meet the patch before the water to know they are inside the boat (see world/water_mask.rchit), so
@@ -544,7 +544,7 @@ public class EntityCollector implements SubmitNodeCollector {
                     tintedColor);
             } else {
                 PBRVertexWriter writer = this.writer(renderType);
-                writer.layerOffset(layerOffset);
+                writer.layerOffset(layerOffset, true);
                 for (int i = 0, n = cubes.size(); i < n; i++) {
                     cubes.get(i).compile(pose, writer, lightCoords, overlayCoords, tintedColor);
                 }
@@ -739,7 +739,7 @@ public class EntityCollector implements SubmitNodeCollector {
         if (det < 0.0f) {
             // Negative-determinant (mirrored) scale would invert gl_WorldToObject3x4EXT's normal transpose; expand on CPU.
             PBRVertexWriter fallback = this.writer(renderType);
-            fallback.layerOffset(layerOffset);
+            fallback.layerOffset(layerOffset, true);
             for (int i = 0, n = cubes.size(); i < n; i++) {
                 cubes.get(i).compile(pose, fallback, lightCoords, overlayCoords, tintedColor);
             }

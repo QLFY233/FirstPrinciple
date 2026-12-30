@@ -129,7 +129,10 @@ void main() {
         if (!cameraInWater && !entering) {
             discard;
         }
-        if (cameraInWater && entering) {
+        // Underwater Snell's window & TIR belong strictly to the upward-facing water ceiling (geoN.y > 0.5).
+        // Water bottom faces (above submerged glass/ice/farmland/slabs) and vertical side walls seen from
+        // underwater must never paint an opaque TIR sheet / Snell's window onto submerged blocks.
+        if (cameraInWater && (entering || geoN.y <= 0.5)) {
             discard;
         }
 

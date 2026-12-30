@@ -128,6 +128,8 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
      * later; traced, two coplanar surfaces tie and the one underneath can come out on top, hiding the layer.
      */
     private float layerOffset;
+    /** When true, completed quads with non-zero layerOffset also expand along their edges so inflated cubes stay watertight. */
+    private boolean layerExpandEdges;
     private boolean glass;
     private boolean blend;
     private boolean unlit;
@@ -547,7 +549,15 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
     }
 
     public PBRVertexWriter layerOffset(float layerOffset) {
-        this.layerOffset = layerOffset;
+        return layerOffset(layerOffset, false);
+    }
+
+    public PBRVertexWriter layerOffset(float layerOffset, boolean expandEdges) {
+        if (this.layerOffset != layerOffset || this.layerExpandEdges != expandEdges) {
+            finishQuadIfComplete();
+            this.layerOffset = layerOffset;
+            this.layerExpandEdges = expandEdges;
+        }
         return this;
     }
 
@@ -663,6 +673,7 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
         this.heldLight = false;
         this.emissionTint = -1;
         this.layerOffset = 0.0f;
+        this.layerExpandEdges = false;
         this.vertexCount = 0;
         this.finishedUpTo = 0;
         this.current = -1L;
@@ -712,6 +723,9 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
                     MemoryUtil.memPutInt(flags, MemoryUtil.memGetInt(flags) | EMISSION_TINT_FLAG | (int) ((packed >>> 28) << 24));
                 }
             }
+        }
+        if (this.layerOffset != 0.0f && this.layerExpandEdges) {
+            expandQuadEdges(first, this.layerOffset);
         }
         if (!this.computeQuadNormals) {
             return;
@@ -899,6 +913,66 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
     /** A coordinate the acceleration structure can hold: finite, and inside the world the renderer traces. */
     private static boolean placeable(float value) {
         return Float.isFinite(value) && Math.abs(value) <= POSITION_LIMIT;
+    }
+
+    /**
+     * Expands a completed quad outward along its own edge directions by {@code offset}. Combined with the per-vertex
+     * normal push in {@link #setNormal}, adjacent faces of an inflated {@code ModelPart.Cube} meet at identical
+     * corners instead of leaving open seams along cube edges (villager robes, armor trims, outer skin layers).
+     */
+    private static void expandQuadEdges(long first, float offset) {
+        long v0 = first;
+        long v1 = first + STRIDE;
+        long v2 = v1 + STRIDE;
+        long v3 = v2 + STRIDE;
+        float x0 = MemoryUtil.memGetFloat(v0);
+        float y0 = MemoryUtil.memGetFloat(v0 + 4);
+        float z0 = MemoryUtil.memGetFloat(v0 + 8);
+        float x1 = MemoryUtil.memGetFloat(v1);
+        float y1 = MemoryUtil.memGetFloat(v1 + 4);
+        float z1 = MemoryUtil.memGetFloat(v1 + 8);
+        float x2 = MemoryUtil.memGetFloat(v2);
+        float y2 = MemoryUtil.memGetFloat(v2 + 4);
+        float z2 = MemoryUtil.memGetFloat(v2 + 8);
+        float x3 = MemoryUtil.memGetFloat(v3);
+        float y3 = MemoryUtil.memGetFloat(v3 + 4);
+        float z3 = MemoryUtil.memGetFloat(v3 + 8);
+
+        float e01x = x1 - x0, e01y = y1 - y0, e01z = z1 - z0;
+        float e12x = x2 - x1, e12y = y2 - y1, e12z = z2 - z1;
+        float e23x = x3 - x2, e23y = y3 - y2, e23z = z3 - z2;
+        float e30x = x0 - x3, e30y = y0 - y3, e30z = z0 - z3;
+
+        float l01 = (float) Math.sqrt(e01x * e01x + e01y * e01y + e01z * e01z);
+        float l12 = (float) Math.sqrt(e12x * e12x + e12y * e12y + e12z * e12z);
+        float l23 = (float) Math.sqrt(e23x * e23x + e23y * e23y + e23z * e23z);
+        float l30 = (float) Math.sqrt(e30x * e30x + e30y * e30y + e30z * e30z);
+
+        float s01 = l01 > 1.0E-5f ? offset / l01 : 0.0f;
+        float s12 = l12 > 1.0E-5f ? offset / l12 : 0.0f;
+        float s23 = l23 > 1.0E-5f ? offset / l23 : 0.0f;
+        float s30 = l30 > 1.0E-5f ? offset / l30 : 0.0f;
+
+        e01x *= s01; e01y *= s01; e01z *= s01;
+        e12x *= s12; e12y *= s12; e12z *= s12;
+        e23x *= s23; e23y *= s23; e23z *= s23;
+        e30x *= s30; e30y *= s30; e30z *= s30;
+
+        MemoryUtil.memPutFloat(v0, x0 + e30x - e01x);
+        MemoryUtil.memPutFloat(v0 + 4, y0 + e30y - e01y);
+        MemoryUtil.memPutFloat(v0 + 8, z0 + e30z - e01z);
+
+        MemoryUtil.memPutFloat(v1, x1 + e01x - e12x);
+        MemoryUtil.memPutFloat(v1 + 4, y1 + e01y - e12y);
+        MemoryUtil.memPutFloat(v1 + 8, z1 + e01z - e12z);
+
+        MemoryUtil.memPutFloat(v2, x2 + e12x - e23x);
+        MemoryUtil.memPutFloat(v2 + 4, y2 + e12y - e23y);
+        MemoryUtil.memPutFloat(v2 + 8, z2 + e12z - e23z);
+
+        MemoryUtil.memPutFloat(v3, x3 + e23x - e30x);
+        MemoryUtil.memPutFloat(v3 + 4, y3 + e23y - e30y);
+        MemoryUtil.memPutFloat(v3 + 8, z3 + e23z - e30z);
     }
 
     /** Call once all vertices are written so a trailing quad gets its computed normal. */

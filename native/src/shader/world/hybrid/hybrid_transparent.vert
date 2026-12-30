@@ -150,7 +150,14 @@ void main() {
         localPos = vec3(xy.x, xy.y, zw.x);
     }
 
+    vec3 decodedNormal = ((packedData & HYBRID_SURF_USE_NORM) != 0u) ? decodeOctNormal(packedNormal) : vec3(0.0);
     vec3 camRelPos = localPos + pc.sectionOffsetCamRel.xyz;
+    // Restore FluidRenderer's 0.001-block inward inset on non-top water faces in full FP32 after unpacking FP16
+    // chunk positions (whose ULP >= 0.00195 for coords >= 2 rounds 0.001 back onto the integer block boundary),
+    // preventing coplanar Z-fighting against adjacent non-full blocks (farmland, dirt path, slabs) and waterlogged blocks.
+    if ((packedData & HYBRID_SURF_WATER) != 0u && decodedNormal.y < 0.5 && length(decodedNormal) > 0.5) {
+        camRelPos -= decodedNormal * 0.0015;
+    }
     gl_Position = frameUBO.rasterViewProj * vec4(camRelPos, 1.0);
 
     vec3 wrappedPos = frameUBO.wrappedCameraPos.xyz + camRelPos;
@@ -158,7 +165,7 @@ void main() {
 
     outCamRelPos = camRelPos;
     outWrappedPos = wrappedPos;
-    outNormal = ((packedData & HYBRID_SURF_USE_NORM) != 0u) ? decodeOctNormal(packedNormal) : vec3(0.0);
+    outNormal = decodedNormal;
     outUv = vec2(uvU, uvV);
     outColor = unpackUnorm4x8(packedColor);
     outTextureId = packedTextures & 0xFFFFu;

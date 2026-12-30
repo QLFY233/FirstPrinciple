@@ -280,7 +280,7 @@ final class RigidPartCache {
             .held(false)
             .glass(false)
             .uvOffset(info.uOffset(), info.vOffset())
-            .layerOffset(layerOffset);
+            .layerOffset(layerOffset, true);
 
         IDENTITY_STACK.setIdentity();
         PoseStack.Pose identityPose = IDENTITY_STACK.last();

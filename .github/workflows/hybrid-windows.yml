@@ -22,7 +22,7 @@ jobs:
       SDK_VERSION: '1.4.341.1'
       DLSS_TAG: 'v310.9.16'
       BUILD_DIR: native/build/ci
-      SCCACHE_DIR: ${{ runner.temp }}\sccache
+      SCCACHE_DIR: C:\sccache-cache
       SCCACHE_CACHE_SIZE: '2G'
     steps:
       - uses: actions/checkout@v7

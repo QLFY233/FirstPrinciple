@@ -17,6 +17,7 @@ const uint HYBRID_SURF_FROST = 1u << 6u;
 const uint HYBRID_SURF_ALPHA_SHIFT = 8u;
 const uint HYBRID_SURF_EMISSION_OVERRIDE = 1u << 16u;
 const uint HYBRID_SURF_WATER = 1u << 17u;
+const uint HYBRID_SURF_HELD = 1u << 19u;
 const uint HYBRID_SURF_GLASS = 1u << 20u;
 const uint HYBRID_SURF_PLANT = 1u << 21u;
 const uint HYBRID_SURF_BLEND = 1u << 25u;

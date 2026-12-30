@@ -71,12 +71,12 @@ vec3 hybridSkyRadiance(vec3 viewDir,
     return hybridSanitizeRadiance(sky);
 }
 
-// Evaluates linear HDR surface radiance (direct sun Lambertian + hemisphere ambient + emissive).
+// Evaluates linear HDR surface radiance (direct sun Lambertian with RGB transmission + hemisphere ambient + emissive).
 vec3 hybridShadeSurface(vec3 albedo,
                         vec3 N,
                         float emission,
                         vec3 sunDir,
-                        float sunVisibility,
+                        vec3 sunVisibility,
                         vec3 skyBaseColor,
                         vec4 horizonColor,
                         uint skyType,
@@ -136,6 +136,22 @@ vec3 hybridShadeSurface(vec3 albedo,
     return hybridSanitizeRadiance((direct + ambient) * litShare + emissive);
 }
 
+vec3 hybridShadeSurface(vec3 albedo,
+                        vec3 N,
+                        float emission,
+                        vec3 sunDir,
+                        float sunVisibility,
+                        vec3 skyBaseColor,
+                        vec4 horizonColor,
+                        uint skyType,
+                        float rainGradient,
+                        float sunBrightness,
+                        float moonBrightness,
+                        float emissionBrightness) {
+    return hybridShadeSurface(albedo, N, emission, sunDir, vec3(sunVisibility), skyBaseColor, horizonColor, skyType,
+                              rainGradient, sunBrightness, moonBrightness, emissionBrightness);
+}
+
 vec3 hybridMaterialDebugColor(uint materialId) {
     if (materialId == 0u) return vec3(0.0);
     if (materialId == 1u) return vec3(0.55, 0.62, 0.70); // solid terrain
@@ -153,7 +169,7 @@ vec3 hybridDebugVisualize(uint debugView,
                           vec3 albedo,
                           vec3 N,
                           float linearDepth,
-                          float sunVis,
+                          vec3 sunVis,
                           vec2 motionPx,
                           uint materialId) {
     if (debugView == HYBRID_DEBUG_ALBEDO) {
@@ -166,7 +182,7 @@ vec3 hybridDebugVisualize(uint debugView,
         return isSky ? vec3(1.0) : vec3(clamp(linearDepth / 96.0, 0.0, 1.0));
     }
     if (debugView == HYBRID_DEBUG_SUN_VIS) {
-        return isSky ? vec3(0.12, 0.18, 0.28) : vec3(clamp(sunVis, 0.0, 1.0));
+        return isSky ? vec3(0.12, 0.18, 0.28) : clamp(sunVis, vec3(0.0), vec3(1.0));
     }
     if (debugView == HYBRID_DEBUG_MOTION) {
         vec2 mag = clamp(abs(motionPx) / 16.0, vec2(0.0), vec2(1.0));
@@ -176,6 +192,17 @@ vec3 hybridDebugVisualize(uint debugView,
         return hybridMaterialDebugColor(isSky ? 0u : materialId);
     }
     return vec3(0.0);
+}
+
+vec3 hybridDebugVisualize(uint debugView,
+                          bool isSky,
+                          vec3 albedo,
+                          vec3 N,
+                          float linearDepth,
+                          float sunVis,
+                          vec2 motionPx,
+                          uint materialId) {
+    return hybridDebugVisualize(debugView, isSky, albedo, N, linearDepth, vec3(sunVis), motionPx, materialId);
 }
 
 #endif

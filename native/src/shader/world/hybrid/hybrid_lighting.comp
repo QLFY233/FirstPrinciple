@@ -8,6 +8,7 @@
 #define RADIANTE_NO_FLOAT64 1
 #include "common/shared.hpp"
 #include "util/alpha_mode.glsl"
+#include "util/color_space.glsl"
 #include "world/hybrid/common/hybrid_material.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -55,7 +56,7 @@ layout(std140, set = 0, binding = 13) uniform HybridLightingUBO {
 } hybridUBO;
 layout(set = 0, binding = 14) uniform sampler2D uDynamicMotionTex;
 
-// WorldPrepare per-instance/per-geometry address tables + bindless textures for RT cutout & transmission.
+// WorldPrepare per-instance/per-geometry address tables + bindless textures for RT cutout & RGB transmission.
 layout(std430, set = 0, binding = 15) readonly buffer BlasOffsetsBuffer {
     uint offsets[];
 } uBlasOffsets;
@@ -73,6 +74,9 @@ layout(set = 0, binding = 20, rgba16f) uniform writeonly image2D uOutOpaqueRadia
 
 layout(std430, buffer_reference, buffer_reference_align = 4) readonly buffer UintBuffer {
     uint w[];
+};
+layout(std430, buffer_reference, buffer_reference_align = 8) readonly buffer PosWideBuffer {
+    vec4 v[];
 };
 
 const uint64_t kCompactAddressTag = 1ul;
@@ -96,6 +100,28 @@ void loadCandidateIndices(uint geomBufIdx, uint primId, out uint i0, out uint i1
     }
 }
 
+bool loadCandidatePositions(uint geomBufIdx, uint i0, uint i1, uint i2, out vec3 p0, out vec3 p1, out vec3 p2) {
+    uint64_t addr = uPositionAddrs.addrs[geomBufIdx];
+    if ((addr & ~kCompactAddressTag) == 0ul) {
+        p0 = vec3(0.0);
+        p1 = vec3(0.0);
+        p2 = vec3(0.0);
+        return false;
+    }
+    if ((addr & kCompactAddressTag) != 0ul) {
+        UintBuffer words = UintBuffer(addr & ~kCompactAddressTag);
+        p0 = vec3(unpackHalf2x16(words.w[i0 * 2u]), unpackHalf2x16(words.w[i0 * 2u + 1u]).x);
+        p1 = vec3(unpackHalf2x16(words.w[i1 * 2u]), unpackHalf2x16(words.w[i1 * 2u + 1u]).x);
+        p2 = vec3(unpackHalf2x16(words.w[i2 * 2u]), unpackHalf2x16(words.w[i2 * 2u + 1u]).x);
+    } else {
+        PosWideBuffer verts = PosWideBuffer(addr);
+        p0 = verts.v[i0].xyz;
+        p1 = verts.v[i1].xyz;
+        p2 = verts.v[i2].xyz;
+    }
+    return true;
+}
+
 void loadCandidateMaterial(uint geomBufIdx,
                            uint i0,
                            uint i1,
@@ -104,7 +130,7 @@ void loadCandidateMaterial(uint geomBufIdx,
                            out uint packedData,
                            out uint textureId,
                            out vec2 uv,
-                           out float colorAlpha) {
+                           out vec4 vertexColor) {
     uint64_t addr = uMaterialAddrs.addrs[geomBufIdx];
     if ((addr & kCompactAddressTag) != 0ul) {
         UintBuffer words = UintBuffer(addr & ~kCompactAddressTag);
@@ -117,10 +143,10 @@ void loadCandidateMaterial(uint geomBufIdx,
         vec2 uv1 = vec2(uintBitsToFloat(words.w[b1 + 2u]), uintBitsToFloat(words.w[b1 + 3u]));
         vec2 uv2 = vec2(uintBitsToFloat(words.w[b2 + 2u]), uintBitsToFloat(words.w[b2 + 3u]));
         uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
-        float a0 = unpackUnorm4x8(words.w[b0 + 1u]).a;
-        float a1 = unpackUnorm4x8(words.w[b1 + 1u]).a;
-        float a2 = unpackUnorm4x8(words.w[b2 + 1u]).a;
-        colorAlpha = a0 * bary.x + a1 * bary.y + a2 * bary.z;
+        vec4 c0 = unpackUnorm4x8(words.w[b0 + 1u]);
+        vec4 c1 = unpackUnorm4x8(words.w[b1 + 1u]);
+        vec4 c2 = unpackUnorm4x8(words.w[b2 + 1u]);
+        vertexColor = c0 * bary.x + c1 * bary.y + c2 * bary.z;
     } else {
         UintBuffer words = UintBuffer(addr);
         uint b0 = i0 * 10u;
@@ -132,14 +158,21 @@ void loadCandidateMaterial(uint geomBufIdx,
         vec2 uv1 = vec2(uintBitsToFloat(words.w[b1 + 3u]), uintBitsToFloat(words.w[b1 + 4u]));
         vec2 uv2 = vec2(uintBitsToFloat(words.w[b2 + 3u]), uintBitsToFloat(words.w[b2 + 4u]));
         uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
-        float a0 = unpackUnorm4x8(words.w[b0 + 2u]).a;
-        float a1 = unpackUnorm4x8(words.w[b1 + 2u]).a;
-        float a2 = unpackUnorm4x8(words.w[b2 + 2u]).a;
-        colorAlpha = a0 * bary.x + a1 * bary.y + a2 * bary.z;
+        vec4 c0 = unpackUnorm4x8(words.w[b0 + 2u]);
+        vec4 c1 = unpackUnorm4x8(words.w[b1 + 2u]);
+        vec4 c2 = unpackUnorm4x8(words.w[b2 + 2u]);
+        vertexColor = c0 * bary.x + c1 * bary.y + c2 * bary.z;
     }
 }
 
-bool evaluateShadowCandidateOpaque(rayQueryEXT rq) {
+// Evaluates a non-opaque sun shadow candidate triangle.
+// Returns true to confirm opaque occlusion (immediate terminate), or false to continue accumulating RGB transmission.
+bool accumulateShadowCandidate(rayQueryEXT rq,
+                               vec3 sunDir,
+                               inout vec3 shadowTrans,
+                               inout vec3 waterTint,
+                               inout float nearestWaterT,
+                               inout uint transSteps) {
     uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
     uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
     uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
@@ -156,37 +189,98 @@ bool evaluateShadowCandidateOpaque(rayQueryEXT rq) {
 
     uint packedData, textureId;
     vec2 uv;
-    float colorAlpha;
-    loadCandidateMaterial(geomBufIdx, i0, i1, i2, bary, packedData, textureId, uv, colorAlpha);
-
-    // Water passes sunlight through (T17 adds depth-dependent Beer-Lambert attenuation).
-    if ((packedData & HYBRID_SURF_WATER) != 0u) {
-        return false;
-    }
+    vec4 vertexColor;
+    loadCandidateMaterial(geomBufIdx, i0, i1, i2, bary, packedData, textureId, uv, vertexColor);
 
     uint alphaMode = (packedData >> HYBRID_SURF_ALPHA_SHIFT) & 0xFu;
     if (alphaMode == ALPHA_MODE_ADDITIVE || alphaMode == ALPHA_MODE_GLASS_FROST) {
         return false;
     }
 
+    // 1. Water: apply Beer-Lambert absorption for the nearest horizontal water surface only (skip vertical sides).
+    if ((packedData & HYBRID_SURF_WATER) != 0u) {
+        vec3 p0, p1, p2;
+        if (loadCandidatePositions(geomBufIdx, i0, i1, i2, p0, p1, p2)) {
+            vec3 windingN = cross(p1 - p0, p2 - p0);
+            float nLen = length(windingN);
+            if (nLen > 1e-6 && abs(windingN.y) > 0.75 * nLen) {
+                float candT = rayQueryGetIntersectionTEXT(rq, false);
+                if (candT < nearestWaterT) {
+                    nearestWaterT = candT;
+                    float depth = candT * max(abs(sunDir.y), 0.15);
+                    float absorbDepth = min(depth, 3.0) + max(depth - 3.0, 0.0) * 0.5;
+                    vec3 sigmaT = (skyUBO.waterExtinction.w > 0.5)
+                                      ? max(skyUBO.waterExtinction.rgb, vec3(0.02))
+                                      : max(vec3(0.02) + (vec3(1.0) - clamp(vertexColor.rgb, 0.0, 1.0)) * 0.22,
+                                            vec3(0.02));
+                    waterTint = exp(-sigmaT * absorbDepth);
+                }
+            }
+        }
+        return false;
+    }
+
     bool useTexture = (packedData & HYBRID_SURF_USE_TEXTURE) != 0u && textureId < 4096u;
     bool useColor = (packedData & HYBRID_SURF_USE_COLOR) != 0u;
     vec4 texel = useTexture ? textureLod(uTextures[nonuniformEXT(textureId)], uv, 0.0) : vec4(1.0);
-    float alpha = texel.a;
-    if (useColor) {
-        alpha *= colorAlpha;
-    }
+    float alpha = clamp(texel.a * (useColor ? vertexColor.a : 1.0), 0.0, 1.0);
+    vec3 srgbCol = texel.rgb * (useColor ? vertexColor.rgb : vec3(1.0));
 
-    // Glass & blended translucent blocks (ice, slime, honey): opaque frames block, translucent interiors pass (T17 adds RGB tint).
+    // 2. Glass (clear, stained, tinted) & Blended translucent blocks (ice, slime, honey).
     if ((packedData & (HYBRID_SURF_GLASS | HYBRID_SURF_BLEND)) != 0u) {
-        return alpha >= 0.9;
+        // Opaque borders (checked on BOTH faces to prevent back-border leaks) & tinted glass block sunlight fully.
+        bool isTintedBlocker =
+            ((packedData & HYBRID_SURF_GLASS) != 0u) && (alpha >= 0.35) && (glassDarkness(srgbCol) > 0.72);
+        if (alpha >= 0.9 || isTintedBlocker) {
+            return true;
+        }
+        if (alpha >= 0.05) {
+            // Entry-face-only accumulation guarantees single-count transmission for blocks and panes (zero double-tint).
+            bool isEntry = (packedData & HYBRID_SURF_HELD) != 0u;
+            if (!isEntry) {
+                vec3 p0, p1, p2;
+                if (loadCandidatePositions(geomBufIdx, i0, i1, i2, p0, p1, p2)) {
+                    vec3 windingN = cross(p1 - p0, p2 - p0);
+                    vec3 objRayDir = rayQueryGetIntersectionObjectRayDirectionEXT(rq, false);
+                    isEntry = (dot(windingN, objRayDir) < 0.0);
+                } else {
+                    isEntry = true;
+                }
+            }
+            if (isEntry) {
+                vec3 tint = srgbToLinear(clamp(glassTint(srgbCol, alpha), vec3(0.0), vec3(1.0)));
+                shadowTrans *= tint;
+                if (++transSteps >= 16u || max(shadowTrans.r, max(shadowTrans.g, shadowTrans.b)) < 0.005) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     if (alphaMode == ALPHA_MODE_OPAQUE) {
         return true;
     }
     if (alphaMode == ALPHA_MODE_TRANSPARENT) {
-        return alpha >= 0.9;
+        if (alpha >= 0.9) {
+            return true;
+        }
+        if (alpha >= 0.05) {
+            vec3 p0, p1, p2;
+            bool isEntry = true;
+            if (loadCandidatePositions(geomBufIdx, i0, i1, i2, p0, p1, p2)) {
+                vec3 windingN = cross(p1 - p0, p2 - p0);
+                vec3 objRayDir = rayQueryGetIntersectionObjectRayDirectionEXT(rq, false);
+                isEntry = (dot(windingN, objRayDir) < 0.0);
+            }
+            if (isEntry) {
+                shadowTrans *= mix(vec3(1.0), srgbToLinear(clamp(srgbCol, vec3(0.0), vec3(1.0))), alpha);
+                if (++transSteps >= 16u || max(shadowTrans.r, max(shadowTrans.g, shadowTrans.b)) < 0.005) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     if (alphaMode == ALPHA_MODE_DECAL) {
         return decalAlpha(alpha, texel.rgb) >= 0.05;
@@ -248,8 +342,8 @@ void main() {
         vec3 radiance = (hybridUBO.debugView == HYBRID_DEBUG_OFF)
                             ? hybridSkyRadiance(viewDir, skyUBO.baseColor, skyUBO.horizonColor, sunDir, skyUBO.skyType,
                                                 skyUBO.rainGradient)
-                            : hybridDebugVisualize(hybridUBO.debugView, true, vec3(0.0), vec3(0.0), INF_DISTANCE, 0.0,
-                                                   motion, 0u);
+                            : hybridDebugVisualize(hybridUBO.debugView, true, vec3(0.0), vec3(0.0), INF_DISTANCE,
+                                                   vec3(0.0), motion, 0u);
 
         if (hybridUBO.debugView == HYBRID_DEBUG_OFF) {
             imageStore(uOutOpaqueRadiance, px, vec4(radiance, 1.0));
@@ -294,10 +388,10 @@ void main() {
     vec3 albedo = albedoEmission.rgb;
     float emission = hybridDecodeEmission(albedoEmission.a);
 
-    // Hardware Ray Query sun visibility (1 ray per sunlit surface pixel).
+    // Hardware Ray Query sun visibility with per-texel cutout & entry-face RGB transmission (1 ray per sunlit pixel).
     float ndotl = max(dot(N, sunDir), 0.0);
     bool sunActive = (skyUBO.skyType == 1u) && (sunDir.y > -0.05) && (ndotl > 0.0);
-    float sunVis = sunActive ? 1.0 : 0.0;
+    vec3 sunVis = sunActive ? vec3(1.0) : vec3(0.0);
 
     if (sunActive && hybridUBO.sunShadowMode == HYBRID_SUN_SHADOW_RAY_QUERY && hybridUBO.hasTlas != 0u) {
         // Distance-adaptive geometric-normal + view-ray pullback bias prevents shadow acne and
@@ -351,15 +445,23 @@ void main() {
             sunDir,
             maxDist
         );
+
+        vec3 shadowTrans = vec3(1.0);
+        vec3 waterTint = vec3(1.0);
+        float nearestWaterT = INF_DISTANCE;
+        uint transSteps = 0u;
         uint candSteps = 0u;
         while (rayQueryProceedEXT(rq)) {
             if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-                if (evaluateShadowCandidateOpaque(rq) || ++candSteps >= 16u) {
+                if (accumulateShadowCandidate(rq, sunDir, shadowTrans, waterTint, nearestWaterT, transSteps) ||
+                    ++candSteps >= 32u) {
                     rayQueryConfirmIntersectionEXT(rq);
                 }
             }
         }
-        sunVis = (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+        sunVis = (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+                     ? (shadowTrans * waterTint)
+                     : vec3(0.0);
     }
 
     vec3 radiance;

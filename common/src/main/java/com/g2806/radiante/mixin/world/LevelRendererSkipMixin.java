@@ -12,8 +12,10 @@ import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.concurrent.BlockingQueue;
 import java.util.function.Supplier;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.LevelRenderer;
@@ -27,6 +29,7 @@ import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.ChunkLoadingRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.renderer.state.level.ParticlesRenderState;
+import net.minecraft.client.renderer.state.level.TransientBlockRenderState;
 import org.joml.Vector4f;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -65,12 +68,28 @@ public class LevelRendererSkipMixin {
     @Final
     private LevelTargetBundle targets;
 
+    @Shadow
+    @Final
+    private Long2ObjectLinkedOpenHashMap<TransientBlockRenderState> transientBlocks;
+
+    @Shadow
+    @Final
+    private BlockingQueue<TransientBlockRenderState.Removal> transientBlockRemovalQueue;
+
     @Inject(method = "render", at = @At("HEAD"), cancellable = true)
     private void radiante$skipWhenTracing(GraphicsResourceAllocator resourceAllocator, boolean renderOutline,
         CameraRenderState cameraState, GpuBufferSlice fogBuffer, boolean consistentDepthRequired, CallbackInfo ci) {
         this.radiante$traceAdded = false;
         if (!RadianteRenderer.isTracingLevel()) {
             return;
+        }
+        // Radiante rebuilds sections itself and skips compileSections, so removeTransientBlocksInSection never runs;
+        // drop queued transient blocks (landed falling sand, etc.) so they neither leak nor linger in MOD_SUBMITS.
+        if (!this.transientBlocks.isEmpty()) {
+            this.transientBlocks.clear();
+        }
+        if (!this.transientBlockRemovalQueue.isEmpty()) {
+            this.transientBlockRemovalQueue.clear();
         }
         if (RadianteRenderer.usesOverlayPass()) {
             this.radiante$earlyModPass();
@@ -267,7 +286,7 @@ public class LevelRendererSkipMixin {
         target = "Lnet/minecraft/client/renderer/LevelRenderer;submitTransientBlocks(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V"))
     private void radiante$noTransientBlocksOverTrace(LevelRenderer levelRenderer, PoseStack poseStack,
         SubmitNodeCollector collector, LevelRenderState state, Operation<Void> original) {
-        if (!RadianteRenderer.isOverlayFrame()) {
+        if (!this.radiante$earlyPass && !RadianteRenderer.isOverlayFrame()) {
             original.call(levelRenderer, poseStack, collector, state);
         }
     }

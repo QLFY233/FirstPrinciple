@@ -128,18 +128,27 @@ void main() {
         linearRgb *= srgbToLinear(inColor.rgb);
     }
 
-    // Use decoded vertex normal when present; fall back to screen-space geometric normal for normal-less quads.
+    // Use screen-space geometric normal for rotated/diagonal quads (crossed grass, flowers, ferns, dripstone,
+    // amethyst, rails): Minecraft's BakedQuad.direction() is quantized to the 6 cardinal axes, so a 45-degree
+    // plant quad's vertex normal disagrees with its true plane normal and flips sign discontinuously across the
+    // camera's world X/Z axis planes when oriented toward viewDir. Keep exact vertex normal on axis-aligned faces.
+    vec3 gn = cross(dp1, dp2);
+    float gLen = length(gn);
+    float dpLen = length(dp1) * length(dp2);
     float nLen = length(inNormal);
     vec3 N;
-    if (nLen > 1e-4) {
-        N = inNormal / nLen;
-        if (!gl_FrontFacing && dot(N, -inCamRelPos) < 0.0) {
-            N = -N;
+    if (gLen > 1e-10 && gLen > dpLen * 1e-3) {
+        vec3 geoN = gn / gLen;
+        if (nLen > 1e-4) {
+            vec3 vertN = inNormal / nLen;
+            N = (abs(dot(geoN, vertN)) > 0.985) ? vertN : geoN;
+        } else {
+            N = geoN;
         }
+    } else if (nLen > 1e-4) {
+        N = inNormal / nLen;
     } else {
-        vec3 gn = cross(dp1, dp2);
-        float gLen = length(gn);
-        N = (gLen > 1e-8) ? (gn / gLen) : vec3(0.0, 1.0, 0.0);
+        N = vec3(0.0, 1.0, 0.0);
     }
     vec3 viewDir = normalize(-inCamRelPos + vec3(0.0, 1e-6, 0.0));
     if (dot(N, viewDir) < 0.0) {

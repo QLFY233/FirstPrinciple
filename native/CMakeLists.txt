@@ -146,6 +146,11 @@ if(PRISM_ENABLE_FFX_UPSCALER)
     # Use ffx-api which includes sdk internally, providing the necessary API symbols (ffxQuery)
     set(FFX_BIN_PATH ${CMAKE_BINARY_DIR}/ffx_sdk CACHE STRING "FFX binary output path" FORCE)
     add_subdirectory(extern/FidelityFX-SDK/ffx-api EXCLUDE_FROM_ALL)
+    # FidelityFX's toolchain.cmake forces CMAKE_GENERATOR_PLATFORM="x64", which breaks subsequent FetchContent
+    # subbuilds (e.g. NRD's ShaderMake/DXC) under Ninja generators that reject platform specifications.
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        unset(CMAKE_GENERATOR_PLATFORM CACHE)
+    endif()
 
     if(TARGET ffx_backend_vk_x64)
         target_include_directories(ffx_backend_vk_x64 PRIVATE ${VOLK_INCLUDE_DIR})

@@ -6,14 +6,14 @@
 
 | 字段 | 当前值 |
 |---|---|
-| 当前里程碑 | `M0` ✅ · `M1a` ✅ · `M1b` ✅ · `M1c` ✅ · `M2` ✅ · `M3a–M3c` + 固定双层树冠 ✅ · `M3d` 原生通过（DLSS 待补）· **`M4a` ✅（局部直接光、分簇与 RT 硬影通过）** |
-| 当前任务 | `T01–T17 (M0–M3)` + 固定双层树冠 + `M4a` ✅ · **下一步进入 `M4b`（活跃簇深度裁剪优化、局部灯可见性缓存、日月/局部 RT 软影与降噪）** |
+| 当前里程碑 | `M0` ✅ · `M1a` ✅ · `M1b` ✅ · `M1c` ✅ · `M2` ✅ · `M3a–M3c` + 固定双层树冠 ✅ · `M3d` 原生通过（DLSS 待补）· `M4a` ✅ · **`M4b` ✅（M4 全部验收通过）** |
+| 当前任务 | `T01–T17 (M0–M3)` + 固定双层树冠 + `M4a` + `M4b` ✅ · **下一步进入 `M5`（DDGI 采光、窗光与彩色反弹、单墙防漏与封窗失效）** |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
-| 最后通过的轻量 RenderLab CI | Run [`52749269571`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52749269571) · SHA `1c3a9f173604d2cdbf38a7807df9ce98d1a5df1d`（`2m 47s`，L0 + M4a 局部灯测试全绿） |
-| 最后通过的全量 Fabric CI | Run [`52754059400`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52754059400) · SHA `18d4d43ae359bb70aa694713972c37ab5a608535`（**`6m 14s` 暖缓存**，L0 + L2 全绿） |
-| 可回退基线 | `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
+| 最后通过的轻量 RenderLab CI | Run [`52759166018`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52759166018) · SHA `2ebe3263a847f2ce4c9002c27f70419ae66241e4`（`2m 50s`，L0 + M4b 活跃簇/缓存/软影全绿） |
+| 最后通过的全量 Fabric CI | Run [`52764911125`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52764911125) · SHA `99b024859cd89d732a60068bc3d3777fe82123f2`（L0 + L2 全部全绿） |
+| 可回退基线 | `99b024859cd89d732a60068bc3d3777fe82123f2`（M4b 活跃簇裁剪、可见性缓存、RT 软影与降噪通过） / `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
 | 最后更新日期 | `2026-12-30` |
 
@@ -62,14 +62,22 @@
   - **L1 RenderLab 无标签 8 阶段 GPU 验收**：单墙双室暗室 `0.0000`（`0/255` 漏光）、开/移/拆/补/关灯首有效帧响应、背后灯入簇与 16+1 灯海溢出全绿，分簇 P50 `0.0184 ms`。
   - **L2 实机验收（1080p RD=12 Native 关 FG）**：`d03b` 单墙暗室 `0.00/0` 漏光、`d03` 海晶灯/火把无自遮挡且亮度层级自然、双手持灯与掉落火把即时开关归零；`forest` 实测 **`234.1 FPS`**（GPU `3.71 ms`），下界熔岩海满载（`active=1024`, `2.13M` 局部射线）实测 **`211.0 FPS`**（GPU `4.19 ms`）。详见 [M4a 实验记录](experiments/20261230-M4a-local-direct-lights.md)。
 
+### M4b（活跃簇深度裁剪、局部可见性缓存、日月/局部 RT 软影与时空降噪）
+- [x] **M4b 活跃簇优化、可见性缓存、RT 软影与降噪**（`2ebe3263` + `913c8b96` + `99b02485` / RenderLab Run `52759166018` / Fabric Run `52764911125`）：
+  - 落地共享 `hybrid_cluster_mark.comp` + `hybrid_light_cluster.comp` 活跃深度切片裁剪与整组早退，跳过 **95–96%** 空簇；下界满载 `hybrid:light_cluster` 从 `1.834 ms` 压至 **`0.347 ms`**（+`0.048 ms` mark），森林从 `0.500 ms` 压至 **`0.143 ms`**。
+  - 落地 1 MiB 世界空间半格+6轴法线局部可见性缓存（含 10-bit 校验和防撕裂、`Chunks::geometryVersion()` / `lightChanges` / 移动灯 `epochLo` 动态失效、流式探查消除 VGPR 溢出），未命中严格保持 0 直射铁律。
+  - 落地太阳/月亮（夜间 `sunDir.y < -0.04`）与局部灯 1 spp RT 软影（整格立方体面光源投影至朝向面外侧消除自遮挡），新增轻量时空降噪器（`hybrid_shadow_temporal.comp` + 5-tap 十字/对角 `hybrid_shadow_atrous.comp`，`~0.90–1.00 ms`），新增 `soft_shadows` 运行时开关（关即零开销直通硬影参照；中英文文案同步）。
+  - **L1 RenderLab 无标签 60 帧验收**：活跃簇裁剪 0/921,600 差异（MAE `0.000000`），4 灯超额缓存命中率 **`99.97%`**，单墙暗室全程 `0.0000` 漏光，拆/补墙首有效帧响应通过。
+  - **L2 实机验收（1080p RD=12 Native 关 FG）**：`d01` 日月软影、`d03` 海晶灯零自遮挡软影、`d03b` 暗室 0 漏光（`lit=0 / 1,619,071`）、`d05b` 花窗与 `d05c` 双层树冠软影全绿；`forest` 实测 **`201.7 FPS`**（GPU `4.426 ms`），`nether` 满载实测 **`210.5 FPS`**（GPU **`4.110 ms`**，低于 M4a 硬影基线 `4.160 ms`）。详见 [M4b 实验记录](experiments/20261230-M4b-soft-shadows-and-cache.md)。
+
 ## 当前阻塞 / 未验证项（BLOCKED）
 
 - M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照；RR 和 XeSS 未验证。
 - `voxy_mc_26_4`: Voxy 尚无 MC 26.4.1 发布版本，M7 前复查。
 
-## 下一步 · M4b（活跃簇优化、可见性缓存、RT 软影与降噪）
+## 下一步 · M5（采光与间接光 DDGI）
 
-进入 **M4b**（见[路线图](guides/roadmap-and-compliance.md)）：先加入 G-buffer 活跃簇深度标记裁剪空簇（把下界满载 `hybrid:light_cluster` 从 `1.86 ms` 压至 `< 0.25 ms`），随后逐项落地局部灯可见性缓存（含 `sceneVersion` / `lightChanges` 动态失效）、太阳/月亮与局部灯 RT 软影及降噪。
+进入 **M5**（见[路线图](guides/roadmap-and-compliance.md)与[渲染指南](guides/rendering-and-lod.md)）：优先建设近/中层滚动 DDGI 探针网格（含实心内探针重定位、单跳窗光与彩色墙面反弹、探针调试可视化、单墙防漏与封窗/熄灯瞬时失效），先在 RenderLab 无标签多帧场景通过固定曝光验收，再接入游戏内 `HybridModule` 替换半球填充并实测 `d03`/`d03b`/`d04` 与主路线性能。
 
 
 [通用渲染与天气设计决策](experiments/20261230-weather-rendering-principles.md)已将无场景标签的 RenderLab 验收纳入计划。[天气与体积云](guides/weather-and-clouds.md)覆盖原版天气约束、立体积雨云和分阶段优化。云与云影零硬件光追，雾仅近景精细光束可追加限额查询。均待实现，末地天空风格待定，云雾、晴雨和灯海增量尚未实测。

@@ -22,6 +22,8 @@ jobs:
       SDK_VERSION: '1.4.341.1'
       DLSS_TAG: 'v310.9.16'
       BUILD_DIR: native/build/ci
+      SCCACHE_DIR: ${{ runner.temp }}\sccache
+      SCCACHE_CACHE_SIZE: '2G'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,11 +55,23 @@ jobs:
           if (!(Select-String -Path 'gradle.properties' -Pattern '^minecraft_version=26\.4(\.|$)' -Quiet)) {
             throw 'Expected mc/26.4. Review the pinned SDK versions before changing the Minecraft branch.'
           }
+          if ($env:ImageVersion) {
+            "IMAGE_VERSION=$($env:ImageVersion)" >> $env:GITHUB_ENV
+          }
           Select-String -Path 'gradle.properties' -Pattern '^(minecraft_version|mod_version|fabric_api_version)='
           git rev-parse HEAD
           cmake --version
           python --version
           java -version
+
+      - name: Cache Vulkan SDK
+        id: cache-vulkan-sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\VulkanSDK\${{ env.SDK_VERSION }}
+            C:\VulkanSDK\${{ env.SDK_VERSION }}.installer.sha256
+          key: vulkan-sdk-${{ runner.os }}-${{ env.SDK_VERSION }}-win64-v1
 
       - name: Install Vulkan tools on the ephemeral runner
         shell: pwsh
@@ -65,48 +79,146 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = $env:SDK_VERSION
           $root = "C:\VulkanSDK\$version"
-          $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
-          $url = "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe"
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          $signature = Get-AuthenticodeSignature -FilePath $installer
-          if ($signature.Status -ne 'Valid') { throw "SDK signature problem: $($signature.Status)" }
-          Write-Host $signature.SignerCertificate.Subject
-          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash
+          $metaFile = "C:\VulkanSDK\$version.installer.sha256"
+          $validator = Join-Path $root 'Bin\glslangValidator.exe'
+          $vkHeader = Join-Path $root 'Include\vulkan\vulkan.h'
+          if ((Test-Path $validator) -and (Test-Path $vkHeader) -and (Test-Path $metaFile)) {
+            $hash = (Get-Content -LiteralPath $metaFile -Raw).Trim()
+            if ([string]::IsNullOrWhiteSpace($hash)) {
+              throw "Cached Vulkan SDK metadata file is empty: $metaFile"
+            }
+            Write-Host "Using cached Vulkan SDK $version at $root (installer SHA256: $hash)"
+          } else {
+            $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
+            $url = "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe"
+            Invoke-WebRequest -Uri $url -OutFile $installer
+            $signature = Get-AuthenticodeSignature -FilePath $installer
+            if ($signature.Status -ne 'Valid') { throw "SDK signature problem: $($signature.Status)" }
+            Write-Host $signature.SignerCertificate.Subject
+            $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash
+            $argsList = @('--root', $root, '--accept-licenses', '--default-answer', '--confirm-command', 'install')
+            $process = Start-Process -FilePath $installer -ArgumentList $argsList -PassThru -Wait
+            if ($process.ExitCode -ne 0) { throw "SDK installer exit $($process.ExitCode)" }
+            if (!(Test-Path $validator) -or !(Test-Path $vkHeader)) { throw 'Vulkan tools missing' }
+            Set-Content -LiteralPath $metaFile -Value $hash -NoNewline -Encoding ascii
+          }
           "VULKAN_INSTALLER_SHA256=$hash" >> $env:GITHUB_ENV
-          $argsList = @('--root', $root, '--accept-licenses', '--default-answer', '--confirm-command', 'install')
-          $process = Start-Process -FilePath $installer -ArgumentList $argsList -PassThru -Wait
-          if ($process.ExitCode -ne 0) { throw "SDK installer exit $($process.ExitCode)" }
-          if (!(Test-Path "$root\Bin\glslangValidator.exe")) { throw 'Vulkan tools missing' }
           "VULKAN_SDK=$root" >> $env:GITHUB_ENV
           "$root\Bin" >> $env:GITHUB_PATH
+
+      - name: Cache NGX DLSS link libraries
+        id: cache-dlss
+        uses: actions/cache@v4
+        with:
+          path: |
+            native/extern/DLSS/lib/Windows_x86_64
+            native/extern/DLSS/lib/.dlss-commit
+          key: dlss-ngx-${{ runner.os }}-${{ env.DLSS_TAG }}-win64-v1
 
       - name: Stage NGX link libraries only
         shell: bash
         run: |
           set -euo pipefail
-          tmp="$(mktemp -d)"
-          git clone --branch "$DLSS_TAG" --depth 1 https://github.com/NVIDIA/DLSS.git "$tmp/sdk"
-          echo "DLSS_COMMIT=$(git -C "$tmp/sdk" rev-parse HEAD)" >> "$GITHUB_ENV"
-          mkdir -p native/extern/DLSS/lib
-          cp -R "$tmp/sdk/lib/Windows_x86_64" native/extern/DLSS/lib/
+          meta="native/extern/DLSS/lib/.dlss-commit"
+          if [[ -d native/extern/DLSS/lib/Windows_x86_64 && -s "$meta" ]]; then
+            commit="$(tr -d '[:space:]' < "$meta")"
+            test -n "$commit"
+            echo "Using cached NGX link libraries for $DLSS_TAG ($commit)"
+            echo "DLSS_COMMIT=$commit" >> "$GITHUB_ENV"
+          else
+            tmp="$(mktemp -d)"
+            git clone --branch "$DLSS_TAG" --depth 1 https://github.com/NVIDIA/DLSS.git "$tmp/sdk"
+            commit="$(git -C "$tmp/sdk" rev-parse HEAD)"
+            rm -rf native/extern/DLSS/lib/Windows_x86_64
+            mkdir -p native/extern/DLSS/lib
+            cp -R "$tmp/sdk/lib/Windows_x86_64" native/extern/DLSS/lib/
+            printf '%s\n' "$commit" > "$meta"
+            echo "DLSS_COMMIT=$commit" >> "$GITHUB_ENV"
+          fi
           test -d native/extern/DLSS/lib/Windows_x86_64
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache sccache binary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.tool_cache }}/sccache/0.23.0
+          key: sccache-bin-${{ runner.os }}-v0.23.0
+
+      - name: Install sccache and verify Ninja
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '0.23.0'
+          $expectedSha = '7C206A459043CEDD80071427AB405001DB4DC839FEF9EB39989F24246D3D201E'
+          $installDir = Join-Path $env:RUNNER_TOOL_CACHE "sccache\$version"
+          $sccacheExe = Join-Path $installDir 'sccache.exe'
+          if (!(Test-Path $sccacheExe)) {
+            $zip = Join-Path $env:RUNNER_TEMP "sccache-v$version.zip"
+            $extractDir = Join-Path $env:RUNNER_TEMP "sccache-extract-$version"
+            $url = "https://github.com/mozilla/sccache/releases/download/v$version/sccache-v$version-x86_64-pc-windows-msvc.zip"
+            Invoke-WebRequest -Uri $url -OutFile $zip
+            $actualSha = (Get-FileHash -Algorithm SHA256 $zip).Hash
+            if ($actualSha -ne $expectedSha) {
+              throw "sccache SHA256 mismatch: got $actualSha expected $expectedSha"
+            }
+            if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+            Expand-Archive -Path $zip -DestinationPath $extractDir -Force
+            New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+            $foundExe = Get-ChildItem -Path $extractDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
+            if (!$foundExe) { throw "sccache.exe not found in extracted archive $zip" }
+            Copy-Item -LiteralPath $foundExe.FullName -Destination $sccacheExe -Force
+          }
+          $installDir >> $env:GITHUB_PATH
+          & $sccacheExe --version
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install ninja failed ($LASTEXITCODE)" }
+          }
+          ninja --version
+
+      - name: Cache sccache objects
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-win64-${{ env.IMAGE_VERSION }}-${{ env.SDK_VERSION }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            sccache-win64-${{ env.IMAGE_VERSION }}-${{ env.SDK_VERSION }}-
 
       - name: Build and install Windows native resources
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S native -B "$BUILD_DIR" -A x64 \
+          jobs="$(nproc 2>/dev/null || echo 4)"
+          echo "Configuring and building with Ninja Multi-Config (-j $jobs)"
+          sccache --zero-stats || true
+          cmake -S native -B "$BUILD_DIR" -G "Ninja Multi-Config" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT='$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>' \
             -DPRISM_ENABLE_NRD=ON -DUSE_AMD=ON \
             -DPRISM_SPIRV_BUNDLE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-          cmake --build "$BUILD_DIR" --config Release --target INSTALL --parallel 3
+          cmake --build "$BUILD_DIR" --config Release --target install --parallel "$jobs"
           test -s common/src/main/resources/radiante-native/prismrt.dll
 
       - name: Run native CPU tests
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build "$BUILD_DIR" --config Release --target native_tests --parallel 3
+          jobs="$(nproc 2>/dev/null || echo 4)"
+          cmake --build "$BUILD_DIR" --config Release --target native_tests --parallel "$jobs"
           ctest --test-dir "$BUILD_DIR" -C Release --no-tests=error --output-on-failure
+
+      - name: Report sccache stats and stop server
+        if: always()
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Run common tests and package Fabric
         shell: pwsh

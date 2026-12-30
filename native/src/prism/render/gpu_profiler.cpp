@@ -113,7 +113,12 @@ void report(State &s) {
     }
     if (!first) brief << ")";
     s.summary = brief.str();
-    if (verbose() && ++s.reports % LOG_EVERY == 0) std::cout << line.str() << std::endl;
+    // Benchmarks need consecutive windows. Keep the normal development log sparse.
+    static const bool bench = std::getenv("RADIANTE_BENCH_DIR") != nullptr;
+    if (verbose() && (bench || ++s.reports % LOG_EVERY == 0)) {
+        if (bench) line << " samples=" << s.frames;
+        std::cout << line.str() << std::endl;
+    }
     forget(s);
 }
 

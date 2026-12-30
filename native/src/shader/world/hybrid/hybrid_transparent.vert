@@ -31,7 +31,7 @@ layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
     uint flags;
     uint overlayTextureID;
     uint skyType;
-    uint pad0;
+    float waterEffectStrength;
     uint pad1;
     uint pad2;
     vec4 wrappedCameraPos;

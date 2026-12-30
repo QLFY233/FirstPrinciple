@@ -30,7 +30,8 @@ layout(std140, set = 0, binding = 7) uniform HybridLightingUBO {
     uint hasTlas;
     uint hasPrevCamera;
     uint hasGeometryTables;
-    uint pad1;
+    uint lightingFlags;
+    vec4 styleParams;
 } hybridUBO;
 
 void main() {

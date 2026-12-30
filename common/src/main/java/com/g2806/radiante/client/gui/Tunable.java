@@ -141,7 +141,13 @@ enum Tunable {
     // Radiante Flux: rays into the open for each piece of soft light.
     FLUX_GATHER_RAYS(null, RtAttributes.FLUX_GATHER_RAYS_ATTRIBUTE, 1.0, 1, 2, 1, Format.NUMBER),
     // Radiante Flux: how many thousand faces of the world have their light worked out again each frame.
-    FLUX_CACHE_UPDATES(null, RtAttributes.FLUX_CACHE_UPDATES_ATTRIBUTE, 1.0, 4, 128, 32, Format.NUMBER);
+    FLUX_CACHE_UPDATES(null, RtAttributes.FLUX_CACHE_UPDATES_ATTRIBUTE, 1.0, 4, 128, 32, Format.NUMBER),
+    // Radiante Hybrid: sealed cave / unlit ambient base brightness (100% keeps original darkroom default).
+    HYBRID_CAVE_AMBIENT(Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_CAVE_AMBIENT_BRIGHTNESS_ATTR, 0.01, 0, 1000, 100,
+        Format.PERCENT),
+    // Radiante Hybrid: water wave normal and screen-space refraction strength (100% keeps original look; 0% flat).
+    HYBRID_WATER_EFFECTS(Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_WATER_EFFECT_STRENGTH_ATTR, 0.01, 0, 200, 100,
+        Format.PERCENT);
 
     /** NUMBER is a whole number, written without a decimal point; BLOCKS is a distance in blocks. */
     enum Format { PERCENT, EV, NUMBER, BLOCKS, SECONDS }

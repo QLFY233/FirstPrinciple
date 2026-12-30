@@ -64,6 +64,7 @@ public final class DevAutomation {
     private static int recordedFrames = -1;
     private static long lastFrameNs;
     private static long levelStartNs;
+    private static long droppedFrames;
     private static String recordingLabel = "";
     private static final double[] GLIDE_STEP = new double[5];
     private static String glideShot;
@@ -113,10 +114,9 @@ public final class DevAutomation {
         glideFrames--;
     }
 
-    private static void logFrameTimes(Minecraft minecraft) {
-        int n = recordedFrames;
+    private static void logFrameTimes(Minecraft minecraft, String label, int n) {
         if (n < 10) {
-            RadianteClient.LOGGER.info("[dev] frames {}: only {} frames", recordingLabel, n);
+            RadianteClient.LOGGER.info("[dev] frames {}: only {} frames", label, n);
             return;
         }
         long[] frames = java.util.Arrays.copyOf(FRAME_NS, n);
@@ -155,14 +155,14 @@ public final class DevAutomation {
         RadianteClient.LOGGER.info(String.format(java.util.Locale.ROOT,
             "[dev] frames %s: %d frames, avg %.1f fps (%.2f ms), 1%% low %.1f fps, p99 %.2f ms, max %.2f ms, "
                 + "hitches %d, median %.2f ms, level render median %.2f ms p99 %.2f ms; gpu %s",
-            recordingLabel, n, n * 1e9 / total, total / 1e6 / n, worstCount * 1e9 / worstTotal,
+            label, n, n * 1e9 / total, total / 1e6 / n, worstCount * 1e9 / worstTotal,
             frames[Math.min(n - 1, (int) (n * 0.99))] / 1e6, frames[n - 1] / 1e6, hitches, median / 1e6,
             level[n / 2] / 1e6, level[Math.min(n - 1, (int) (n * 0.99))] / 1e6,
             com.g2806.radiante.client.pipeline.Pipeline.gpuStats()));
-        RadianteClient.LOGGER.info("[dev] frames {} slowest (frame/level ms):{}", recordingLabel, worst);
+        RadianteClient.LOGGER.info("[dev] frames {} slowest (frame/level ms):{}", label, worst);
         int onScreen = com.g2806.radiante.client.render.FrameGeneration.presentedFrameRate();
         if (onScreen > 0) {
-            RadianteClient.LOGGER.info("[dev] frames {} frame generation {}x: {} fps on screen", recordingLabel,
+            RadianteClient.LOGGER.info("[dev] frames {} frame generation {}x: {} fps on screen", label,
                 com.g2806.radiante.client.render.FrameGeneration.multiplier(), onScreen);
         }
         float latency = com.g2806.radiante.client.render.FrameGeneration.reflexLatencyMs(0);
@@ -170,7 +170,7 @@ public final class DevAutomation {
             // The driver's timings of the last frames it kept (up to 64), not of the whole recording.
             RadianteClient.LOGGER.info(String.format(java.util.Locale.ROOT,
                 "[dev] frames %s reflex mode %d: pc latency %.2f ms (simulation %.2f, render submit %.2f, gpu %.2f)",
-                recordingLabel, com.g2806.radiante.client.option.Options.reflexMode, latency,
+                label, com.g2806.radiante.client.option.Options.reflexMode, latency,
                 com.g2806.radiante.client.render.FrameGeneration.reflexLatencyMs(1),
                 com.g2806.radiante.client.render.FrameGeneration.reflexLatencyMs(2),
                 com.g2806.radiante.client.render.FrameGeneration.reflexLatencyMs(3)));
@@ -178,8 +178,123 @@ public final class DevAutomation {
         float toPresent = com.g2806.radiante.client.render.FrameGeneration.reflexLatencyMs(4);
         if (toPresent > 0.0f) {
             RadianteClient.LOGGER.info(String.format(java.util.Locale.ROOT,
-                "[dev] frames %s: %.2f ms from the simulation's start to the rendered frame's present", recordingLabel,
+                "[dev] frames %s: %.2f ms from the simulation's start to the rendered frame's present", label,
                 toPresent));
+        }
+    }
+
+    private static void logBenchState(Minecraft minecraft, String label, String phase, int count, long dropped) {
+        if (!DevBenchExport.isBenchDirEnabled(System.getenv(DevBenchExport.ENV_BENCH_DIR))) {
+            return;
+        }
+        String dimension = minecraft.level != null ? minecraft.level.dimension().identifier().toString() : "none";
+
+        boolean hasPos = false;
+        double x = 0.0;
+        double y = 0.0;
+        double z = 0.0;
+        if (minecraft.gameRenderer != null && minecraft.gameRenderer.mainCamera() != null) {
+            var camPos = minecraft.gameRenderer.mainCamera().position();
+            if (camPos != null) {
+                hasPos = true;
+                x = camPos.x;
+                y = camPos.y;
+                z = camPos.z;
+            }
+        }
+        if (!hasPos && minecraft.player != null) {
+            hasPos = true;
+            x = minecraft.player.getX();
+            y = minecraft.player.getY();
+            z = minecraft.player.getZ();
+        }
+
+        boolean hasRot = minecraft.player != null;
+        float yaw = hasRot ? minecraft.player.getYRot() : 0.0f;
+        float pitch = hasRot ? minecraft.player.getXRot() : 0.0f;
+
+        boolean hasWorld = minecraft.level != null;
+        boolean raining = hasWorld && minecraft.level.isRaining();
+        boolean thundering = hasWorld && minecraft.level.isThundering();
+        long daytime = hasWorld ? Math.floorMod(minecraft.level.getOverworldClockTime(), 24000L) : -1L;
+
+        String renderer = com.g2806.radiante.client.pipeline.Pipeline.activeRenderer();
+        String requestedRenderer = com.g2806.radiante.client.pipeline.Pipeline.requestedRenderer();
+        String fallback = com.g2806.radiante.client.pipeline.Pipeline.fallbackReason();
+        String preset = com.g2806.radiante.client.pipeline.Pipeline.INSTANCE.getActivePresetName();
+        String debugView = com.g2806.radiante.client.pipeline.Pipeline.debugView();
+        String upscaler = "none";
+        try {
+            upscaler = com.g2806.radiante.client.pipeline.PipelineSettings.describeUpscaler();
+        } catch (RuntimeException | LinkageError ignored) {
+            // Leave as "none" if pipeline/I18n is unavailable.
+        }
+
+        boolean fgActive = false;
+        int fgMultiplier = 1;
+        String fgBackend = "none";
+        try {
+            fgActive = com.g2806.radiante.client.render.FrameGeneration.isActive();
+            if (fgActive) {
+                int maxGen = com.g2806.radiante.client.render.FrameGeneration.maxGeneratedFrames();
+                fgMultiplier = maxGen > 0 ? com.g2806.radiante.client.render.FrameGeneration.multiplier() : 1;
+                String backend = com.g2806.radiante.client.render.FrameGeneration.backendName();
+                if (backend != null && !backend.isBlank()) {
+                    fgBackend = backend;
+                }
+            }
+        } catch (LinkageError unavailable) {
+            fgBackend = "unknown";
+        }
+
+        int rd = minecraft.options != null ? minecraft.options.renderDistance().get() : -1;
+        int effectiveRd = minecraft.options != null ? minecraft.options.getEffectiveRenderDistance() : -1;
+        int fov = minecraft.options != null ? minecraft.options.fov().get() : -1;
+        float effectiveFov = -1.0f;
+        if (minecraft.gameRenderer != null) {
+            var renderState = minecraft.gameRenderer.gameRenderState();
+            if (renderState != null && renderState.levelRenderState != null
+                && renderState.levelRenderState.cameraRenderState != null
+                && renderState.levelRenderState.cameraRenderState.projectionMatrix != null) {
+                float m11 = renderState.levelRenderState.cameraRenderState.projectionMatrix.m11();
+                if (Float.isFinite(m11) && m11 > 0.0f) {
+                    effectiveFov = (float) Math.toDegrees(2.0 * Math.atan(1.0 / m11));
+                }
+            }
+        }
+
+        boolean rt = com.g2806.radiante.client.render.RadianteRenderer.isRayTracingEnabled();
+        String cameraType = minecraft.options != null && minecraft.options.getCameraType() != null
+            ? minecraft.options.getCameraType().name() : "none";
+        String gameMode = minecraft.gameMode != null && minecraft.gameMode.getPlayerMode() != null
+            ? minecraft.gameMode.getPlayerMode().name() : "none";
+        int winWidth = minecraft.getWindow() != null ? minecraft.getWindow().getWidth() : 0;
+        int winHeight = minecraft.getWindow() != null ? minecraft.getWindow().getHeight() : 0;
+        int[] outSize = com.g2806.radiante.client.render.RadianteRenderer.lastOutputSize();
+        int outWidth = outSize.length >= 2 ? outSize[0] : 0;
+        int outHeight = outSize.length >= 2 ? outSize[1] : 0;
+        boolean hdr = com.g2806.radiante.client.hdr.HdrDisplay.isActive();
+
+        var snapshot = new DevBenchExport.BenchSnapshot(
+            dimension, hasPos, x, y, z, hasRot, yaw, pitch, hasWorld, raining, thundering, daytime,
+            renderer, requestedRenderer, fallback, fgActive, fgMultiplier, fgBackend,
+            rd, effectiveRd, fov, effectiveFov, rt, preset, debugView, cameraType, gameMode,
+            winWidth, winHeight, outWidth, outHeight, hdr, upscaler, count, dropped);
+        RadianteClient.LOGGER.info("{}", DevBenchExport.formatBenchLine(label, phase, snapshot));
+    }
+
+    private static void exportBenchCsv(String label, int count, long dropped) {
+        String benchDir = System.getenv(DevBenchExport.ENV_BENCH_DIR);
+        var result = DevBenchExport.exportCsv(benchDir, label, FRAME_NS, LEVEL_NS, count, dropped, FRAME_NS.length);
+        switch (result.status()) {
+            case SKIPPED_DISABLED -> {
+            }
+            case WROTE -> RadianteClient.LOGGER.info("[dev] bench {} csv {}",
+                DevBenchExport.displayLabel(label), result.message());
+            case SKIPPED_EMPTY -> RadianteClient.LOGGER.warn("[dev] bench {} csv skipped: {}",
+                DevBenchExport.displayLabel(label), result.message());
+            case SKIPPED_INVALID_LABEL, FAILED_EXISTS, FAILED_PATH, FAILED_IO -> RadianteClient.LOGGER.error(
+                "[dev] bench {} csv failed: {}", DevBenchExport.displayLabel(label), result.message());
         }
     }
 
@@ -188,12 +303,16 @@ public final class DevAutomation {
         if (!active) {
             return;
         }
-        if (recordedFrames >= 0 && recordedFrames < FRAME_NS.length) {
+        if (recordedFrames >= 0) {
             long now = System.nanoTime();
             if (lastFrameNs != 0L) {
-                FRAME_NS[recordedFrames] = now - lastFrameNs;
-                LEVEL_NS[recordedFrames] = now - levelStartNs;
-                recordedFrames++;
+                if (recordedFrames < FRAME_NS.length) {
+                    FRAME_NS[recordedFrames] = now - lastFrameNs;
+                    LEVEL_NS[recordedFrames] = levelStartNs != 0L ? now - levelStartNs : -1L;
+                    recordedFrames++;
+                } else {
+                    droppedFrames++;
+                }
             }
             lastFrameNs = now;
         }
@@ -841,15 +960,49 @@ public final class DevAutomation {
             // frames=start:<label> ... frames=stop: every traced frame's time in between, logged as the average
             // frame rate, the 1% low (the frame rate of the slowest hundredth of the frames), the 99th percentile and
             // worst frame time, the frames over twice the median (hitches), and the median time of the level's render
-            // on the render thread, with the GPU's own times.
+            // on the render thread, with the GPU's own times. When RADIANTE_BENCH_DIR is set, also exports raw
+            // frame,frame_ns,level_ns rows to <dir>/<label>.csv after stopping.
             String arg = action.substring(7);
             if (arg.startsWith("start")) {
-                recordingLabel = arg.length() > 6 ? arg.substring(6) : "";
+                if (recordedFrames >= 0) {
+                    RadianteClient.LOGGER.warn("[dev] frames {}: restarting over active recording '{}' ({} frames)",
+                        DevBenchExport.displayLabel(arg.startsWith("start:") ? arg.substring(6) : ""),
+                        DevBenchExport.displayLabel(recordingLabel), recordedFrames);
+                }
+                recordingLabel = arg.startsWith("start:") ? arg.substring(6) : "";
                 lastFrameNs = 0L;
+                levelStartNs = 0L;
+                droppedFrames = 0L;
                 recordedFrames = 0;
+                if (DevBenchExport.isBenchDirEnabled(System.getenv(DevBenchExport.ENV_BENCH_DIR))
+                    && !DevBenchExport.isValidLabel(recordingLabel)) {
+                    RadianteClient.LOGGER.warn(
+                        "[dev] bench {} csv will be skipped on stop: invalid label (must match ^[A-Za-z0-9_-]+$)",
+                        DevBenchExport.displayLabel(recordingLabel));
+                }
+                logBenchState(minecraft, recordingLabel, "start", 0, 0L);
             } else {
-                logFrameTimes(minecraft);
+                int count = recordedFrames;
+                long dropped = droppedFrames;
+                String label = recordingLabel;
+                // Stop recording before summarizing, logging the stop marker, or writing the optional CSV.
                 recordedFrames = -1;
+                lastFrameNs = 0L;
+                levelStartNs = 0L;
+                droppedFrames = 0L;
+                if (count < 0) {
+                    RadianteClient.LOGGER.warn("[dev] frames {}: stop ignored (not recording)",
+                        DevBenchExport.displayLabel(label));
+                    return;
+                }
+                if (dropped > 0L) {
+                    RadianteClient.LOGGER.warn(
+                        "[dev] bench {} truncated: captured {} frames, dropped {} frames (capacity {})",
+                        DevBenchExport.displayLabel(label), count, dropped, FRAME_NS.length);
+                }
+                logFrameTimes(minecraft, label, count);
+                logBenchState(minecraft, label, "stop", count, dropped);
+                exportBenchCsv(label, count, dropped);
             }
         } else if (action.startsWith("rainmv=")) {
             com.g2806.radiante.client.render.EntityWeather.rainMotion = Boolean.parseBoolean(action.substring(7));

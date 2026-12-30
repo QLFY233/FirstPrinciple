@@ -6,7 +6,7 @@
 
 - **Windows 本机（运行与验证）**：只需 RTX 显卡驱动 / Vulkan 运行时、PowerShell、编辑工具、以及游戏集成时的独立 Fabric 26.4.1 实例（含 Java 25 运行时与 Fabric API）。**禁止默认在本机安装 Visual Studio / CMake / Vulkan SDK / Python / WSL 等重型编译环境**。
 - **GitHub Actions（编译、打包、CPU 测试）**：托管 `windows-2025` runner 负责 CMake Release 原生编译、`native_tests`（CTest）、`:common:test`、`:fabric:build` 与 JAR 内 `prismrt.dll` 校验。
-- **安全红线**：不公开代码、不上传私人存档/贴图、不改 `mod_version`、不创建 Release、不向上游推送、不覆盖玩家实例。
+- **安全红线**：仅按 [AGENTS.md](../../../AGENTS.md) 的长期授权推送开发代码并手动触发构建。不改变仓库可见性、不上传私人存档/贴图/截图/原始日志、不改 `mod_version`、不创建 Release、不向上游推送、不覆盖玩家实例。
 
 ## 2. 仓库与工作流隔离
 

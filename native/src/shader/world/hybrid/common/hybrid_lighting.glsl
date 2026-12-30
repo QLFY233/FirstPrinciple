@@ -6,6 +6,9 @@
 
 const uint HYBRID_SUN_SHADOW_OFF = 0u;
 const uint HYBRID_SUN_SHADOW_RAY_QUERY = 1u;
+const uint HYBRID_SUN_SHADOW_SIMPLE = 2u;
+
+const uint HYBRID_LIGHTING_FLAG_TRANSPARENT_SUN_SHADOWS = 1u << 0u;
 
 const uint HYBRID_DEBUG_OFF = 0u;
 const uint HYBRID_DEBUG_ALBEDO = 1u;
@@ -84,7 +87,8 @@ vec3 hybridShadeSurface(vec3 albedo,
                         float sunBrightness,
                         float moonBrightness,
                         float emissionBrightness,
-                        float skyLight) {
+                        float skyLight,
+                        float caveAmbientScale) {
     float rain = clamp(rainGradient, 0.0, 1.0);
     float rainAtten = 1.0 - 0.65 * rain;
     float sunScale = (sunBrightness > 0.0) ? sunBrightness : 1.0;
@@ -120,7 +124,7 @@ vec3 hybridShadeSurface(vec3 albedo,
             skyFill = mix(skyFill, skyBaseColor * mix(0.08, 0.42, dayFactor), 0.25);
         }
         vec3 openSkyAmbient = mix(groundFill, skyFill, N.y * 0.5 + 0.5);
-        vec3 sealedCaveFloor = vec3(0.0025, 0.0028, 0.0038);
+        vec3 sealedCaveFloor = vec3(0.0025, 0.0028, 0.0038) * clamp(caveAmbientScale, 0.0, 10.0);
         ambient = albedo * mix(sealedCaveFloor, openSkyAmbient, skyFactor);
     } else if (skyType == 0u) {
         // Nether hemisphere ambient.
@@ -152,9 +156,26 @@ vec3 hybridShadeSurface(vec3 albedo,
                         float rainGradient,
                         float sunBrightness,
                         float moonBrightness,
+                        float emissionBrightness,
+                        float skyLight) {
+    return hybridShadeSurface(albedo, N, emission, sunDir, sunVisibility, skyBaseColor, horizonColor, skyType,
+                              rainGradient, sunBrightness, moonBrightness, emissionBrightness, skyLight, 1.0);
+}
+
+vec3 hybridShadeSurface(vec3 albedo,
+                        vec3 N,
+                        float emission,
+                        vec3 sunDir,
+                        vec3 sunVisibility,
+                        vec3 skyBaseColor,
+                        vec4 horizonColor,
+                        uint skyType,
+                        float rainGradient,
+                        float sunBrightness,
+                        float moonBrightness,
                         float emissionBrightness) {
     return hybridShadeSurface(albedo, N, emission, sunDir, sunVisibility, skyBaseColor, horizonColor, skyType,
-                              rainGradient, sunBrightness, moonBrightness, emissionBrightness, 1.0);
+                              rainGradient, sunBrightness, moonBrightness, emissionBrightness, 1.0, 1.0);
 }
 
 vec3 hybridShadeSurface(vec3 albedo,

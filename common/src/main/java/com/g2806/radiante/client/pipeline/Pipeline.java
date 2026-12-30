@@ -116,6 +116,19 @@ public class Pipeline {
     public static final String RAY_TRACING_MODULE_NAME = "render_pipeline.module.ray_tracing.name";
     public static final String HYBRID_MODULE_NAME = "render_pipeline.module.hybrid.name";
     public static final String HYBRID_USE_JITTER_ATTR = "render_pipeline.module.hybrid.attribute.use_jitter";
+    public static final String HYBRID_SUN_SHADOW_MODE_ATTR =
+        "render_pipeline.module.hybrid.attribute.sun_shadow_mode";
+    public static final String HYBRID_TRANSPARENT_SUN_SHADOWS_ATTR =
+        "render_pipeline.module.hybrid.attribute.transparent_sun_shadows";
+    public static final String HYBRID_CAVE_AMBIENT_BRIGHTNESS_ATTR =
+        "render_pipeline.module.hybrid.attribute.cave_ambient_brightness";
+    public static final String HYBRID_WATER_EFFECT_STRENGTH_ATTR =
+        "render_pipeline.module.hybrid.attribute.water_effect_strength";
+    public static final String HYBRID_SUN_SHADOW_RAY_QUERY = "ray_query";
+    public static final String HYBRID_SUN_SHADOW_SIMPLE = "simple";
+    public static final String HYBRID_SUN_SHADOW_OFF = "off";
+    public static final List<String> HYBRID_SUN_SHADOW_MODES = List.of(
+        HYBRID_SUN_SHADOW_RAY_QUERY, HYBRID_SUN_SHADOW_SIMPLE, HYBRID_SUN_SHADOW_OFF);
     static final String RAY_TRACING_SHADER_PACK_PATH_ATTRIBUTE = "render_pipeline.module.ray_tracing.attribute.shader_pack_path";
     static final String BUILT_IN_SHADER_PACK_PATH = "shaders/world/ray_tracing/radiante-pt.zip";
     static final String SHADER_PACK_CONFIG_FILE = "configs.json";

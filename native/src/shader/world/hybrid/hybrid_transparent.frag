@@ -26,7 +26,7 @@ layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
     uint flags;
     uint overlayTextureID;
     uint skyType;
-    uint pad0;
+    float waterEffectStrength;
     uint pad1;
     uint pad2;
     vec4 wrappedCameraPos;
@@ -134,11 +134,12 @@ void main() {
         }
 
         bool isHorizontal = abs(geoN.y) > 0.75;
+        float waterFx = clamp(frameUBO.waterEffectStrength, 0.0, 2.0);
         vec3 waveN = geoN;
         vec2 waveSlope = vec2(0.0);
-        if (isHorizontal) {
+        if (isHorizontal && waterFx > 1e-3) {
             FftWaterSample ws = sampleFftWater(inWrappedPos.xz, worldUBO.gameTime);
-            waveSlope = ws.slope * 0.35;
+            waveSlope = ws.slope * (0.35 * waterFx);
             waveN = normalize(vec3(-waveSlope.x, (geoN.y >= 0.0) ? 1.0 : -1.0, -waveSlope.y));
         }
 
@@ -197,7 +198,7 @@ void main() {
             // Subtle depth-scaled, border-faded screen-space wave refraction.
             vec2 uv = gl_FragCoord.xy / max(frameUBO.jitterAndScreen.zw, vec2(1.0));
             vec2 edgeFade = smoothstep(vec2(0.0), vec2(0.06), uv) * smoothstep(vec2(0.0), vec2(0.06), vec2(1.0) - uv);
-            vec2 refrOffset = isHorizontal
+            vec2 refrOffset = (isHorizontal && waterFx > 1e-3)
                                   ? (waveSlope * (0.012 * clamp(dRay * 0.35, 0.0, 1.0) * edgeFade.x * edgeFade.y))
                                   : vec2(0.0);
 
@@ -222,7 +223,7 @@ void main() {
                 float F = 0.02 + 0.98 * pow(1.0 - min(cosI, cosT), 5.0);
                 vec2 uv = gl_FragCoord.xy / max(frameUBO.jitterAndScreen.zw, vec2(1.0));
                 vec2 edgeFade = smoothstep(vec2(0.0), vec2(0.06), uv) * smoothstep(vec2(0.0), vec2(0.06), vec2(1.0) - uv);
-                vec2 refrOffset = isHorizontal ? (waveSlope * (0.015 * edgeFade.x * edgeFade.y)) : vec2(0.0);
+                vec2 refrOffset = (isHorizontal && waterFx > 1e-3) ? (waveSlope * (0.015 * edgeFade.x * edgeFade.y)) : vec2(0.0);
                 outModulate = vec4(vec3(1.0 - F), surfaceLinearDepth);
                 outAccum = vec4(hybridSanitizeRadiance(tirColor * F), 2.0);
                 outRefract = refrOffset;

@@ -32,7 +32,7 @@ layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
     uint flags;                  // bit0 = hasPrevCamera
     uint overlayTextureID;       // WorldUBO.overlayTextureID (mob hurt/creeper overlay)
     uint skyType;                // 0 = Nether, 1 = Overworld, 2 = End
-    uint pad0;
+    float waterEffectStrength;
     uint pad1;
     uint pad2;
     vec4 wrappedCameraPos;       // xyz = floorMod(cameraPos, 4096), w = 0

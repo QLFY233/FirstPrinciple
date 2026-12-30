@@ -12,8 +12,10 @@
 #include "prism/util/logging.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -26,7 +28,34 @@ constexpr std::string_view kFalse = "render_pipeline.false";
 
 constexpr std::string_view kUseJitterAttribute = "render_pipeline.module.hybrid.attribute.use_jitter";
 constexpr std::string_view kSunShadowModeAttribute = "render_pipeline.module.hybrid.attribute.sun_shadow_mode";
+constexpr std::string_view kTransparentSunShadowsAttribute =
+    "render_pipeline.module.hybrid.attribute.transparent_sun_shadows";
+constexpr std::string_view kCaveAmbientBrightnessAttribute =
+    "render_pipeline.module.hybrid.attribute.cave_ambient_brightness";
+constexpr std::string_view kWaterEffectStrengthAttribute =
+    "render_pipeline.module.hybrid.attribute.water_effect_strength";
 constexpr std::string_view kDebugViewAttribute = "render_pipeline.module.hybrid.attribute.debug_view";
+
+constexpr float kMinCaveAmbientBrightness = 0.0f;
+constexpr float kMaxCaveAmbientBrightness = 10.0f;
+constexpr float kMinWaterEffectStrength = 0.0f;
+constexpr float kMaxWaterEffectStrength = 2.0f;
+
+constexpr uint32_t kLightingFlagTransparentSunShadows = 1u << 0u;
+
+bool parseClampedFloat(std::string_view text, float minVal, float maxVal, float &out) noexcept {
+    if (text.empty()) return false;
+    std::string tmp(text);
+    char *end = nullptr;
+    const float parsed = std::strtof(tmp.c_str(), &end);
+    if (end == tmp.c_str() || !std::isfinite(parsed)) return false;
+    while (end != tmp.c_str() + tmp.size() && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (end != tmp.c_str() + tmp.size()) return false;
+    out = std::clamp(parsed, minVal, maxVal);
+    return true;
+}
 
 constexpr uint32_t kMaxBindlessTextures = 4096u;
 constexpr float kDefaultSunShadowBias = 0.03f;
@@ -73,7 +102,7 @@ struct HybridFrameUniforms {
     uint32_t flags;
     uint32_t overlayTextureID;
     uint32_t skyType;
-    uint32_t pad0;
+    float waterEffectStrength;
     uint32_t pad1;
     uint32_t pad2;
     glm::vec4 wrappedCameraPos; // xyz = wrapped into [0, 4096) in double on CPU, w = 0
@@ -109,9 +138,10 @@ struct HybridLightingUniforms {
     uint32_t hasTlas;
     uint32_t hasPrevCamera;
     uint32_t hasGeometryTables;
-    uint32_t pad1;
+    uint32_t lightingFlags;
+    glm::vec4 styleParams; // x = caveAmbientBrightness, y = waterEffectStrength, z/w = reserved
 };
-static_assert(sizeof(HybridLightingUniforms) == 320, "HybridLightingUniforms must match hybrid_lighting.comp");
+static_assert(sizeof(HybridLightingUniforms) == 336, "HybridLightingUniforms must match hybrid_lighting.comp");
 
 glm::vec4 transformRow(const VkTransformMatrixKHR &t, int row) noexcept {
     return glm::vec4(t.matrix[row][0], t.matrix[row][1], t.matrix[row][2], t.matrix[row][3]);
@@ -375,6 +405,9 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
 
     bool useJitter = true;
     hybrid_core::HybridSunShadowMode sunShadowMode = hybrid_core::HybridSunShadowMode::RayQuery;
+    bool transparentSunShadows = true;
+    float caveAmbientBrightness = 1.0f;
+    float waterEffectStrength = 1.0f;
     hybrid_core::HybridDebugView debugView = hybrid_core::HybridDebugView::Off;
 
     if (const std::string *v = valueOf(kUseJitterAttribute)) {
@@ -383,12 +416,24 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     if (const std::string *v = valueOf(kSunShadowModeAttribute)) {
         hybrid_core::parseHybridSunShadowMode(*v, sunShadowMode);
     }
+    if (const std::string *v = valueOf(kTransparentSunShadowsAttribute)) {
+        transparentSunShadows = (*v == kTrue);
+    }
+    if (const std::string *v = valueOf(kCaveAmbientBrightnessAttribute)) {
+        parseClampedFloat(*v, kMinCaveAmbientBrightness, kMaxCaveAmbientBrightness, caveAmbientBrightness);
+    }
+    if (const std::string *v = valueOf(kWaterEffectStrengthAttribute)) {
+        parseClampedFloat(*v, kMinWaterEffectStrength, kMaxWaterEffectStrength, waterEffectStrength);
+    }
     if (const std::string *v = valueOf(kDebugViewAttribute)) {
         hybrid_core::parseHybridDebugView(*v, debugView);
     }
 
     useJitter_.store(useJitter, std::memory_order_relaxed);
     sunShadowMode_.store(static_cast<uint32_t>(sunShadowMode), std::memory_order_relaxed);
+    transparentSunShadows_.store(transparentSunShadows, std::memory_order_relaxed);
+    caveAmbientBrightness_.store(caveAmbientBrightness, std::memory_order_relaxed);
+    waterEffectStrength_.store(waterEffectStrength, std::memory_order_relaxed);
     debugView_.store(static_cast<uint32_t>(debugView), std::memory_order_relaxed);
 
     if (auto buffers = Renderer::instance().buffers(); buffers != nullptr) {
@@ -410,6 +455,23 @@ bool HybridModule::setRuntimeAttribute(const std::string &key, const std::string
         hybrid_core::HybridSunShadowMode parsed = hybrid_core::HybridSunShadowMode::RayQuery;
         if (!hybrid_core::parseHybridSunShadowMode(value, parsed)) return false;
         sunShadowMode_.store(static_cast<uint32_t>(parsed), std::memory_order_relaxed);
+        return true;
+    }
+    if (key == kTransparentSunShadowsAttribute) {
+        if (value != kTrue && value != kFalse) return false;
+        transparentSunShadows_.store(value == kTrue, std::memory_order_relaxed);
+        return true;
+    }
+    if (key == kCaveAmbientBrightnessAttribute) {
+        float parsed = 1.0f;
+        if (!parseClampedFloat(value, kMinCaveAmbientBrightness, kMaxCaveAmbientBrightness, parsed)) return false;
+        caveAmbientBrightness_.store(parsed, std::memory_order_relaxed);
+        return true;
+    }
+    if (key == kWaterEffectStrengthAttribute) {
+        float parsed = 1.0f;
+        if (!parseClampedFloat(value, kMinWaterEffectStrength, kMaxWaterEffectStrength, parsed)) return false;
+        waterEffectStrength_.store(parsed, std::memory_order_relaxed);
         return true;
     }
     if (key == kDebugViewAttribute) {
@@ -459,6 +521,10 @@ void HybridModule::build() {
                     << (useJitter_.load(std::memory_order_relaxed) ? "on" : "off") << ", sun_shadow="
                     << hybrid_core::hybridSunShadowModeName(
                            static_cast<hybrid_core::HybridSunShadowMode>(sunShadowMode_.load(std::memory_order_relaxed)))
+                    << ", transparent_sun_shadows="
+                    << (transparentSunShadows_.load(std::memory_order_relaxed) ? "on" : "off")
+                    << ", cave_ambient=" << caveAmbientBrightness_.load(std::memory_order_relaxed)
+                    << ", water_effects=" << waterEffectStrength_.load(std::memory_order_relaxed)
                     << ", debug_view="
                     << hybrid_core::hybridDebugViewName(
                            static_cast<hybrid_core::HybridDebugView>(debugView_.load(std::memory_order_relaxed)))
@@ -998,6 +1064,14 @@ void HybridModule::render(HybridModuleContext &context) {
                                     std::abs(worldUbo.windStrength - prevWindStrength_) > 0.25f ||
                                     glm::length(cameraDelta) > 16.0f;
 
+    const bool transparentSunShadows = transparentSunShadows_.load(std::memory_order_relaxed);
+    const float caveAmbientBrightness =
+        std::clamp(caveAmbientBrightness_.load(std::memory_order_relaxed), kMinCaveAmbientBrightness,
+                   kMaxCaveAmbientBrightness);
+    const float waterEffectStrength =
+        std::clamp(waterEffectStrength_.load(std::memory_order_relaxed), kMinWaterEffectStrength,
+                   kMaxWaterEffectStrength);
+
     HybridFrameUniforms frameUniforms{};
     frameUniforms.rasterViewProj = rasterViewProj;
     frameUniforms.rasterView = rasterView;
@@ -1014,6 +1088,7 @@ void HybridModule::render(HybridModuleContext &context) {
     frameUniforms.flags = hasPrevCamera_ ? 1u : 0u;
     frameUniforms.overlayTextureID = worldUbo.overlayTextureID;
     frameUniforms.skyType = worldUbo.skyType;
+    frameUniforms.waterEffectStrength = waterEffectStrength;
     frameUniforms.wrappedCameraPos =
         glm::vec4(wrapWindCoord(cameraPos.x), static_cast<float>(cameraPos.y), wrapWindCoord(cameraPos.z), 0.0f);
     frameUniforms.currWind = glm::vec4(worldUbo.windTime, worldUbo.windStrength, worldUbo.windWeather, 0.0f);
@@ -1053,6 +1128,8 @@ void HybridModule::render(HybridModuleContext &context) {
     lightingUniforms.hasTlas = hasTlas ? 1u : 0u;
     lightingUniforms.hasPrevCamera = hasPrevCamera_ ? 1u : 0u;
     lightingUniforms.hasGeometryTables = hasGeometryTables ? 1u : 0u;
+    lightingUniforms.lightingFlags = transparentSunShadows ? kLightingFlagTransparentSunShadows : 0u;
+    lightingUniforms.styleParams = glm::vec4(caveAmbientBrightness, waterEffectStrength, 0.0f, 0.0f);
     frame.lightingUbo->uploadToBuffer(&lightingUniforms);
 
     // 2b. Gather world entities, block entities, dropped items, sign text, and first-person hands into the draw SSBO.

@@ -53,6 +53,8 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
     int pendingGeneratedFrames = Options.frameGeneration ? Options.generatedFrames : 0;
     int pendingFrameGenerationBackend = Options.frameGenerationBackend;
     String pendingCloudMode;
+    String pendingHybridSunShadowMode;
+    Boolean pendingHybridTransparentSunShadows;
     int pendingChunkThreads = Options.chunkBuildingThreads;
     int pendingChunkBatchSize = Options.chunkBuildingBatchSize;
     int pendingChunkTotalBatches = Options.chunkBuildingTotalBatches;
@@ -196,6 +198,8 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         this.pendingBlockEmissions = previous.pendingBlockEmissions;
         this.pendingGeneratedFrames = previous.pendingGeneratedFrames;
         this.pendingCloudMode = previous.pendingCloudMode;
+        this.pendingHybridSunShadowMode = previous.pendingHybridSunShadowMode;
+        this.pendingHybridTransparentSunShadows = previous.pendingHybridTransparentSunShadows;
         this.pendingChunkThreads = previous.pendingChunkThreads;
         this.pendingChunkBatchSize = previous.pendingChunkBatchSize;
         this.pendingChunkTotalBatches = previous.pendingChunkTotalBatches;
@@ -290,6 +294,17 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
     /** Whether Radiante Hybrid draws as things are chosen here. */
     boolean hybrid() {
         return !RadianteRenderer.isPhone() && hybridPicked() && Pipeline.hybridAvailable();
+    }
+
+    /** Current Hybrid sun shadow mode (staged or stored), defaulting to full Ray Query. */
+    String hybridSunShadowModeValue() {
+        if (this.pendingHybridSunShadowMode != null) {
+            return this.pendingHybridSunShadowMode;
+        }
+        String stored = PipelineSettings.getModuleValue(Pipeline.HYBRID_MODULE_NAME,
+            Pipeline.HYBRID_SUN_SHADOW_MODE_ATTR);
+        return stored != null && Pipeline.HYBRID_SUN_SHADOW_MODES.contains(stored)
+            ? stored : Pipeline.HYBRID_SUN_SHADOW_RAY_QUERY;
     }
 
     /** Whether a setting of the shader pack does something with the renderer chosen here. */
@@ -672,6 +687,8 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         this.pendingRayReconstruction = rayReconstructionByDefault();
         this.pendingGeneratedFrames = 0;
         this.pendingCloudMode = PipelineSettings.supportsClouds() ? PipelineSettings.CLOUD_MODES.get(1) : null;
+        this.pendingHybridSunShadowMode = Pipeline.HYBRID_SUN_SHADOW_RAY_QUERY;
+        this.pendingHybridTransparentSunShadows = Boolean.TRUE;
         this.pendingChunkAuto = true;
         syncChunkAuto();
         this.pendingCollectEmission = true;
@@ -933,6 +950,15 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         }
         if (this.pendingUpscalerMode != null && upscalerModes() != null) {
             changed |= PipelineSettings.setModuleValue(upscalerModule(), upscalerAttribute(), this.pendingUpscalerMode);
+        }
+        if (this.pendingHybridSunShadowMode != null) {
+            changed |= PipelineSettings.setModuleValue(Pipeline.HYBRID_MODULE_NAME,
+                Pipeline.HYBRID_SUN_SHADOW_MODE_ATTR, this.pendingHybridSunShadowMode);
+        }
+        if (this.pendingHybridTransparentSunShadows != null) {
+            changed |= PipelineSettings.setModuleValue(Pipeline.HYBRID_MODULE_NAME,
+                Pipeline.HYBRID_TRANSPARENT_SUN_SHADOWS_ATTR,
+                this.pendingHybridTransparentSunShadows ? "render_pipeline.true" : "render_pipeline.false");
         }
         if (this.pendingDebugView != null) {
             changed |= Pipeline.setDebugView(this.pendingDebugView);

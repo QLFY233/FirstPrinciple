@@ -13,6 +13,7 @@ namespace hybrid_core {
 enum class HybridSunShadowMode : uint32_t {
     Off = 0u,
     RayQuery = 1u,
+    Simple = 2u,
 };
 
 // Runtime debug visualizations for Radiante Hybrid lighting (matches hybrid.yaml / hybrid_lighting.glsl).
@@ -31,6 +32,10 @@ inline bool parseHybridSunShadowMode(std::string_view text, HybridSunShadowMode 
         out = HybridSunShadowMode::RayQuery;
         return true;
     }
+    if (text == "simple") {
+        out = HybridSunShadowMode::Simple;
+        return true;
+    }
     if (text == "off") {
         out = HybridSunShadowMode::Off;
         return true;
@@ -42,6 +47,7 @@ inline std::string_view hybridSunShadowModeName(HybridSunShadowMode mode) noexce
     switch (mode) {
         case HybridSunShadowMode::Off: return "off";
         case HybridSunShadowMode::RayQuery: return "ray_query";
+        case HybridSunShadowMode::Simple: return "simple";
     }
     return "ray_query";
 }

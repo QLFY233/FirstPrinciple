@@ -355,6 +355,9 @@ abstract class SettingsRows extends SettingsUpscalerRows {
         }
         group("tracing");
         addRows(tracerOption());
+        if (hybrid() && Pipeline.getHybridModule() != null) {
+            addRows(hybridSunShadowModeOption(), hybridTransparentSunShadowsOption());
+        }
         if (flux()) {
             addAdvanced(fluxToggle(RtAttributes.FLUX_FULL_LIGHT_ATTRIBUTE, "options.radiante.flux_full_light"),
                 tunable(Tunable.FLUX_GATHER_RAYS, true), tunable(Tunable.FLUX_CACHE_UPDATES, true),
@@ -462,6 +465,10 @@ abstract class SettingsRows extends SettingsUpscalerRows {
                 value -> stage("nightBrightness", value)),
             brightnessSlider("options.radiante.emission_brightness", staged("emissionBrightness", Options.emissionBrightness),
                 value -> stage("emissionBrightness", value)));
+        if (hybrid() && Pipeline.getHybridModule() != null) {
+            group("hybrid_style");
+            addRows(tunable(Tunable.HYBRID_CAVE_AMBIENT, false));
+        }
         group("light_sources");
         addAdvanced(
             OptionInstance.createBoolean("options.radiante.block_light_sampling",
@@ -613,9 +620,49 @@ abstract class SettingsRows extends SettingsUpscalerRows {
     /** The Water group of Sky & Water: how the water itself looks. */
     private void addWaterOptions() {
         group("water");
+        if (hybrid() && Pipeline.getHybridModule() != null) {
+            addRows(tunable(Tunable.HYBRID_WATER_EFFECTS, false));
+        }
         addRows(tunable(Tunable.WATER_WAVES, false));
         addAdvanced(tunable(Tunable.WATER_DENSITY, false), tunable(Tunable.WATER_GOD_RAYS, false),
             tunable(Tunable.WATER_TEXTURE, false), tunable(Tunable.WATER_CLEAR_TEAL, false));
+    }
+
+    /** Hybrid sun shadow quality mode: full Ray Query, opaque-only simplified, or off. */
+    private OptionInstance<String> hybridSunShadowModeOption() {
+        String stored = PipelineSettings.getModuleValue(Pipeline.HYBRID_MODULE_NAME,
+            Pipeline.HYBRID_SUN_SHADOW_MODE_ATTR);
+        if (stored == null) {
+            return null;
+        }
+        if (this.pendingHybridSunShadowMode == null) {
+            this.pendingHybridSunShadowMode = Pipeline.HYBRID_SUN_SHADOW_MODES.contains(stored)
+                ? stored : Pipeline.HYBRID_SUN_SHADOW_RAY_QUERY;
+        }
+        return new OptionInstance<>("options.radiante.hybrid_sun_shadow_mode",
+            tooltip("options.radiante.hybrid_sun_shadow_mode"),
+            (caption, value) -> Component.translatable("options.radiante.hybrid_sun_shadow_mode." + value),
+            new OptionInstance.Enum<>(Pipeline.HYBRID_SUN_SHADOW_MODES, Codec.STRING),
+            this.pendingHybridSunShadowMode, value -> {
+                this.pendingHybridSunShadowMode = value;
+                refreshQualityLater();
+            });
+    }
+
+    /** Hybrid colored transparent sun shadows (stained glass, ice/slime/honey, and water absorption). */
+    private OptionInstance<Boolean> hybridTransparentSunShadowsOption() {
+        String stored = PipelineSettings.getModuleValue(Pipeline.HYBRID_MODULE_NAME,
+            Pipeline.HYBRID_TRANSPARENT_SUN_SHADOWS_ATTR);
+        if (stored == null) {
+            return null;
+        }
+        if (this.pendingHybridTransparentSunShadows == null) {
+            this.pendingHybridTransparentSunShadows = "render_pipeline.true".equals(stored);
+        }
+        return OptionInstance.createBoolean("options.radiante.hybrid_transparent_sun_shadows",
+            tooltip("options.radiante.hybrid_transparent_sun_shadows"),
+            this.pendingHybridTransparentSunShadows,
+            value -> this.pendingHybridTransparentSunShadows = value);
     }
 
     /** Glass without the frame of each block. */

@@ -138,6 +138,9 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
 
     std::atomic<bool> useJitter_{true};
     std::atomic<uint32_t> sunShadowMode_{static_cast<uint32_t>(hybrid_core::HybridSunShadowMode::RayQuery)};
+    std::atomic<bool> transparentSunShadows_{true};
+    std::atomic<float> caveAmbientBrightness_{1.0f};
+    std::atomic<float> waterEffectStrength_{1.0f};
     std::atomic<uint32_t> debugView_{static_cast<uint32_t>(hybrid_core::HybridDebugView::Off)};
 
     glm::mat4 prevRasterViewProj_{1.0f};

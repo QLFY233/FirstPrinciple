@@ -192,7 +192,7 @@ public class RadianteOptionsScreen extends SettingsRows {
      */
     private void readDefaults() {
         presetOption();
-        String of = this.pendingPreset + "|" + fluxPicked() + "|" + PipelineShaderPack.shaderPackPath();
+        String of = this.pendingPreset + "|" + rendererPicked() + "|" + PipelineShaderPack.shaderPackPath();
         if (of.equals(this.defaultsOf)) {
             return;
         }
@@ -203,8 +203,8 @@ public class RadianteOptionsScreen extends SettingsRows {
             fresh.buildPage();
             fresh.resetToDefaults();
             Presets preset = fresh.pendingPreset;
-            // The tracer chosen here stays as well, and Ray Reconstruction's default is that one's.
-            fresh.setTracer(fluxPicked());
+            // The renderer chosen here stays as well, and Ray Reconstruction's default is that one's.
+            fresh.setRenderer(rendererPicked());
             fresh.pendingPreset = this.pendingPreset;
             fresh.pendingUpscalerMode = fresh.upscalerModes() == null ? null : fresh.upscalerModes().get(0);
             fresh.pendingDebugView = Pipeline.DEBUG_VIEW_OFF;
@@ -527,6 +527,7 @@ public class RadianteOptionsScreen extends SettingsRows {
         java.util.Map.entry(O + "preset", List.of(T + "fsr_sharpness")),
         java.util.Map.entry(O + "tracer", List.of(O + "ray_bounces", O + "cache_deep_bounces",
             O + "transparent_checkerboard", O + "restir", O + "restir_gi")),
+        java.util.Map.entry(O + "hybrid_sun_shadow_mode", List.of(O + "hybrid_transparent_sun_shadows")),
         java.util.Map.entry(O + "ray_reconstruction", List.of(O + "flux_full_light")),
         java.util.Map.entry(O + "quality", List.of(O + "dlss_mode", O + "upscaler_mode", O + "block_light_sampling",
             O + "volumetric_fog", O + "cloud_mode", O + "ray_bounces", O + "parallax", O + "volumetric_fog_samples",
@@ -697,6 +698,9 @@ public class RadianteOptionsScreen extends SettingsRows {
                 : Component.translatable("options.radiante.blocked.bedrock_files");
             case "tracer" -> fluxPicked() && !fluxCanDraw()
                 ? Component.translatable("options.radiante.blocked.pack_without_flux") : null;
+            case "hybrid_transparent_sun_shadows" ->
+                Pipeline.HYBRID_SUN_SHADOW_RAY_QUERY.equals(hybridSunShadowModeValue()) ? null
+                    : needsValue(O + "hybrid_sun_shadow_mode", "options.radiante.hybrid_sun_shadow_mode.ray_query");
             case "flux_full_light" -> cleansWithRayReconstruction() ? overriddenBy(O + "ray_reconstruction") : null;
             case "cloud_height", "cloud_thickness" -> clouds == null
                 || clouds.equals(PipelineSettings.CLOUD_MODES.get(1)) ? null

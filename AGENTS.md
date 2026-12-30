@@ -15,13 +15,13 @@
 1. **先看现状**：读取 [docs/hybrid/STATUS.md](docs/hybrid/STATUS.md) 与 [docs/hybrid/upstream-lock.json](docs/hybrid/upstream-lock.json)，确认当前里程碑、最新通过 SHA、阻塞项和下一条任务。
 2. **按需读专题**：从 [docs/hybrid/README.md](docs/hybrid/README.md) 找到当前任务对应的 L2 专题文档，涉及模块/图像对接时同步查看 [docs/hybrid/interfaces.md](docs/hybrid/interfaces.md)（不要每次通读 `reference/` 下 90 KB 原文）。
 3. **改上游代码先看上游守则**：触碰 Radiante 原有 Java / C++ / Shader 文件时，同时遵守 [docs/hybrid/upstream/AGENTS.upstream.md](docs/hybrid/upstream/AGENTS.upstream.md)（特别是 JNI 头文件同步、`ModuleLayoutTest` / `PresetAssemblyTest` / `MixinTargetsTest` 与上游编码约定）。
-4. **单变量推进与验证**：按 `M0 → M1a → M1b → M1c → M2+` 顺序推进，每轮只验证一个假设；改动需编译时提交到私有 `origin` 的 `hybrid/dev` 并手动触发 `hybrid-windows.yml`，下载校验产物后再在本机运行测试。
+4. **单变量推进与验证**：按 `M0 → M1a → M1b → M1c → M2+` 顺序推进，每轮只验证一个假设。所有者于 2026-12-30 长期授权向已公开的 `origin`（`QLFY233/FirstPrinciple`）的 `hybrid/dev` 推送开发代码并手动触发 `hybrid-windows.yml`，无需逐轮确认。下载校验产物后再在本机运行测试。
 5. **收尾留痕**：将实验摘要写入 `docs/hybrid/experiments/`，更新 `docs/hybrid/STATUS.md`。每轮交付写明：改动文件清单、构建 Run ID / 本地证据、实测数据、已知问题与 `BLOCKED` 项、可回退 SHA 与下一条任务。
 
 ## 硬性边界
 
 - **禁止**默认在本机安装 Visual Studio / CMake / Vulkan SDK / Python / WSL 等大型编译工具链。
 - **禁止**自动公开仓库、创建 Release、修改上游 `mod_version`、向上游 `upstream` 推送、覆盖玩家个人游戏实例，或上传个人存档、第三方材质包与凭据。
-- **禁止**把上游 `build.yml` 的发布逻辑恢复进 `.github/workflows/`；推送或触发云构建前确认操作在已授权的私有开发仓库进行。
+- **禁止**把上游 `build.yml` 的发布逻辑恢复进 `.github/workflows/`。推送或触发云构建前核对上述授权仓库、分支与工作流，存档、截图、原始日志和凭据仅留本机。
 - **禁止**通过关闭测试、替换参考图、静默回退渲染路径、调亮曝光或降分辨率来让验收过关；无法执行的检查明确标记 `BLOCKED` 并说明缺什么。
 - **所有性能与帧率判断必须基于关闭 Frame Generation（FG）后的真实帧数据**；提交信息不加 `Co-Authored-By` 或任何 AI 署名行。

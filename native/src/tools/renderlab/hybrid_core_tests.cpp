@@ -780,6 +780,9 @@ void testFrameContractHelpers() {
         hybrid_core::HybridSunShadowMode mode = hybrid_core::HybridSunShadowMode::Off;
         CHECK(hybrid_core::parseHybridSunShadowMode("ray_query", mode) &&
               mode == hybrid_core::HybridSunShadowMode::RayQuery);
+        CHECK(hybrid_core::parseHybridSunShadowMode("simple", mode) &&
+              mode == hybrid_core::HybridSunShadowMode::Simple);
+        CHECK(hybrid_core::hybridSunShadowModeName(hybrid_core::HybridSunShadowMode::Simple) == "simple");
         CHECK(hybrid_core::parseHybridSunShadowMode("off", mode) && mode == hybrid_core::HybridSunShadowMode::Off);
         CHECK(!hybrid_core::parseHybridSunShadowMode("RAY_QUERY", mode));
         CHECK(!hybrid_core::parseHybridSunShadowMode("shadows", mode));

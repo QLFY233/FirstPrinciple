@@ -3,6 +3,7 @@ package com.g2806.radiante.client.pipeline;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.g2806.radiante.client.RadianteClient;
@@ -537,5 +538,62 @@ class PresetAssemblyTest {
         assertEquals(Pipeline.PATH_TRACER, Pipeline.activeRenderer());
         assertEquals("hybrid_module_unavailable", Pipeline.fallbackReason());
         assertTrue(has(Pipeline.RAY_TRACING_MODULE_NAME) && has(Pipeline.NRD_MODULE_NAME));
+    }
+
+    @Test
+    void hybridQualityAndStyleAttributesAreRuntimeWithHighestQualityDefaults() {
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_NRD_FSR.key);
+        Module hybridModule = Pipeline.getHybridModule();
+        assertNotNull(hybridModule);
+
+        Map<String, AttributeConfig> byName = new HashMap<>();
+        for (AttributeConfig config : hybridModule.attributeConfigs) {
+            byName.put(config.name, config);
+        }
+
+        AttributeConfig sunShadow = byName.get(Pipeline.HYBRID_SUN_SHADOW_MODE_ATTR);
+        assertNotNull(sunShadow);
+        assertEquals("enum:ray_query-simple-off", sunShadow.type);
+        assertEquals("ray_query", sunShadow.value);
+        assertTrue(sunShadow.runtime);
+
+        AttributeConfig transparentShadows = byName.get(Pipeline.HYBRID_TRANSPARENT_SUN_SHADOWS_ATTR);
+        assertNotNull(transparentShadows);
+        assertEquals("bool", transparentShadows.type);
+        assertEquals("render_pipeline.true", transparentShadows.value);
+        assertTrue(transparentShadows.runtime);
+
+        AttributeConfig caveAmbient = byName.get(Pipeline.HYBRID_CAVE_AMBIENT_BRIGHTNESS_ATTR);
+        assertNotNull(caveAmbient);
+        assertEquals("float_range:0.0-10.0", caveAmbient.type);
+        assertEquals("1.0", caveAmbient.value);
+        assertTrue(caveAmbient.runtime);
+
+        AttributeConfig waterEffects = byName.get(Pipeline.HYBRID_WATER_EFFECT_STRENGTH_ATTR);
+        assertNotNull(waterEffects);
+        assertEquals("float_range:0.0-2.0", waterEffects.type);
+        assertEquals("1.0", waterEffects.value);
+        assertTrue(waterEffects.runtime);
+
+        // Changing runtime attributes queues live updates without triggering structural rebuilds.
+        Pipeline.INSTANCE.pendingRuntimeChanges.clear();
+        Pipeline.INSTANCE.structuralChange = false;
+        assertTrue(PipelineSettings.setModuleValue(
+            Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_SUN_SHADOW_MODE_ATTR, Pipeline.HYBRID_SUN_SHADOW_SIMPLE));
+        assertTrue(PipelineSettings.setModuleValue(
+            Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_TRANSPARENT_SUN_SHADOWS_ATTR, "render_pipeline.false"));
+        assertTrue(PipelineSettings.setModuleValue(
+            Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_CAVE_AMBIENT_BRIGHTNESS_ATTR, "3.0"));
+        assertTrue(PipelineSettings.setModuleValue(
+            Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_WATER_EFFECT_STRENGTH_ATTR, "0.0"));
+        assertFalse(Pipeline.INSTANCE.structuralChange);
+        assertEquals(4, Pipeline.INSTANCE.pendingRuntimeChanges.size());
+
+        // Switching back to PT and Flux leaves their modules intact with no Hybrid attributes leaking.
+        Pipeline.switchRenderer(Pipeline.PATH_TRACER, Presets.RT_NRD_FSR.key);
+        assertNull(Pipeline.getHybridModule());
+        assertNotNull(Pipeline.getRayTracingModule());
+        assertEquals(Pipeline.PATH_TRACER, PipelineSettings.getModuleValue(
+            Pipeline.RAY_TRACING_MODULE_NAME, RtAttributes.TRACER_ATTRIBUTE));
     }
 }

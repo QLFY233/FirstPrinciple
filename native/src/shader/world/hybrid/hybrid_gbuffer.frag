@@ -80,9 +80,20 @@ void main() {
         alpha *= inColor.a;
     }
 
-    // Discard transparent cutouts matching util/alpha_mode.glsl, and fully clear center texels of glass panes.
-    if (alphaMode == ALPHA_MODE_TRANSPARENT) {
-        if (alpha < 0.05) {
+    // Discard transparent cutouts matching util/alpha_mode.glsl.
+    // Water, blended blocks (ice/slime/honey), translucent surfaces, and clear glass interiors (alpha < 0.9)
+    // are shaded in the forward transparent pass (hybrid_transparent.frag); opaque glass frames stay here.
+    bool isWaterOrBlend = (inPackedFlags & (HYBRID_SURF_WATER | HYBRID_SURF_BLEND)) != 0u;
+    bool isGlass = (inPackedFlags & HYBRID_SURF_GLASS) != 0u;
+    if (isWaterOrBlend) {
+        discard;
+    }
+    if (isGlass) {
+        if (alpha < 0.9) {
+            discard;
+        }
+    } else if (alphaMode == ALPHA_MODE_TRANSPARENT) {
+        if (alpha < 0.95) {
             discard;
         }
     } else if (alphaMode != ALPHA_MODE_OPAQUE) {

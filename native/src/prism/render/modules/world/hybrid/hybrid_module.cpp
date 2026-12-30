@@ -222,7 +222,86 @@ std::shared_ptr<gpu::DescriptorTable> makeLightingDescriptorTable(const std::sha
         .descriptorCount = kMaxBindlessTextures,
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
     });
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 20,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
 
+    bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
+    return builder.build(device);
+}
+
+std::shared_ptr<gpu::DescriptorTable> makeTransparentDescriptorTable(const std::shared_ptr<gpu::Device> &device) {
+    return gpu::DescriptorTableBuilder{}
+        .beginDescriptorLayoutSet()
+        .beginDescriptorLayoutSetBinding()
+        .defineDescriptorLayoutSetBinding({
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = kMaxBindlessTextures,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 2,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 3,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 4,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        })
+        .endDescriptorLayoutSetBinding()
+        .endDescriptorLayoutSet()
+        .definePushConstant({
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+            .offset = 0,
+            .size = sizeof(HybridDrawPushConstants),
+        })
+        .build(device);
+}
+
+std::shared_ptr<gpu::DescriptorTable> makeCompositeDescriptorTable(const std::shared_ptr<gpu::Device> &device) {
+    gpu::DescriptorTableBuilder builder;
+    auto &bindings = builder.beginDescriptorLayoutSet().beginDescriptorLayoutSetBinding();
+    for (uint32_t b = 0; b <= 4; ++b) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 5,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
+    for (uint32_t b = 6; b <= 7; ++b) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
     bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
     return builder.build(device);
 }
@@ -362,6 +441,8 @@ void HybridModule::build() {
     worldPrepare_->build();
     gbufferSampler_ = gpu::Sampler::create(device, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
                                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    linearSampler_ = gpu::Sampler::create(device, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
     createRenderPass(device);
     createFrameResources(*framework);
     createPipelines(device);
@@ -403,6 +484,10 @@ void HybridModule::bindTexture(std::shared_ptr<gpu::Sampler> sampler,
             frame.lightingTable->bindSamplerImage(sampler, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 19,
                                                   static_cast<uint32_t>(index));
         }
+        if (frame.transparentTable != nullptr) {
+            frame.transparentTable->bindSamplerImage(sampler, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0,
+                                                     static_cast<uint32_t>(index));
+        }
     }
 }
 
@@ -412,10 +497,14 @@ void HybridModule::preClose() {
     windyGBufferPipeline_ = nullptr;
     entityGBufferPipeline_ = nullptr;
     handGBufferPipeline_ = nullptr;
+    transparentPipeline_ = nullptr;
     lightingPipeline_ = nullptr;
+    transparentCompositePipeline_ = nullptr;
     gbufferRenderPass_ = nullptr;
+    transparentRenderPass_ = nullptr;
     defaultDummySsbo_ = nullptr;
     defaultTextureMappingBuffer_ = nullptr;
+    linearSampler_ = nullptr;
     gbufferSampler_ = nullptr;
     frames_.clear();
     worldPrepare_ = nullptr;
@@ -470,6 +559,40 @@ void HybridModule::createRenderPass(const std::shared_ptr<gpu::Device> &device) 
             })
             .endSubpassDescription()
             .build(device);
+
+    const VkAttachmentDescription depthLoadDesc{
+        .format = VK_FORMAT_D32_SFLOAT,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+
+    transparentRenderPass_ =
+        gpu::RenderPassBuilder{}
+            .beginAttachmentDescription()
+            .defineAttachmentDescription(colorDesc(VK_FORMAT_R16G16B16A16_SFLOAT))
+            .defineAttachmentDescription(colorDesc(VK_FORMAT_R16G16B16A16_SFLOAT))
+            .defineAttachmentDescription(colorDesc(VK_FORMAT_R16G16_SFLOAT))
+            .defineAttachmentDescription(depthLoadDesc)
+            .endAttachmentDescription()
+            .beginAttachmentReference()
+            .defineAttachmentReference({0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL})
+            .defineAttachmentReference({1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL})
+            .defineAttachmentReference({2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL})
+            .defineAttachmentReference({3, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL})
+            .endAttachmentReference()
+            .beginSubpassDescription()
+            .defineSubpassDescription({
+                .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                .colorAttachmentIndices = {0, 1, 2},
+                .depthStencilAttachmentIndex = 3,
+            })
+            .endSubpassDescription()
+            .build(device);
 }
 
 void HybridModule::createFrameResources(Framework &framework) {
@@ -519,6 +642,24 @@ void HybridModule::createFrameResources(Framework &framework) {
                                 .endAttachment()
                                 .build(device, gbufferRenderPass_);
 
+        frame.opaqueRadiance = gpu::DeviceLocalImage::create(
+            device, vma, false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        frame.transAccum = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
+                                                         VK_FORMAT_R16G16B16A16_SFLOAT, kColorAttachmentUsage);
+        frame.transModulate = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
+                                                            VK_FORMAT_R16G16B16A16_SFLOAT, kColorAttachmentUsage);
+        frame.transRefract = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
+                                                           VK_FORMAT_R16G16_SFLOAT, kColorAttachmentUsage);
+        frame.transparentFramebuffer = gpu::FramebufferBuilder{}
+                                           .beginAttachment()
+                                           .defineAttachment(frame.transAccum)
+                                           .defineAttachment(frame.transModulate)
+                                           .defineAttachment(frame.transRefract)
+                                           .defineAttachment(frame.depth)
+                                           .endAttachment()
+                                           .build(device, transparentRenderPass_);
+
         frame.gbufferFrameUbo = gpu::HostVisibleBuffer::create(vma, device, sizeof(HybridFrameUniforms),
                                                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         frame.entityDrawCapacity = kInitialEntityDrawCapacity;
@@ -550,8 +691,25 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindBuffer(defaultDummySsbo_, 0, 15)
             ->bindBuffer(defaultDummySsbo_, 0, 16)
             ->bindBuffer(defaultDummySsbo_, 0, 17)
-            ->bindBuffer(defaultDummySsbo_, 0, 18);
+            ->bindBuffer(defaultDummySsbo_, 0, 18)
+            ->bindImage(frame.opaqueRadiance, VK_IMAGE_LAYOUT_GENERAL, 0, 20);
         frame.boundGeometryTables.fill(defaultDummySsbo_->vkBuffer());
+
+        frame.transparentTable = makeTransparentDescriptorTable(device);
+        frame.transparentTable->bindBuffer(frame.gbufferFrameUbo, 0, 1)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[LinearDepth], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                               4, 0);
+
+        frame.compositeTable = makeCompositeDescriptorTable(device);
+        frame.compositeTable
+            ->bindSamplerImage(linearSampler_, frame.opaqueRadiance, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.transAccum, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.transModulate, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 2, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.transRefract, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 3, 0)
+            ->bindSamplerImage(gbufferSampler_, frame.outputs[LinearDepth], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                               4, 0)
+            ->bindImage(frame.outputs[Radiance], VK_IMAGE_LAYOUT_GENERAL, 0, 5)
+            ->bindBuffer(frame.lightingUbo, 0, 7);
     }
 }
 
@@ -564,8 +722,14 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_entity_gbuffer_vert.spv").string());
     auto entityFragShader = gpu::Shader::create(
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_entity_gbuffer_frag.spv").string());
+    auto transVertShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_transparent_vert.spv").string());
+    auto transFragShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_transparent_frag.spv").string());
     auto compShader =
         gpu::Shader::create(device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_lighting_comp.spv").string());
+    auto transCompShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_transparent_composite_comp.spv").string());
 
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.depthClampEnable = VK_FALSE;
@@ -690,6 +854,68 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
                             .defineShader(compShader)
                             .definePipelineLayout(frames_.front().lightingTable)
                             .build(device);
+
+    const gpu::GraphicsPipelineBuilder::DepthStencilState reverseZReadOnlyDepth{
+        .depthTestEnable = VK_TRUE,
+        .depthWriteEnable = VK_FALSE,
+        .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL,
+    };
+
+    VkPipelineColorBlendAttachmentState accumBlend{};
+    accumBlend.blendEnable = VK_TRUE;
+    accumBlend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    accumBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    accumBlend.colorBlendOp = VK_BLEND_OP_ADD;
+    accumBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    accumBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    accumBlend.alphaBlendOp = VK_BLEND_OP_ADD;
+    accumBlend.colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+    VkPipelineColorBlendAttachmentState modulateBlend{};
+    modulateBlend.blendEnable = VK_TRUE;
+    modulateBlend.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    modulateBlend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+    modulateBlend.colorBlendOp = VK_BLEND_OP_ADD;
+    modulateBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    modulateBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    modulateBlend.alphaBlendOp = VK_BLEND_OP_MIN;
+    modulateBlend.colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+    VkPipelineColorBlendAttachmentState refractBlend{};
+    refractBlend.blendEnable = VK_TRUE;
+    refractBlend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    refractBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    refractBlend.colorBlendOp = VK_BLEND_OP_ADD;
+    refractBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    refractBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    refractBlend.alphaBlendOp = VK_BLEND_OP_ADD;
+    refractBlend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+
+    transparentPipeline_ =
+        gpu::GraphicsPipelineBuilder{}
+            .defineRenderPass(transparentRenderPass_, 0)
+            .beginShaderStage()
+            .defineShaderStage(transVertShader, VK_SHADER_STAGE_VERTEX_BIT)
+            .defineShaderStage(transFragShader, VK_SHADER_STAGE_FRAGMENT_BIT)
+            .endShaderStage()
+            .defineVertexInputState<void>()
+            .defineViewportScissorState(makeViewport(0.0f, 0.5f))
+            .defineRasterizationState(raster)
+            .defineDepthStencilState(reverseZReadOnlyDepth)
+            .beginColorBlendAttachmentState()
+            .defineColorBlendAttachmentState(accumBlend)
+            .defineColorBlendAttachmentState(modulateBlend)
+            .defineColorBlendAttachmentState(refractBlend)
+            .endColorBlendAttachmentState()
+            .definePipelineLayout(frames_.front().transparentTable)
+            .build(device);
+
+    transparentCompositePipeline_ = gpu::ComputePipelineBuilder{}
+                                        .defineShader(transCompShader)
+                                        .definePipelineLayout(frames_.front().compositeTable)
+                                        .build(device);
 }
 
 void HybridModule::render(HybridModuleContext &context) {
@@ -700,7 +926,8 @@ void HybridModule::render(HybridModuleContext &context) {
     auto chunks = world != nullptr ? world->chunks() : nullptr;
     if (framework == nullptr || world == nullptr || buffers == nullptr || chunks == nullptr ||
         context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr || windyGBufferPipeline_ == nullptr ||
-        entityGBufferPipeline_ == nullptr || handGBufferPipeline_ == nullptr || lightingPipeline_ == nullptr) {
+        entityGBufferPipeline_ == nullptr || handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr ||
+        lightingPipeline_ == nullptr || transparentCompositePipeline_ == nullptr) {
         return;
     }
 
@@ -966,6 +1193,7 @@ void HybridModule::render(HybridModuleContext &context) {
     const hybrid_core::HybridFrustum frustum = hybrid_core::HybridFrustum::extractVulkan(unjitteredViewProj);
     const VkPipelineLayout gbufferLayout = frame.gbufferTable->vkPipelineLayout();
     windyChunkCmds_.clear();
+    transparentChunkCmds_.clear();
     {
         std::unique_lock<std::recursive_mutex> chunksLock(chunks->mutex());
         const auto &slots = chunks->chunks();
@@ -1008,14 +1236,40 @@ void HybridModule::render(HybridModuleContext &context) {
             const VkDeviceAddress baseAddr = chunk->geometryBuffer->bufferAddress();
             if (baseAddr == 0) continue;
 
-            for (const ChunkGeometryMeta &meta : *chunk->geometryMeta) {
+            const auto *groupNames = chunk->geometryGroupNames.get();
+            const auto &metas = *chunk->geometryMeta;
+            for (size_t g = 0; g < metas.size(); ++g) {
+                const ChunkGeometryMeta &meta = metas[g];
                 if (meta.indexCount == 0u || meta.vertexCount == 0u) continue;
                 if (!isDrawableTerrainGeometry(meta.geometryType)) continue;
+
+                std::string_view groupName;
+                if (groupNames != nullptr && g < groupNames->size()) {
+                    groupName = (*groupNames)[g];
+                }
+                const bool isTranslucentGroup = (groupName == "translucent");
 
                 uint32_t flags = (static_cast<uint32_t>(meta.geometryType) & 0xFFu) << 8u;
                 if (meta.shortIndices) flags |= kDrawFlagShortIndices;
                 if (meta.wide) flags |= kDrawFlagWidePos;
                 if (meta.compactMaterial) flags |= kDrawFlagCompactMat;
+
+                // Water, stained glass, ice/slime/honey ("translucent") and clear glass ("cutout") enter the
+                // forward transparent pass; hybrid_transparent.vert early-culls non-glass cutout triangles.
+                if (meta.geometryType == World::WORLD_TRANSPARENT) {
+                    transparentChunkCmds_.push_back(WindyChunkDrawCmd{
+                        .indexAddr = baseAddr + meta.indexOffset,
+                        .posAddr = baseAddr + meta.positionOffset,
+                        .matAddr = baseAddr + meta.materialOffset,
+                        .flags = flags,
+                        .sectionSlot = static_cast<uint32_t>(i),
+                        .indexCount = meta.indexCount,
+                        .sectionOffsetCamRel = glm::vec4(relX, relY, relZ, 0.0f),
+                    });
+                }
+                if (isTranslucentGroup) {
+                    continue;
+                }
 
                 if (meta.windy && (worldUbo.windStrength > 0.0f || prevWindStrength_ > 0.0f)) {
                     flags |= kDrawFlagWindy;
@@ -1098,7 +1352,10 @@ void HybridModule::render(HybridModuleContext &context) {
     cmd->endRenderPass();
     GpuProfiler::mark(vkCmd, "hybrid:gbuffer");
 
-    // 4. Shade G-buffer with Ray Query sun shadows and write the 5 upstream output images.
+    // 4. Shade G-buffer with Ray Query sun shadows and write the 5 upstream output images (or opaqueRadiance when
+    // debug_view == off so the forward transparent pass can composite water & glass on top).
+    const bool runTransparentPass =
+        (lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::Off));
     constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     cmd->sync({
         {frame.depth, gpu::ImageUsage::Sampled, kCompute},
@@ -1106,7 +1363,8 @@ void HybridModule::render(HybridModuleContext &context) {
         {frame.normalRoughness, gpu::ImageUsage::Sampled, kCompute},
         {frame.materialId, gpu::ImageUsage::Sampled, kCompute},
         {frame.dynamicMotion, gpu::ImageUsage::Sampled, kCompute},
-        {frame.outputs[Radiance], gpu::ImageUsage::StorageWrite, kCompute, true},
+        {runTransparentPass ? frame.opaqueRadiance : frame.outputs[Radiance], gpu::ImageUsage::StorageWrite, kCompute,
+         true},
         {frame.outputs[LinearDepth], gpu::ImageUsage::StorageWrite, kCompute, true},
         {frame.outputs[FirstHitDepth], gpu::ImageUsage::StorageWrite, kCompute, true},
         {frame.outputs[MotionVector], gpu::ImageUsage::StorageWrite, kCompute, true},
@@ -1141,6 +1399,70 @@ void HybridModule::render(HybridModuleContext &context) {
         ->bindComputePipeline(lightingPipeline_);
     vkCmdDispatch(vkCmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
     GpuProfiler::mark(vkCmd, "hybrid:lighting");
+
+    // 5. Forward transparent pass (water, glass, stained/tinted glass, ice, slime, honey) + depth-guarded composite.
+    if (runTransparentPass) {
+        cmd->sync({
+            {frame.depth, gpu::ImageUsage::DepthAttachment, 0, false},
+            {frame.outputs[LinearDepth], gpu::ImageUsage::Sampled, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT},
+            {frame.transAccum, gpu::ImageUsage::ColorAttachment, 0, true},
+            {frame.transModulate, gpu::ImageUsage::ColorAttachment, 0, true},
+            {frame.transRefract, gpu::ImageUsage::ColorAttachment, 0, true},
+        });
+
+        frame.transparentTable->bindBuffer(worldUniformBuf, 0, 2)->bindBuffer(skyUniformBuf, 0, 3);
+
+        VkClearValue clearAccum{};
+        clearAccum.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        VkClearValue clearModulate{};
+        clearModulate.color = {{1.0f, 1.0f, 1.0f, static_cast<float>(INF_DISTANCE)}};
+        VkClearValue clearRefract{};
+        clearRefract.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        VkClearValue dummyDepthClear{};
+        dummyDepthClear.depthStencil = {0.0f, 0u};
+
+        cmd->beginRenderPass({
+            .renderPass = transparentRenderPass_,
+            .framebuffer = frame.transparentFramebuffer,
+            .renderAreaExtent = {width_, height_},
+            .clearValues = {clearAccum, clearModulate, clearRefract, dummyDepthClear},
+        });
+
+        if (!transparentChunkCmds_.empty()) {
+            cmd->bindGraphicsPipeline(transparentPipeline_)
+                ->bindDescriptorTable(frame.transparentTable, VK_PIPELINE_BIND_POINT_GRAPHICS);
+            const VkPipelineLayout transLayout = frame.transparentTable->vkPipelineLayout();
+            for (const WindyChunkDrawCmd &draw : transparentChunkCmds_) {
+                const HybridDrawPushConstants pc{
+                    .indexAddr = draw.indexAddr,
+                    .posAddr = draw.posAddr,
+                    .matAddr = draw.matAddr,
+                    .flags = draw.flags,
+                    .sectionSlot = draw.sectionSlot,
+                    .sectionOffsetCamRel = draw.sectionOffsetCamRel,
+                };
+                vkCmdPushConstants(vkCmd, transLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+                vkCmdDraw(vkCmd, draw.indexCount, 1u, 0u, 0u);
+            }
+        }
+        cmd->endRenderPass();
+        GpuProfiler::mark(vkCmd, "hybrid:transparent");
+
+        cmd->sync({
+            {frame.opaqueRadiance, gpu::ImageUsage::Sampled, kCompute},
+            {frame.transAccum, gpu::ImageUsage::Sampled, kCompute},
+            {frame.transModulate, gpu::ImageUsage::Sampled, kCompute},
+            {frame.transRefract, gpu::ImageUsage::Sampled, kCompute},
+            {frame.outputs[LinearDepth], gpu::ImageUsage::Sampled, kCompute},
+            {frame.outputs[Radiance], gpu::ImageUsage::StorageWrite, kCompute, true},
+        });
+
+        frame.compositeTable->bindBuffer(skyUniformBuf, 0, 6);
+        cmd->bindDescriptorTable(frame.compositeTable, VK_PIPELINE_BIND_POINT_COMPUTE)
+            ->bindComputePipeline(transparentCompositePipeline_);
+        vkCmdDispatch(vkCmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
+        GpuProfiler::mark(vkCmd, "hybrid:composite");
+    }
 
     prevRasterViewProj_ = unjitteredViewProj;
     prevHandRasterViewProj_ = unjitteredHandViewProj;

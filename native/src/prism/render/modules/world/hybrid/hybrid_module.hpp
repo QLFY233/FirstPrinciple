@@ -69,13 +69,19 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     struct Frame {
         std::array<std::shared_ptr<gpu::DeviceLocalImage>, outputImageNum> outputs{};
 
-        // Internal G-buffer attachments.
+        // Internal G-buffer & forward transparent attachments.
         std::shared_ptr<gpu::DeviceLocalImage> albedoEmission;
         std::shared_ptr<gpu::DeviceLocalImage> normalRoughness;
         std::shared_ptr<gpu::DeviceLocalImage> materialId;
         std::shared_ptr<gpu::DeviceLocalImage> dynamicMotion;
         std::shared_ptr<gpu::DeviceLocalImage> depth;
         std::shared_ptr<gpu::Framebuffer> framebuffer;
+
+        std::shared_ptr<gpu::DeviceLocalImage> opaqueRadiance;
+        std::shared_ptr<gpu::DeviceLocalImage> transAccum;
+        std::shared_ptr<gpu::DeviceLocalImage> transModulate;
+        std::shared_ptr<gpu::DeviceLocalImage> transRefract;
+        std::shared_ptr<gpu::Framebuffer> transparentFramebuffer;
 
         // Per-frame uniforms, entity draw SSBO & descriptor tables.
         std::shared_ptr<gpu::HostVisibleBuffer> gbufferFrameUbo;
@@ -84,6 +90,8 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         std::shared_ptr<gpu::HostVisibleBuffer> lightingUbo;
         std::shared_ptr<gpu::DescriptorTable> gbufferTable;
         std::shared_ptr<gpu::DescriptorTable> lightingTable;
+        std::shared_ptr<gpu::DescriptorTable> transparentTable;
+        std::shared_ptr<gpu::DescriptorTable> compositeTable;
         VkBuffer boundTextureMappingBuffer = VK_NULL_HANDLE;
         std::array<VkBuffer, 4> boundGeometryTables{};
     };
@@ -143,16 +151,21 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
 
     std::shared_ptr<WorldPrepare> worldPrepare_;
     std::shared_ptr<gpu::Sampler> gbufferSampler_;
+    std::shared_ptr<gpu::Sampler> linearSampler_;
     std::shared_ptr<gpu::HostVisibleBuffer> defaultTextureMappingBuffer_;
     std::shared_ptr<gpu::HostVisibleBuffer> defaultDummySsbo_;
     std::shared_ptr<gpu::RenderPass> gbufferRenderPass_;
+    std::shared_ptr<gpu::RenderPass> transparentRenderPass_;
     std::shared_ptr<gpu::GraphicsPipeline> gbufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> windyGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> entityGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> handGBufferPipeline_;
+    std::shared_ptr<gpu::GraphicsPipeline> transparentPipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
+    std::shared_ptr<gpu::ComputePipeline> transparentCompositePipeline_;
 
     std::vector<WindyChunkDrawCmd> windyChunkCmds_;
+    std::vector<WindyChunkDrawCmd> transparentChunkCmds_;
     std::vector<EntityDrawRecord> entityDrawsCpu_;
     std::vector<EntityDrawCmd> worldEntityCmds_;
     std::vector<EntityDrawCmd> handEntityCmds_;

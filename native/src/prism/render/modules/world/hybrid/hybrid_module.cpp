@@ -493,7 +493,7 @@ void HybridModule::createFrameResources(Framework &framework) {
     }
     defaultDummySsbo_ = gpu::HostVisibleBuffer::create(vma, device, 64u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     {
-        const std::array<uint64_t, 8> zeros{};
+        std::array<uint64_t, 8> zeros{};
         defaultDummySsbo_->uploadToBuffer(zeros.data(), sizeof(zeros), 0);
     }
 

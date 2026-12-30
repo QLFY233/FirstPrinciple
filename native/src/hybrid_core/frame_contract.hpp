@@ -120,6 +120,18 @@ inline glm::mat4 normalizeVulkanForwardZProj(const glm::mat4 &proj) noexcept {
     return proj;
 }
 
+// Negates clip-space Y (row 1) of a projection matrix. Used by in-game HybridModule because
+// Radiante's internal image2D targets (and Minecraft's framebuffer handoff) place pixel.y = 0 at
+// the bottom of the screen (OpenGL Y-up), whereas RenderLab's offscreen PNG output places y = 0
+// at the top of the screen (Vulkan Y-down).
+inline glm::mat4 flipProjectionY(const glm::mat4 &proj) noexcept {
+    glm::mat4 out = proj;
+    for (int col = 0; col < 4; ++col) {
+        out[col][1] = -out[col][1];
+    }
+    return out;
+}
+
 // Applies sub-pixel Halton jitter (in pixels, matching WorldUBO.cameraJitter) to a Vulkan projection matrix.
 // Upstream raygen samples at pixelCenter = pixel + 0.5 + cameraJitter, so rasterization shifts clip XY by
 // (-2*jitter.x/width, -2*jitter.y/height) * w so pixel center (pixel + 0.5) samples the identical sub-pixel ray.

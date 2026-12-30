@@ -841,6 +841,15 @@ void testFrameContractHelpers() {
             }
         }
 
+        // flipProjectionY negates row 1 (clip Y) without altering X, Z, or W.
+        const glm::mat4 yFlipped = hybrid_core::flipProjectionY(fwd);
+        const glm::vec4 pUp = fwd * glm::vec4(1.0f, 2.0f, -10.0f, 1.0f);
+        const glm::vec4 pUpFlip = yFlipped * glm::vec4(1.0f, 2.0f, -10.0f, 1.0f);
+        CHECK(std::fabs(pUpFlip.x - pUp.x) < 1e-6f);
+        CHECK(std::fabs(pUpFlip.y + pUp.y) < 1e-6f);
+        CHECK(std::fabs(pUpFlip.z - pUp.z) < 1e-6f);
+        CHECK(std::fabs(pUpFlip.w - pUp.w) < 1e-6f);
+
         // Sub-pixel jitter shifts NDC XY by (-2*jx/W, -2*jy/H).
         const glm::mat4 jit = hybrid_core::applyVulkanPixelJitter(fwd, glm::vec2(0.25f, -0.5f), 1000u, 500u);
         const glm::vec4 pUnjit = fwd * glm::vec4(0.0f, 0.0f, -10.0f, 1.0f);

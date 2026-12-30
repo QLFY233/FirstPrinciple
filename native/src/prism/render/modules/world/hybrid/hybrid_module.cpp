@@ -530,9 +530,14 @@ void HybridModule::render(HybridModuleContext &context) {
                        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
 
     // 2. Build Vulkan forward-Z camera matrices and upload Hybrid per-frame UBOs.
+    // Radiante's in-game image2D convention (matching world.rgen, Flux phoneCameraRay, FSR3, PostRender,
+    // and Minecraft's framebuffer display) places pixel.y = 0 at the bottom of the screen. Negating row 1
+    // of the top-down Vulkan projection aligns HybridModule 1:1 with in-game Radiante while RenderLab keeps
+    // top-down PNG orientation.
     const bool useJitter = useJitter_.load(std::memory_order_relaxed);
     const glm::mat4 rasterView = hybrid_core::undoRadianteViewFlip(worldUbo.cameraEffectedViewMat);
-    const glm::mat4 forwardProj = hybrid_core::normalizeVulkanForwardZProj(worldUbo.cameraProjMat);
+    const glm::mat4 forwardProj =
+        hybrid_core::flipProjectionY(hybrid_core::normalizeVulkanForwardZProj(worldUbo.cameraProjMat));
     const glm::vec2 appliedJitter = useJitter ? worldUbo.cameraJitter : glm::vec2(0.0f);
     const glm::mat4 jitteredProj =
         hybrid_core::applyVulkanPixelJitter(forwardProj, appliedJitter, width_, height_);

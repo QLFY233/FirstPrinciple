@@ -156,7 +156,26 @@ struct WorldPrepareContext : public SharedObject<WorldPrepareContext> {
                           const std::shared_ptr<gpu::SBT> &updateSbt,
                           const std::shared_ptr<gpu::SBT> &querySbt);
 
+    // Read-only per-entity draw snapshot populated during render() for HybridModule rasterization.
+    struct EntityDrawInfo {
+        const Entity *entity = nullptr;
+        uint32_t geometryBaseOffset = 0;
+        VkTransformMatrixKHR objectToWorld{};
+        VkTransformMatrixKHR lastObjectToWorld{};
+        bool hasPrevious = false;
+    };
+
     const std::shared_ptr<gpu::DeviceLocalBuffer> &table(Table table) const;
+
+    const std::vector<EntityDrawInfo> &entityDraws() const {
+        return entityDraws_;
+    }
+    const std::vector<uint64_t> &entityLastIndexAddresses() const {
+        return entityLastIndexAddresses_;
+    }
+    const std::vector<uint64_t> &entityLastPositionAddresses() const {
+        return entityLastPositionAddresses_;
+    }
 
     std::shared_ptr<gpu::TLAS> tlas;
 
@@ -225,6 +244,8 @@ struct WorldPrepareContext : public SharedObject<WorldPrepareContext> {
     std::vector<uint64_t> entityLastPositionAddresses_;
     std::vector<uint32_t> entityRayQueryGroups_;
     std::vector<glm::mat4> entityTransforms_;
+    std::shared_ptr<EntityBatch> entityBatch_;
+    std::vector<EntityDrawInfo> entityDraws_;
 
     std::vector<std::pair<const std::string *, uint32_t>> resolvedNames_;
     std::vector<gpu::CommandBuffer::BufferMemoryBarrier> uploadBarriers_;

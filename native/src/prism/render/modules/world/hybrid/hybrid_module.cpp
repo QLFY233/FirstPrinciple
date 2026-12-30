@@ -2,6 +2,7 @@
 
 #include "prism/render/buffers.hpp"
 #include "prism/render/chunks.hpp"
+#include "prism/render/entities.hpp"
 #include "prism/render/gpu_profiler.hpp"
 #include "prism/render/modules/world/ray_tracing/submodules/world_prepare.hpp"
 #include "prism/render/pipeline.hpp"
@@ -34,18 +35,39 @@ constexpr uint32_t kDrawFlagShortIndices = 1u << 0u;
 constexpr uint32_t kDrawFlagWidePos = 1u << 1u;
 constexpr uint32_t kDrawFlagCompactMat = 1u << 2u;
 
-// Matches hybrid_gbuffer.vert HybridFrameUBO (std140).
+// Matches TLAS instance mask constants in common/mapping.hpp.
+constexpr int kMaskWorld = 1;
+constexpr int kMaskPlayer = 2;
+constexpr int kMaskHand = 8;
+constexpr int kMaskParticle = 32;
+
+// Matches hybrid_entity_gbuffer.{vert,frag} entity flags.
+constexpr uint32_t kEntityFlagHand = 1u << 0u;
+constexpr uint32_t kEntityFlagHasPrevGeo = 1u << 1u;
+constexpr uint32_t kEntityFlagIsText = 1u << 2u;
+constexpr uint32_t kEntityFlagZOffsetForward = 1u << 3u;
+
+constexpr size_t kInitialEntityDrawCapacity = 256u;
+
+// Matches hybrid_gbuffer.vert & hybrid_entity_gbuffer.{vert,frag} HybridFrameUBO (std140).
 struct HybridFrameUniforms {
     glm::mat4 rasterViewProj;
     glm::mat4 rasterView;
+    glm::mat4 prevRasterViewProj;
+    glm::mat4 handRasterViewProj;
+    glm::mat4 prevHandRasterViewProj;
+    glm::mat4 handCamFixedRot;
+    glm::mat4 textureMat;
+    glm::vec4 cameraDelta;
+    glm::vec4 jitterAndScreen;
     uint32_t width;
     uint32_t height;
     uint32_t flags;
-    uint32_t pad0;
+    uint32_t overlayTextureID;
 };
-static_assert(sizeof(HybridFrameUniforms) == 144, "HybridFrameUniforms must match hybrid_gbuffer.vert");
+static_assert(sizeof(HybridFrameUniforms) == 496, "HybridFrameUniforms must match hybrid_gbuffer.vert");
 
-// Matches hybrid_gbuffer.vert HybridDrawPushConstants.
+// Matches hybrid_gbuffer.vert & hybrid_entity_gbuffer.vert HybridDrawPushConstants.
 struct HybridDrawPushConstants {
     uint64_t indexAddr;
     uint64_t posAddr;
@@ -60,6 +82,7 @@ static_assert(offsetof(HybridDrawPushConstants, sectionOffsetCamRel) == 32);
 // Matches hybrid_lighting.comp HybridLightingUBO (std140).
 struct HybridLightingUniforms {
     glm::mat4 rasterViewProjInv;
+    glm::mat4 handRasterViewProjInv;
     glm::mat4 prevRasterViewProj;
     glm::mat4 rasterView;
     glm::vec4 cameraDelta;
@@ -73,7 +96,11 @@ struct HybridLightingUniforms {
     uint32_t pad0;
     uint32_t pad1;
 };
-static_assert(sizeof(HybridLightingUniforms) == 256, "HybridLightingUniforms must match hybrid_lighting.comp");
+static_assert(sizeof(HybridLightingUniforms) == 320, "HybridLightingUniforms must match hybrid_lighting.comp");
+
+glm::vec4 transformRow(const VkTransformMatrixKHR &t, int row) noexcept {
+    return glm::vec4(t.matrix[row][0], t.matrix[row][1], t.matrix[row][2], t.matrix[row][3]);
+}
 
 bool isDrawableTerrainGeometry(World::GeometryTypes type) noexcept {
     switch (type) {
@@ -103,6 +130,12 @@ std::shared_ptr<gpu::DescriptorTable> makeGBufferDescriptorTable(const std::shar
             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             .descriptorCount = 1,
             .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 2,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
         })
         .endDescriptorLayoutSetBinding()
         .endDescriptorLayoutSet()
@@ -148,6 +181,12 @@ std::shared_ptr<gpu::DescriptorTable> makeLightingDescriptorTable(const std::sha
             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
         });
     }
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 14,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
 
     bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
     return builder.build(device);
@@ -278,6 +317,8 @@ void HybridModule::build() {
 
     hasPrevCamera_ = false;
     prevRasterViewProj_ = glm::mat4(1.0f);
+    prevHandRasterViewProj_ = glm::mat4(1.0f);
+    prevCameraView_ = glm::mat4(1.0f);
     prevCameraPos_ = glm::dvec3(0.0);
 
     worldPrepare_->build();
@@ -325,6 +366,8 @@ void HybridModule::bindTexture(std::shared_ptr<gpu::Sampler> sampler,
 void HybridModule::preClose() {
     contexts_.clear();
     gbufferPipeline_ = nullptr;
+    entityGBufferPipeline_ = nullptr;
+    handGBufferPipeline_ = nullptr;
     lightingPipeline_ = nullptr;
     gbufferRenderPass_ = nullptr;
     gbufferSampler_ = nullptr;
@@ -363,25 +406,28 @@ void HybridModule::createRenderPass(const std::shared_ptr<gpu::Device> &device) 
             .defineAttachmentDescription(colorDesc(VK_FORMAT_R8G8B8A8_UNORM))
             .defineAttachmentDescription(colorDesc(VK_FORMAT_R16G16B16A16_SFLOAT))
             .defineAttachmentDescription(colorDesc(VK_FORMAT_R32_UINT))
+            .defineAttachmentDescription(colorDesc(VK_FORMAT_R16G16_SFLOAT))
             .defineAttachmentDescription(depthDesc)
             .endAttachmentDescription()
             .beginAttachmentReference()
             .defineAttachmentReference({0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL})
             .defineAttachmentReference({1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL})
             .defineAttachmentReference({2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL})
-            .defineAttachmentReference({3, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL})
+            .defineAttachmentReference({3, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL})
+            .defineAttachmentReference({4, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL})
             .endAttachmentReference()
             .beginSubpassDescription()
             .defineSubpassDescription({
                 .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-                .colorAttachmentIndices = {0, 1, 2},
-                .depthStencilAttachmentIndex = 3,
+                .colorAttachmentIndices = {0, 1, 2, 3},
+                .depthStencilAttachmentIndex = 4,
             })
             .endSubpassDescription()
             .build(device);
 }
 
 void HybridModule::createFrameResources(Framework &framework) {
+    static_assert(sizeof(EntityDrawRecord) == 144, "EntityDrawRecord must match hybrid_entity_gbuffer.vert");
     auto device = framework.device();
     auto vma = framework.vma();
 
@@ -397,6 +443,8 @@ void HybridModule::createFrameResources(Framework &framework) {
                                                               VK_FORMAT_R16G16B16A16_SFLOAT, kColorAttachmentUsage);
         frame.materialId = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1, VK_FORMAT_R32_UINT,
                                                          kColorAttachmentUsage);
+        frame.dynamicMotion = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
+                                                            VK_FORMAT_R16G16_SFLOAT, kColorAttachmentUsage);
         frame.depth = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1, VK_FORMAT_D32_SFLOAT,
                                                     kDepthAttachmentUsage);
 
@@ -405,17 +453,22 @@ void HybridModule::createFrameResources(Framework &framework) {
                                 .defineAttachment(frame.albedoEmission)
                                 .defineAttachment(frame.normalRoughness)
                                 .defineAttachment(frame.materialId)
+                                .defineAttachment(frame.dynamicMotion)
                                 .defineAttachment(frame.depth)
                                 .endAttachment()
                                 .build(device, gbufferRenderPass_);
 
         frame.gbufferFrameUbo = gpu::HostVisibleBuffer::create(vma, device, sizeof(HybridFrameUniforms),
                                                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        frame.entityDrawCapacity = kInitialEntityDrawCapacity;
+        frame.entityDrawBuffer = gpu::HostVisibleBuffer::create(
+            vma, device, frame.entityDrawCapacity * sizeof(EntityDrawRecord), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         frame.lightingUbo = gpu::HostVisibleBuffer::create(vma, device, sizeof(HybridLightingUniforms),
                                                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 
         frame.gbufferTable = makeGBufferDescriptorTable(device);
-        frame.gbufferTable->bindBuffer(frame.gbufferFrameUbo, 0, 1);
+        frame.gbufferTable->bindBuffer(frame.gbufferFrameUbo, 0, 1)
+            ->bindBuffer(frame.entityDrawBuffer, 0, 2);
 
         frame.lightingTable = makeLightingDescriptorTable(device);
         frame.lightingTable
@@ -429,7 +482,8 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindImage(frame.outputs[FirstHitDepth], VK_IMAGE_LAYOUT_GENERAL, 0, 7)
             ->bindImage(frame.outputs[MotionVector], VK_IMAGE_LAYOUT_GENERAL, 0, 8)
             ->bindImage(frame.outputs[NormalRoughness], VK_IMAGE_LAYOUT_GENERAL, 0, 9)
-            ->bindBuffer(frame.lightingUbo, 0, 13);
+            ->bindBuffer(frame.lightingUbo, 0, 13)
+            ->bindSamplerImage(gbufferSampler_, frame.dynamicMotion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 14, 0);
     }
 }
 
@@ -438,6 +492,10 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
         gpu::Shader::create(device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_gbuffer_vert.spv").string());
     auto fragShader =
         gpu::Shader::create(device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_gbuffer_frag.spv").string());
+    auto entityVertShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_entity_gbuffer_vert.spv").string());
+    auto entityFragShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_entity_gbuffer_frag.spv").string());
     auto compShader =
         gpu::Shader::create(device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_lighting_comp.spv").string());
 
@@ -450,6 +508,34 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
     raster.depthBiasEnable = VK_FALSE;
     raster.lineWidth = 1.0f;
 
+    // Mask out dynamicMotion (attachment 3) on chunk rasterization so static terrain writes zero extra bandwidth.
+    VkPipelineColorBlendAttachmentState noWriteBlend{};
+    noWriteBlend.blendEnable = VK_FALSE;
+    noWriteBlend.colorWriteMask = 0u;
+
+    const auto makeViewport = [&](float minDepth, float maxDepth) {
+        return gpu::GraphicsPipelineBuilder::ViewPortAndScissor{
+            .viewport =
+                {
+                    .x = 0.0f,
+                    .y = 0.0f,
+                    .width = static_cast<float>(width_),
+                    .height = static_cast<float>(height_),
+                    .minDepth = minDepth,
+                    .maxDepth = maxDepth,
+                },
+            .scissor = {.offset = {0, 0}, .extent = {width_, height_}},
+        };
+    };
+
+    const gpu::GraphicsPipelineBuilder::DepthStencilState reverseZDepth{
+        .depthTestEnable = VK_TRUE,
+        .depthWriteEnable = VK_TRUE,
+        .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL,
+    };
+
+    // Chunks and world entities share Reverse-Z depth range [0.0, 0.5]; first-person hands use [0.5, 1.0]
+    // so held items always pass in front of walls while still self-depth-testing against each other.
     gbufferPipeline_ =
         gpu::GraphicsPipelineBuilder{}
             .defineRenderPass(gbufferRenderPass_, 0)
@@ -458,25 +544,51 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .defineShaderStage(fragShader, VK_SHADER_STAGE_FRAGMENT_BIT)
             .endShaderStage()
             .defineVertexInputState<void>()
-            .defineViewportScissorState({
-                .viewport =
-                    {
-                        .x = 0.0f,
-                        .y = 0.0f,
-                        .width = static_cast<float>(width_),
-                        .height = static_cast<float>(height_),
-                        .minDepth = 0.0f,
-                        .maxDepth = 1.0f,
-                    },
-                .scissor = {.offset = {0, 0}, .extent = {width_, height_}},
-            })
+            .defineViewportScissorState(makeViewport(0.0f, 0.5f))
             .defineRasterizationState(raster)
-            .defineDepthStencilState({
-                .depthTestEnable = VK_TRUE,
-                .depthWriteEnable = VK_TRUE,
-                .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL,
-            })
+            .defineDepthStencilState(reverseZDepth)
             .beginColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineColorBlendAttachmentState(noWriteBlend)
+            .endColorBlendAttachmentState()
+            .definePipelineLayout(frames_.front().gbufferTable)
+            .build(device);
+
+    entityGBufferPipeline_ =
+        gpu::GraphicsPipelineBuilder{}
+            .defineRenderPass(gbufferRenderPass_, 0)
+            .beginShaderStage()
+            .defineShaderStage(entityVertShader, VK_SHADER_STAGE_VERTEX_BIT)
+            .defineShaderStage(entityFragShader, VK_SHADER_STAGE_FRAGMENT_BIT)
+            .endShaderStage()
+            .defineVertexInputState<void>()
+            .defineViewportScissorState(makeViewport(0.0f, 0.5f))
+            .defineRasterizationState(raster)
+            .defineDepthStencilState(reverseZDepth)
+            .beginColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .endColorBlendAttachmentState()
+            .definePipelineLayout(frames_.front().gbufferTable)
+            .build(device);
+
+    handGBufferPipeline_ =
+        gpu::GraphicsPipelineBuilder{}
+            .defineRenderPass(gbufferRenderPass_, 0)
+            .beginShaderStage()
+            .defineShaderStage(entityVertShader, VK_SHADER_STAGE_VERTEX_BIT)
+            .defineShaderStage(entityFragShader, VK_SHADER_STAGE_FRAGMENT_BIT)
+            .endShaderStage()
+            .defineVertexInputState<void>()
+            .defineViewportScissorState(makeViewport(0.5f, 1.0f))
+            .defineRasterizationState(raster)
+            .defineDepthStencilState(reverseZDepth)
+            .beginColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
             .defineDefaultColorBlendAttachmentState()
             .defineDefaultColorBlendAttachmentState()
             .defineDefaultColorBlendAttachmentState()
@@ -497,7 +609,8 @@ void HybridModule::render(HybridModuleContext &context) {
     auto buffers = Renderer::instance().buffers();
     auto chunks = world != nullptr ? world->chunks() : nullptr;
     if (framework == nullptr || world == nullptr || buffers == nullptr || chunks == nullptr ||
-        context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr || lightingPipeline_ == nullptr) {
+        context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr || entityGBufferPipeline_ == nullptr ||
+        handGBufferPipeline_ == nullptr || lightingPipeline_ == nullptr) {
         return;
     }
 
@@ -538,12 +651,22 @@ void HybridModule::render(HybridModuleContext &context) {
     const glm::mat4 rasterView = hybrid_core::undoRadianteViewFlip(worldUbo.cameraEffectedViewMat);
     const glm::mat4 reverseZProj =
         hybrid_core::flipProjectionY(hybrid_core::normalizeVulkanReverseZProj(worldUbo.cameraProjMat));
+    const glm::mat4 handReverseZProj = hybrid_core::applyHandFovScale(reverseZProj, worldUbo.handFovScale);
     const glm::vec2 appliedJitter = useJitter ? worldUbo.cameraJitter : glm::vec2(0.0f);
     const glm::mat4 jitteredProj =
         hybrid_core::applyVulkanPixelJitter(reverseZProj, appliedJitter, width_, height_);
+    const glm::mat4 jitteredHandProj =
+        hybrid_core::applyVulkanPixelJitter(handReverseZProj, appliedJitter, width_, height_);
     const glm::mat4 rasterViewProj = jitteredProj * rasterView;
     const glm::mat4 unjitteredViewProj = reverseZProj * rasterView;
     const glm::mat4 rasterViewProjInv = glm::inverse(rasterViewProj);
+    const glm::mat4 handRasterViewProj = jitteredHandProj * rasterView;
+    const glm::mat4 unjitteredHandViewProj = handReverseZProj * rasterView;
+    const glm::mat4 handRasterViewProjInv = glm::inverse(handRasterViewProj);
+
+    const glm::mat3 currUnbobbedView(worldUbo.cameraViewMat);
+    const glm::mat3 prevUnbobbedView(hasPrevCamera_ ? prevCameraView_ : worldUbo.cameraViewMat);
+    const glm::mat4 handCamFixedRot = glm::mat4(glm::transpose(prevUnbobbedView) * currUnbobbedView);
 
     const glm::dvec3 cameraPos(worldUbo.cameraPos.x, worldUbo.cameraPos.y, worldUbo.cameraPos.z);
     const glm::vec3 cameraDelta = hasPrevCamera_ ? glm::vec3(cameraPos - prevCameraPos_) : glm::vec3(0.0f);
@@ -551,15 +674,24 @@ void HybridModule::render(HybridModuleContext &context) {
     HybridFrameUniforms frameUniforms{};
     frameUniforms.rasterViewProj = rasterViewProj;
     frameUniforms.rasterView = rasterView;
+    frameUniforms.prevRasterViewProj = hasPrevCamera_ ? prevRasterViewProj_ : unjitteredViewProj;
+    frameUniforms.handRasterViewProj = handRasterViewProj;
+    frameUniforms.prevHandRasterViewProj = hasPrevCamera_ ? prevHandRasterViewProj_ : unjitteredHandViewProj;
+    frameUniforms.handCamFixedRot = handCamFixedRot;
+    frameUniforms.textureMat = worldUbo.textureMat;
+    frameUniforms.cameraDelta = glm::vec4(cameraDelta, 0.0f);
+    frameUniforms.jitterAndScreen =
+        glm::vec4(appliedJitter.x, appliedJitter.y, static_cast<float>(width_), static_cast<float>(height_));
     frameUniforms.width = width_;
     frameUniforms.height = height_;
-    frameUniforms.flags = 0u;
-    frameUniforms.pad0 = 0u;
+    frameUniforms.flags = hasPrevCamera_ ? 1u : 0u;
+    frameUniforms.overlayTextureID = worldUbo.overlayTextureID;
     frame.gbufferFrameUbo->uploadToBuffer(&frameUniforms);
 
     const bool hasTlas = context.worldPrepareContext->tlas != nullptr;
     HybridLightingUniforms lightingUniforms{};
     lightingUniforms.rasterViewProjInv = rasterViewProjInv;
+    lightingUniforms.handRasterViewProjInv = handRasterViewProjInv;
     lightingUniforms.prevRasterViewProj = hasPrevCamera_ ? prevRasterViewProj_ : unjitteredViewProj;
     lightingUniforms.rasterView = rasterView;
     lightingUniforms.cameraDelta = glm::vec4(cameraDelta, 0.0f);
@@ -573,11 +705,123 @@ void HybridModule::render(HybridModuleContext &context) {
     lightingUniforms.hasPrevCamera = hasPrevCamera_ ? 1u : 0u;
     frame.lightingUbo->uploadToBuffer(&lightingUniforms);
 
-    // 3. Rasterize visible chunk sections into the G-buffer via zero-copy BDA vertex pulling.
+    // 2b. Gather world entities, block entities, dropped items, sign text, and first-person hands into the draw SSBO.
+    entityDrawsCpu_.clear();
+    worldEntityCmds_.clear();
+    handEntityCmds_.clear();
+    {
+        const auto &entityDraws = context.worldPrepareContext->entityDraws();
+        const auto &lastIdxAddrs = context.worldPrepareContext->entityLastIndexAddresses();
+        const auto &lastPosAddrs = context.worldPrepareContext->entityLastPositionAddresses();
+        const bool isFirstPerson = (worldUbo.isFirstPerson & 1u) != 0u;
+        const bool drawFirstPersonHands = (worldUbo.isFirstPerson & 2u) != 0u;
+
+        for (const WorldPrepareContext::EntityDrawInfo &info : entityDraws) {
+            const Entity *entity = info.entity;
+            if (entity == nullptr || entity->geometryCount == 0u || entity->indexBufferAddresses == nullptr ||
+                entity->positionBufferAddresses == nullptr || entity->materialBufferAddresses == nullptr ||
+                entity->indexCounts == nullptr) {
+                continue;
+            }
+
+            const int rtFlag = entity->rayTracingFlag;
+            const bool isHand = (rtFlag & kMaskHand) != 0;
+            const bool isWorldEntity = (rtFlag & kMaskWorld) != 0;
+            const bool isPlayerBody = (rtFlag & kMaskPlayer) != 0;
+            const bool isParticleMask = (rtFlag & kMaskParticle) != 0;
+
+            if (isHand) {
+                if (!drawFirstPersonHands) continue;
+            } else if (!isWorldEntity && !(isPlayerBody && !isFirstPerson) && !isParticleMask) {
+                continue;
+            }
+
+            const auto *groupNames = entity->geometryGroupNames.get();
+            const uint32_t geomCount = entity->geometryCount;
+            if (entity->indexBufferAddresses->size() < geomCount ||
+                entity->positionBufferAddresses->size() < geomCount ||
+                entity->materialBufferAddresses->size() < geomCount ||
+                entity->indexCounts->size() < geomCount) {
+                continue;
+            }
+
+            for (uint32_t j = 0; j < geomCount; ++j) {
+                const uint32_t indexCount = (*entity->indexCounts)[j];
+                const uint64_t idxAddr = (*entity->indexBufferAddresses)[j];
+                const uint64_t posAddr = (*entity->positionBufferAddresses)[j];
+                const uint64_t matAddr = (*entity->materialBufferAddresses)[j];
+                if (indexCount == 0u || idxAddr == 0ull || posAddr == 0ull || matAddr == 0ull) continue;
+
+                std::string_view groupName;
+                if (groupNames != nullptr && j < groupNames->size()) {
+                    groupName = (*groupNames)[j];
+                }
+                const bool isText = groupName.rfind("text", 0) == 0;
+                // Under PARTICLE_MASK, rasterize sign text / name tags in T13; skip generic particles until M6.
+                if (!isHand && !isWorldEntity && !(isPlayerBody && !isFirstPerson) && !isText) {
+                    continue;
+                }
+
+                const uint32_t lastOffset = info.geometryBaseOffset + j;
+                const uint64_t lastIdxAddr =
+                    (info.hasPrevious && lastOffset < lastIdxAddrs.size()) ? lastIdxAddrs[lastOffset] : 0ull;
+                const uint64_t lastPosAddr =
+                    (info.hasPrevious && lastOffset < lastPosAddrs.size()) ? lastPosAddrs[lastOffset] : 0ull;
+                const bool hasPrevGeo = info.hasPrevious && lastIdxAddr != 0ull && lastPosAddr != 0ull;
+                const bool zOffsetForward = isText || (groupName == "entity_solid_z_offset_forward");
+
+                uint32_t eFlags = 0u;
+                if (isHand) eFlags |= kEntityFlagHand;
+                if (hasPrevGeo) eFlags |= kEntityFlagHasPrevGeo;
+                if (isText) eFlags |= kEntityFlagIsText;
+                if (zOffsetForward) eFlags |= kEntityFlagZOffsetForward;
+
+                const uint32_t drawIndex = static_cast<uint32_t>(entityDrawsCpu_.size());
+                EntityDrawRecord rec{};
+                rec.modelRow0 = transformRow(info.objectToWorld, 0);
+                rec.modelRow1 = transformRow(info.objectToWorld, 1);
+                rec.modelRow2 = transformRow(info.objectToWorld, 2);
+                rec.prevModelRow0 = transformRow(info.lastObjectToWorld, 0);
+                rec.prevModelRow1 = transformRow(info.lastObjectToWorld, 1);
+                rec.prevModelRow2 = transformRow(info.lastObjectToWorld, 2);
+                rec.indexAddr = idxAddr;
+                rec.posAddr = posAddr;
+                rec.matAddr = matAddr;
+                rec.lastIndexAddr = lastIdxAddr;
+                rec.lastPosAddr = lastPosAddr;
+                rec.flags = eFlags;
+                rec.pad0 = 0u;
+                entityDrawsCpu_.push_back(rec);
+
+                if (isHand) {
+                    handEntityCmds_.push_back(EntityDrawCmd{drawIndex, indexCount});
+                } else {
+                    worldEntityCmds_.push_back(EntityDrawCmd{drawIndex, indexCount});
+                }
+            }
+        }
+
+        if (!entityDrawsCpu_.empty()) {
+            if (entityDrawsCpu_.size() > frame.entityDrawCapacity) {
+                const size_t newCap = std::max(entityDrawsCpu_.size() + entityDrawsCpu_.size() / 2u,
+                                               frame.entityDrawCapacity * 2u);
+                frame.entityDrawCapacity = newCap;
+                frame.entityDrawBuffer = gpu::HostVisibleBuffer::create(
+                    framework->vma(), framework->device(), newCap * sizeof(EntityDrawRecord),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                frame.gbufferTable->bindBuffer(frame.entityDrawBuffer, 0, 2);
+            }
+            frame.entityDrawBuffer->uploadToBuffer(entityDrawsCpu_.data(),
+                                                   entityDrawsCpu_.size() * sizeof(EntityDrawRecord), 0);
+        }
+    }
+
+    // 3. Rasterize visible chunk sections, world entities, and first-person hands into the G-buffer.
     cmd->sync({
         {frame.albedoEmission, gpu::ImageUsage::ColorAttachment, 0, true},
         {frame.normalRoughness, gpu::ImageUsage::ColorAttachment, 0, true},
         {frame.materialId, gpu::ImageUsage::ColorAttachment, 0, true},
+        {frame.dynamicMotion, gpu::ImageUsage::ColorAttachment, 0, true},
         {frame.depth, gpu::ImageUsage::DepthAttachment, 0, true},
     });
 
@@ -587,6 +831,8 @@ void HybridModule::render(HybridModuleContext &context) {
     clearNormal.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
     VkClearValue clearMatId{};
     clearMatId.color.uint32[0] = 0u;
+    VkClearValue clearDynamicMotion{};
+    clearDynamicMotion.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
     VkClearValue clearDepth{};
     clearDepth.depthStencil = {0.0f, 0u};
 
@@ -594,7 +840,7 @@ void HybridModule::render(HybridModuleContext &context) {
         .renderPass = gbufferRenderPass_,
         .framebuffer = frame.framebuffer,
         .renderAreaExtent = {width_, height_},
-        .clearValues = {clearAlbedo, clearNormal, clearMatId, clearDepth},
+        .clearValues = {clearAlbedo, clearNormal, clearMatId, clearDynamicMotion, clearDepth},
     });
     cmd->bindGraphicsPipeline(gbufferPipeline_)
         ->bindDescriptorTable(frame.gbufferTable, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -665,6 +911,40 @@ void HybridModule::render(HybridModuleContext &context) {
             }
         }
     }
+
+    // 3b. World entities, block entities, dropped items, and sign text (Reverse-Z depth [0.0, 0.5]).
+    if (!worldEntityCmds_.empty()) {
+        cmd->bindGraphicsPipeline(entityGBufferPipeline_);
+        for (const EntityDrawCmd &draw : worldEntityCmds_) {
+            const HybridDrawPushConstants pc{
+                .indexAddr = 0ull,
+                .posAddr = 0ull,
+                .matAddr = 0ull,
+                .flags = 0u,
+                .sectionSlot = draw.drawIndex,
+                .sectionOffsetCamRel = glm::vec4(0.0f),
+            };
+            vkCmdPushConstants(vkCmd, gbufferLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            vkCmdDraw(vkCmd, draw.indexCount, 1u, 0u, 0u);
+        }
+    }
+
+    // 3c. First-person hands and held items (Reverse-Z depth [0.5, 1.0], always in front of world).
+    if (!handEntityCmds_.empty()) {
+        cmd->bindGraphicsPipeline(handGBufferPipeline_);
+        for (const EntityDrawCmd &draw : handEntityCmds_) {
+            const HybridDrawPushConstants pc{
+                .indexAddr = 0ull,
+                .posAddr = 0ull,
+                .matAddr = 0ull,
+                .flags = 0u,
+                .sectionSlot = draw.drawIndex,
+                .sectionOffsetCamRel = glm::vec4(0.0f),
+            };
+            vkCmdPushConstants(vkCmd, gbufferLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            vkCmdDraw(vkCmd, draw.indexCount, 1u, 0u, 0u);
+        }
+    }
     cmd->endRenderPass();
     GpuProfiler::mark(vkCmd, "hybrid:gbuffer");
 
@@ -675,6 +955,7 @@ void HybridModule::render(HybridModuleContext &context) {
         {frame.albedoEmission, gpu::ImageUsage::Sampled, kCompute},
         {frame.normalRoughness, gpu::ImageUsage::Sampled, kCompute},
         {frame.materialId, gpu::ImageUsage::Sampled, kCompute},
+        {frame.dynamicMotion, gpu::ImageUsage::Sampled, kCompute},
         {frame.outputs[Radiance], gpu::ImageUsage::StorageWrite, kCompute, true},
         {frame.outputs[LinearDepth], gpu::ImageUsage::StorageWrite, kCompute, true},
         {frame.outputs[FirstHitDepth], gpu::ImageUsage::StorageWrite, kCompute, true},
@@ -695,6 +976,8 @@ void HybridModule::render(HybridModuleContext &context) {
     GpuProfiler::mark(vkCmd, "hybrid:lighting");
 
     prevRasterViewProj_ = unjitteredViewProj;
+    prevHandRasterViewProj_ = unjitteredHandViewProj;
+    prevCameraView_ = worldUbo.cameraViewMat;
     prevCameraPos_ = cameraPos;
     hasPrevCamera_ = true;
 }

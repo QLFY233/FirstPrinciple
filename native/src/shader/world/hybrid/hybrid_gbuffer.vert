@@ -15,12 +15,19 @@ layout(std430, buffer_reference, buffer_reference_align = 8) readonly buffer Pos
 };
 
 layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
-    mat4 rasterViewProj; // Vulkan reverse-Z [1, 0] view-projection (jittered when use_jitter == true)
-    mat4 rasterView;     // undoRadianteViewFlip(cameraEffectedViewMat)
+    mat4 rasterViewProj;         // Vulkan reverse-Z [1, 0] world view-projection (jittered when use_jitter == true)
+    mat4 rasterView;             // undoRadianteViewFlip(cameraEffectedViewMat)
+    mat4 prevRasterViewProj;     // unjittered previous-frame reverse-Z world view-projection
+    mat4 handRasterViewProj;     // jittered reverse-Z first-person hand view-projection (with handFovScale)
+    mat4 prevHandRasterViewProj; // unjittered previous-frame reverse-Z hand view-projection
+    mat4 handCamFixedRot;        // transpose(mat3(lastCameraView)) * mat3(currCameraView)
+    mat4 textureMat;             // WorldUBO.textureMat for enchantment glint UV animation
+    vec4 cameraDelta;            // xyz = currCameraPos - prevCameraPos, w = 0
+    vec4 jitterAndScreen;        // xy = applied jitter in pixels, zw = width, height
     uint width;
     uint height;
-    uint flags;
-    uint pad0;
+    uint flags;                  // bit0 = hasPrevCamera
+    uint overlayTextureID;       // WorldUBO.overlayTextureID (mob hurt/creeper overlay)
 } frameUBO;
 
 layout(push_constant) uniform HybridDrawPushConstants {

@@ -162,6 +162,22 @@ inline glm::mat4 flipProjectionY(const glm::mat4 &proj) noexcept {
     return out;
 }
 
+// Applies Minecraft's first-person hand FOV ratio (WorldUBO.handFovScale = tan(hudFov/2) / tan(worldFov/2))
+// to a projection matrix by dividing clip XY (rows 0 and 1) by handFovScale before sub-pixel jitter,
+// keeping held items at Minecraft's fixed 70-degree HUD FOV regardless of the world FOV setting.
+inline glm::mat4 applyHandFovScale(const glm::mat4 &proj, float handFovScale) noexcept {
+    if (!std::isfinite(handFovScale) || handFovScale <= 1e-4f || std::fabs(handFovScale - 1.0f) < 1e-6f) {
+        return proj;
+    }
+    const float invScale = 1.0f / handFovScale;
+    glm::mat4 out = proj;
+    for (int col = 0; col < 4; ++col) {
+        out[col][0] *= invScale;
+        out[col][1] *= invScale;
+    }
+    return out;
+}
+
 // Applies sub-pixel Halton jitter (in pixels, matching WorldUBO.cameraJitter) to a Vulkan projection matrix.
 // Upstream raygen samples at pixelCenter = pixel + 0.5 + cameraJitter, so rasterization shifts clip XY by
 // (-2*jitter.x/width, -2*jitter.y/height) * w so pixel center (pixel + 0.5) samples the identical sub-pixel ray.

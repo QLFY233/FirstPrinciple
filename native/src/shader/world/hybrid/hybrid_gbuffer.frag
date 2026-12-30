@@ -21,10 +21,12 @@ layout(location = 8) in float inEmission;
 // Internal Hybrid G-buffer attachments:
 // 0: albedoEmission  (R8G8B8A8_UNORM, linear albedo rgb + encoded emission [0..16] in a)
 // 1: normalRoughness (R16G16B16A16_SFLOAT, world/cam-rel unit normal xyz + perceptual roughness w)
-// 2: materialId      (R32_UINT, 0 = sky, >= 1 = valid surface)
+// 2: materialId      (R32_UINT, low 16 bits = material class 0..N, high bits = dynamic/hand flags)
+// 3: dynamicMotion   (R16G16_SFLOAT, masked off for chunks via colorWriteMask = 0)
 layout(location = 0) out vec4 outAlbedoEmission;
 layout(location = 1) out vec4 outNormalRoughness;
 layout(location = 2) out uint outMaterialId;
+layout(location = 3) out vec2 outDynamicMotion;
 
 const uint kUseColorLayerBit = 1u << 0u;
 const uint kUseTextureBit = 1u << 1u;
@@ -79,4 +81,5 @@ void main() {
     outAlbedoEmission = vec4(clamp(linearRgb, 0.0, 1.0), emissionEnc);
     outNormalRoughness = vec4(N, clamp(inRoughness, 0.02, 1.0));
     outMaterialId = max(inMaterialId, 1u);
+    outDynamicMotion = vec2(0.0);
 }

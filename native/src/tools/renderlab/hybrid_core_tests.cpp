@@ -932,6 +932,21 @@ void testFrameContractHelpers() {
         const glm::vec4 rBase = revFromMc * glm::vec4(1.0f, 2.0f, -10.0f, 1.0f);
         const glm::vec4 rMod = revFlipJit * glm::vec4(1.0f, 2.0f, -10.0f, 1.0f);
         CHECK(std::fabs((rMod.z / rMod.w) - (rBase.z / rBase.w)) < 1e-6f);
+
+        // applyHandFovScale divides clip XY by handFovScale while leaving Z and W untouched.
+        const glm::mat4 handProj = hybrid_core::applyHandFovScale(revFromMc, 0.5f);
+        const glm::vec4 rHand = handProj * glm::vec4(1.0f, 2.0f, -10.0f, 1.0f);
+        CHECK(std::fabs(rHand.x - 2.0f * rBase.x) < 1e-5f);
+        CHECK(std::fabs(rHand.y - 2.0f * rBase.y) < 1e-5f);
+        CHECK(std::fabs(rHand.z - rBase.z) < 1e-6f);
+        CHECK(std::fabs(rHand.w - rBase.w) < 1e-6f);
+        // Invalid or non-positive handFovScale is ignored safely.
+        const glm::mat4 handInvalid = hybrid_core::applyHandFovScale(revFromMc, 0.0f);
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                CHECK(std::fabs(handInvalid[c][r] - revFromMc[c][r]) < 1e-6f);
+            }
+        }
     }
 
     // 4. HybridFrustum Gribb-Hartmann extraction & AABB culling in Vulkan [1, 0] reverse-Z clip space.

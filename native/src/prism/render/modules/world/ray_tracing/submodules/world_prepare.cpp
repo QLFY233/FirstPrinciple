@@ -419,6 +419,7 @@ void WorldPrepareContext::render() {
     const WorldPrepare::ChunkCache &cache = prepare->refreshChunkCache(*chunks);
     const WorldPrepare::LodWindow lod = prepare->refreshLodCoverage(*chunks, commandBuffer);
     auto entityBatch = entities->entityBatch();
+    entityBatch_ = entityBatch;
     const size_t chunkInstances = cache.instances.size();
     const size_t instanceCount = chunkInstances + (entityBatch != nullptr ? entityBatch->entities.size() : 0);
 
@@ -436,6 +437,7 @@ void WorldPrepareContext::render() {
     entityLastPositionAddresses_.clear();
     entityRayQueryGroups_.clear();
     entityTransforms_.clear();
+    entityDraws_.clear();
 
     // Every instance's transform of last frame is written straight into the table's staging memory.
     FrameTable &lastObjectToWorld = frameTable(Table::LastObjectToWorld);
@@ -592,6 +594,7 @@ void WorldPrepareContext::addEntityInstances(WorldPrepare &prepare,
         if (entity->hashCode != 0) prepare.recordEntity(entity->hashCode, entity, transform);
 
         // The motion vectors read last frame's geometry where it kept its size, and last frame's transform.
+        const uint32_t entityGeomOffset = static_cast<uint32_t>(entityLastIndexAddresses_.size());
         const WorldPrepare::EntityRecord *previous = prepare.previousEntity(entity->hashCode);
         const Entity *last = previous != nullptr ? previous->entity.get() : nullptr;
         const bool sameGeometries = last != nullptr && last->geometryCount == geometryCount;
@@ -602,6 +605,14 @@ void WorldPrepareContext::addEntityInstances(WorldPrepare &prepare,
             entityLastPositionAddresses_.push_back(kept ? (*last->positionBufferAddresses)[j] : 0);
         }
         *lastTransforms++ = previous != nullptr ? toMatrix(previous->transform) : glm::mat4(1.0f);
+
+        EntityDrawInfo drawInfo{};
+        drawInfo.entity = entity.get();
+        drawInfo.geometryBaseOffset = entityGeomOffset;
+        drawInfo.objectToWorld = transform;
+        drawInfo.lastObjectToWorld = previous != nullptr ? previous->transform : translation(0.0f, 0.0f, 0.0f);
+        drawInfo.hasPrevious = (previous != nullptr);
+        entityDraws_.push_back(drawInfo);
 
         entityBlasOffsets_.push_back(geometryBase);
         geometryBase += geometryCount;

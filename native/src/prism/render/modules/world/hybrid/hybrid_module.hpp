@@ -73,14 +73,39 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         std::shared_ptr<gpu::DeviceLocalImage> albedoEmission;
         std::shared_ptr<gpu::DeviceLocalImage> normalRoughness;
         std::shared_ptr<gpu::DeviceLocalImage> materialId;
+        std::shared_ptr<gpu::DeviceLocalImage> dynamicMotion;
         std::shared_ptr<gpu::DeviceLocalImage> depth;
         std::shared_ptr<gpu::Framebuffer> framebuffer;
 
-        // Per-frame uniforms & descriptor tables.
+        // Per-frame uniforms, entity draw SSBO & descriptor tables.
         std::shared_ptr<gpu::HostVisibleBuffer> gbufferFrameUbo;
+        std::shared_ptr<gpu::HostVisibleBuffer> entityDrawBuffer;
+        size_t entityDrawCapacity = 0;
         std::shared_ptr<gpu::HostVisibleBuffer> lightingUbo;
         std::shared_ptr<gpu::DescriptorTable> gbufferTable;
         std::shared_ptr<gpu::DescriptorTable> lightingTable;
+    };
+
+    // Matches hybrid_entity_gbuffer.vert HybridEntityDraw (std430, 144 bytes).
+    struct EntityDrawRecord {
+        glm::vec4 modelRow0;
+        glm::vec4 modelRow1;
+        glm::vec4 modelRow2;
+        glm::vec4 prevModelRow0;
+        glm::vec4 prevModelRow1;
+        glm::vec4 prevModelRow2;
+        uint64_t indexAddr;
+        uint64_t posAddr;
+        uint64_t matAddr;
+        uint64_t lastIndexAddr;
+        uint64_t lastPosAddr;
+        uint32_t flags;
+        uint32_t pad0;
+    };
+
+    struct EntityDrawCmd {
+        uint32_t drawIndex = 0;
+        uint32_t indexCount = 0;
     };
 
     void createRenderPass(const std::shared_ptr<gpu::Device> &device);
@@ -96,6 +121,8 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::atomic<uint32_t> debugView_{static_cast<uint32_t>(hybrid_core::HybridDebugView::Off)};
 
     glm::mat4 prevRasterViewProj_{1.0f};
+    glm::mat4 prevHandRasterViewProj_{1.0f};
+    glm::mat4 prevCameraView_{1.0f};
     glm::dvec3 prevCameraPos_{0.0};
     bool hasPrevCamera_ = false;
 
@@ -103,7 +130,13 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::shared_ptr<gpu::Sampler> gbufferSampler_;
     std::shared_ptr<gpu::RenderPass> gbufferRenderPass_;
     std::shared_ptr<gpu::GraphicsPipeline> gbufferPipeline_;
+    std::shared_ptr<gpu::GraphicsPipeline> entityGBufferPipeline_;
+    std::shared_ptr<gpu::GraphicsPipeline> handGBufferPipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
+
+    std::vector<EntityDrawRecord> entityDrawsCpu_;
+    std::vector<EntityDrawCmd> worldEntityCmds_;
+    std::vector<EntityDrawCmd> handEntityCmds_;
 
     std::vector<Frame> frames_;
     std::vector<std::shared_ptr<WorldModuleContext>> contexts_;

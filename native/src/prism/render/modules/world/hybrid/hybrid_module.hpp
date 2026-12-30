@@ -160,14 +160,18 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::shared_ptr<gpu::RenderPass> gbufferRenderPass_;
     std::shared_ptr<gpu::RenderPass> transparentRenderPass_;
     std::shared_ptr<gpu::GraphicsPipeline> gbufferPipeline_;
+    std::shared_ptr<gpu::GraphicsPipeline> doubleSidedGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> windyGBufferPipeline_;
+    std::shared_ptr<gpu::GraphicsPipeline> windyDoubleSidedGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> entityGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> handGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> transparentPipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
     std::shared_ptr<gpu::ComputePipeline> transparentCompositePipeline_;
 
+    std::vector<WindyChunkDrawCmd> doubleSidedChunkCmds_;
     std::vector<WindyChunkDrawCmd> windyChunkCmds_;
+    std::vector<WindyChunkDrawCmd> windyDoubleSidedChunkCmds_;
     std::vector<WindyChunkDrawCmd> transparentChunkCmds_;
     std::vector<EntityDrawRecord> entityDrawsCpu_;
     std::vector<EntityDrawCmd> worldEntityCmds_;

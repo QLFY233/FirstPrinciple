@@ -52,6 +52,8 @@ public final class ChunkManager {
     static final int VERTEX_FORMAT_PBR = 12;
     public static final int GEOMETRY_TYPE_WORLD_SOLID = 1;
     public static final int GEOMETRY_TYPE_WORLD_TRANSPARENT = 2;
+    /** Geometry group name for canonical shared interior leaf faces rendered double-sided in Hybrid. */
+    static final String DOUBLE_SIDED_CUTOUT_GROUP = "cutout_double_sided";
     /**
      * Slots past the section grid, lent to far terrain that is not in Minecraft's sections (Distant Horizons LODs,
      * see compat.distanthorizons). They are traced like any section, but no section coordinate ever maps to one.
@@ -598,11 +600,15 @@ public final class ChunkManager {
             if (scratch.dropInwardFaces && facesInward(quad)) {
                 return;
             }
-            if (scratch.adjacentCullMask != 0) {
-                Direction dir = quad.direction();
-                if ((scratch.adjacentCullMask & (1 << dir.ordinal())) != 0 && liesOnBlockBoundary(quad, dir)) {
+            Direction dir = quad.direction();
+            int dirBit = 1 << dir.ordinal();
+            boolean onBoundary = false;
+            if (((scratch.adjacentCullMask | scratch.doubleSidedLeafMask) & dirBit) != 0
+                && liesOnBlockBoundary(quad, dir)) {
+                if ((scratch.adjacentCullMask & dirBit) != 0) {
                     return;
                 }
+                onBoundary = true;
             }
             if (scratch.torchHalo && isTorchHalo(quad)) {
                 // Seen through, with a glow of its own that lights nothing (the torch's point light does).
@@ -626,13 +632,18 @@ public final class ChunkManager {
             }
             // Powered dust's own quads (not the overlay drawn over it) glow by its power and cast light from the face
             // turned toward its block, the one lying open on the floor or wall it is on.
+            ChunkSectionLayer resolvedLayer = layerOf(quad, scratch);
+            boolean doubleSidedLeaf = onBoundary && (scratch.doubleSidedLeafMask & dirBit) != 0
+                && resolvedLayer == ChunkSectionLayer.CUTOUT && !scratch.blockIsUnlit && scratch.dustPower < 0;
             PBRVertexWriter quadWriter = scratch.dustPower > 0 && RedstoneGlow.isDust(quad)
                 ? scratch.glowWriter(quad.materialInfo().layer(), atlasId)
                     .albedoEmission(RedstoneGlow.seenGlow(scratch.dustPower))
                     .castColor(RedstoneGlow.castColor(scratch.dustPower))
                     .castLight(facesInward(quad) ? RedstoneGlow.castLight(scratch.dustPower, quad.materialInfo().sprite())
                         : 0.0f)
-                : scratch.writer(layerOf(quad, scratch), atlasId);
+                : doubleSidedLeaf
+                    ? scratch.doubleSidedLeafWriter(atlasId)
+                    : scratch.writer(resolvedLayer, atlasId);
             // A second face on the plane of one already written (the grass block's tinted side overlay over its side
             // texture) would tie with it for every ray: the tracer showed the untinted base on some blocks and the
             // overlay on others. Lifted a hair, the overlay always wins, as it is drawn over the base in vanilla.
@@ -684,11 +695,30 @@ public final class ChunkManager {
             scratch.blockIsThin = isThin(blockState);
             scratch.blockIsPane = scratch.blockIsGlass && isGlassPane(blockState);
             scratch.adjacentCullMask = 0;
+            scratch.doubleSidedLeafMask = 0;
             if (hybridCull) {
                 if (scratch.blockIsLeaves) {
+                    int neighborMask = 0;
                     for (Direction d : Direction.values()) {
                         if (isLeaves(region.getBlockState(pos.relative(d)))) {
-                            scratch.adjacentCullMask |= (1 << d.ordinal());
+                            neighborMask |= (1 << d.ordinal());
+                        }
+                    }
+                    // RenderSectionRegion covers a 3x3x3 section neighborhood (16 blocks padding per side), so
+                    // pos.relative(d, 2) always stays within [-2, 17] relative to the section origin (offset -1..+1).
+                    for (Direction d : Direction.values()) {
+                        int bit = 1 << d.ordinal();
+                        if ((neighborMask & bit) == 0) {
+                            continue;
+                        }
+                        boolean backIsLeaves = (neighborMask & (1 << d.getOpposite().ordinal())) != 0;
+                        boolean front2IsLeaves = isLeaves(region.getBlockState(pos.relative(d, 2)));
+                        boolean positive = d.getAxisDirection() == Direction.AxisDirection.POSITIVE;
+                        if (HybridLeafCulling.shouldCullFace(backIsLeaves, true, front2IsLeaves, positive)) {
+                            scratch.adjacentCullMask |= bit;
+                        } else if (HybridLeafCulling.isSharedTwoThickFace(backIsLeaves, true, front2IsLeaves,
+                            positive)) {
+                            scratch.doubleSidedLeafMask |= bit;
                         }
                     }
                 } else if (scratch.blockIsGlass) {
@@ -1009,6 +1039,7 @@ public final class ChunkManager {
         SectionCompileScratch scratch, int atlasId, boolean important) {
         List<ChunkSectionLayer> layers = new ArrayList<>();
         List<PBRVertexWriter> layerWriters = new ArrayList<>();
+        List<String> layerNames = new ArrayList<>();
         for (EnumMap<ChunkSectionLayer, PBRVertexWriter> writers
             : List.of(scratch.writers, scratch.unlitWriters, scratch.glowWriters)) {
             for (Map.Entry<ChunkSectionLayer, PBRVertexWriter> entry : writers.entrySet()) {
@@ -1016,7 +1047,17 @@ public final class ChunkManager {
                 if (entry.getValue().vertexCount() > 0) {
                     layers.add(entry.getKey());
                     layerWriters.add(entry.getValue());
+                    layerNames.add(entry.getKey().label());
                 }
+            }
+        }
+        // Canonical shared middle faces of 2-block-thick leaf canopies in Hybrid, rendered double-sided.
+        if (scratch.doubleSidedLeafWriter != null) {
+            scratch.doubleSidedLeafWriter.finish();
+            if (scratch.doubleSidedLeafWriter.vertexCount() > 0) {
+                layers.add(ChunkSectionLayer.CUTOUT);
+                layerWriters.add(scratch.doubleSidedLeafWriter);
+                layerNames.add(DOUBLE_SIDED_CUTOUT_GROUP);
             }
         }
         // The point light markers, a geometry of their own (BedrockPointLights): never hit, only read for lights.
@@ -1024,6 +1065,7 @@ public final class ChunkManager {
             scratch.pointLightWriter.finish();
             layers.add(ChunkSectionLayer.TRANSLUCENT);
             layerWriters.add(scratch.pointLightWriter);
+            layerNames.add(ChunkSectionLayer.TRANSLUCENT.label());
         }
 
         if (layers.isEmpty()) {
@@ -1041,7 +1083,7 @@ public final class ChunkManager {
             PBRVertexWriter writer = layerWriters.get(i);
             geometryTypes[i] = layer == ChunkSectionLayer.SOLID ? GEOMETRY_TYPE_WORLD_SOLID
                 : GEOMETRY_TYPE_WORLD_TRANSPARENT;
-            names[i] = layer.label();
+            names[i] = layerNames.get(i);
             vertexCounts[i] = writer.vertexCount();
             long size = (long) writer.vertexCount() * PBRVertexWriter.STRIDE;
             vertices[i] = MemoryUtil.nmemAllocChecked(size);
@@ -1076,6 +1118,8 @@ public final class ChunkManager {
             new EnumMap<>(ChunkSectionLayer.class);
         /** The power of the redstone dust being written, or -1 when the block is not dust; see RedstoneGlow. */
         private int dustPower = -1;
+        /** Canonical shared middle faces of 2-block-thick leaf canopies in Hybrid, kept separate for double-sided raster. */
+        private PBRVertexWriter doubleSidedLeafWriter;
         /** The markers of Bedrock's point lights (BedrockPointLights), apart from any surface. */
         private PBRVertexWriter pointLightWriter;
         private ModelBlockRenderer blockRenderer;
@@ -1169,6 +1213,7 @@ public final class ChunkManager {
         private boolean paneCapUp;
         private boolean paneCapDown;
         private int adjacentCullMask;
+        private int doubleSidedLeafMask;
         private Direction fluidPrevDir;
         private float fluidPrevX;
         private float fluidPrevY;
@@ -1230,6 +1275,9 @@ public final class ChunkManager {
             for (PBRVertexWriter writer : this.glowWriters.values()) {
                 writer.reset();
             }
+            if (this.doubleSidedLeafWriter != null) {
+                this.doubleSidedLeafWriter.reset();
+            }
             if (this.pointLightWriter != null) {
                 this.pointLightWriter.reset();
             }
@@ -1268,6 +1316,17 @@ public final class ChunkManager {
                 writer = new PBRVertexWriter(4096);
                 writers.put(layer, writer);
             }
+            return configureWriter(writer, layer, atlasId);
+        }
+
+        PBRVertexWriter doubleSidedLeafWriter(int atlasId) {
+            if (this.doubleSidedLeafWriter == null) {
+                this.doubleSidedLeafWriter = new PBRVertexWriter(1024);
+            }
+            return configureWriter(this.doubleSidedLeafWriter, ChunkSectionLayer.CUTOUT, atlasId);
+        }
+
+        private PBRVertexWriter configureWriter(PBRVertexWriter writer, ChunkSectionLayer layer, int atlasId) {
             writer.textureId(atlasId).alphaMode(alphaModeOf(layer)).coordinate(0).water(false).lava(false).glass(this.blockIsGlass).plant(this.blockIsPlant).leaves(this.blockIsLeaves).frost(this.blockIsFrost)
                 .thin(this.blockIsThin).glassPane(this.blockIsPane, this.paneCapUp, this.paneCapDown).blend(this.blockIsBlend)
                 .unlit(this.blockIsUnlit).castScale(this.blockCastScale).castHue(this.blockCastHue).wind(this.windKind, this.windBaseY, this.windRise, this.windScale, this.windColumn);

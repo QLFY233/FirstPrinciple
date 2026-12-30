@@ -560,7 +560,9 @@ void HybridModule::bindTexture(std::shared_ptr<gpu::Sampler> sampler,
 void HybridModule::preClose() {
     contexts_.clear();
     gbufferPipeline_ = nullptr;
+    doubleSidedGBufferPipeline_ = nullptr;
     windyGBufferPipeline_ = nullptr;
+    windyDoubleSidedGBufferPipeline_ = nullptr;
     entityGBufferPipeline_ = nullptr;
     handGBufferPipeline_ = nullptr;
     transparentPipeline_ = nullptr;
@@ -837,6 +839,11 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
     VkPipelineRasterizationStateCreateInfo chunkRaster = raster;
     chunkRaster.cullMode = VK_CULL_MODE_BACK_BIT;
 
+    // Canonical shared middle faces of 2-block-thick leaf canopies ("cutout_double_sided") disable back-face culling
+    // so a single plane is visible from both sides without duplicate geometry or affecting opaque/crossed blocks.
+    VkPipelineRasterizationStateCreateInfo chunkDoubleSidedRaster = raster;
+    chunkDoubleSidedRaster.cullMode = VK_CULL_MODE_NONE;
+
     // Chunks and world entities share Reverse-Z depth range [0.0, 0.5]; first-person hands use [0.5, 1.0]
     // so held items always pass in front of walls while still self-depth-testing against each other.
     gbufferPipeline_ =
@@ -859,6 +866,26 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .definePipelineLayout(frames_.front().gbufferTable)
             .build(device);
 
+    doubleSidedGBufferPipeline_ =
+        gpu::GraphicsPipelineBuilder{}
+            .defineRenderPass(gbufferRenderPass_, 0)
+            .beginShaderStage()
+            .defineShaderStage(vertShader, VK_SHADER_STAGE_VERTEX_BIT)
+            .defineShaderStage(fragShader, VK_SHADER_STAGE_FRAGMENT_BIT)
+            .endShaderStage()
+            .defineVertexInputState<void>()
+            .defineViewportScissorState(makeViewport(0.0f, 0.5f))
+            .defineRasterizationState(chunkDoubleSidedRaster)
+            .defineDepthStencilState(reverseZDepth)
+            .beginColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineColorBlendAttachmentState(noWriteBlend)
+            .endColorBlendAttachmentState()
+            .definePipelineLayout(frames_.front().gbufferTable)
+            .build(device);
+
     // Windy chunk geometries enable attachment 3 (dynamicMotion) writes so swaying foliage supplies exact
     // per-pixel wind motion vectors without adding write bandwidth to static terrain.
     windyGBufferPipeline_ =
@@ -871,6 +898,26 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .defineVertexInputState<void>()
             .defineViewportScissorState(makeViewport(0.0f, 0.5f))
             .defineRasterizationState(chunkRaster)
+            .defineDepthStencilState(reverseZDepth)
+            .beginColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .defineDefaultColorBlendAttachmentState()
+            .endColorBlendAttachmentState()
+            .definePipelineLayout(frames_.front().gbufferTable)
+            .build(device);
+
+    windyDoubleSidedGBufferPipeline_ =
+        gpu::GraphicsPipelineBuilder{}
+            .defineRenderPass(gbufferRenderPass_, 0)
+            .beginShaderStage()
+            .defineShaderStage(vertShader, VK_SHADER_STAGE_VERTEX_BIT)
+            .defineShaderStage(fragShader, VK_SHADER_STAGE_FRAGMENT_BIT)
+            .endShaderStage()
+            .defineVertexInputState<void>()
+            .defineViewportScissorState(makeViewport(0.0f, 0.5f))
+            .defineRasterizationState(chunkDoubleSidedRaster)
             .defineDepthStencilState(reverseZDepth)
             .beginColorBlendAttachmentState()
             .defineDefaultColorBlendAttachmentState()
@@ -996,9 +1043,11 @@ void HybridModule::render(HybridModuleContext &context) {
     auto buffers = Renderer::instance().buffers();
     auto chunks = world != nullptr ? world->chunks() : nullptr;
     if (framework == nullptr || world == nullptr || buffers == nullptr || chunks == nullptr ||
-        context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr || windyGBufferPipeline_ == nullptr ||
-        entityGBufferPipeline_ == nullptr || handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr ||
-        lightingPipeline_ == nullptr || transparentCompositePipeline_ == nullptr) {
+        context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr ||
+        doubleSidedGBufferPipeline_ == nullptr || windyGBufferPipeline_ == nullptr ||
+        windyDoubleSidedGBufferPipeline_ == nullptr || entityGBufferPipeline_ == nullptr ||
+        handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr || lightingPipeline_ == nullptr ||
+        transparentCompositePipeline_ == nullptr) {
         return;
     }
 
@@ -1274,7 +1323,9 @@ void HybridModule::render(HybridModuleContext &context) {
 
     const hybrid_core::HybridFrustum frustum = hybrid_core::HybridFrustum::extractVulkan(unjitteredViewProj);
     const VkPipelineLayout gbufferLayout = frame.gbufferTable->vkPipelineLayout();
+    doubleSidedChunkCmds_.clear();
     windyChunkCmds_.clear();
+    windyDoubleSidedChunkCmds_.clear();
     transparentChunkCmds_.clear();
     {
         std::unique_lock<std::recursive_mutex> chunksLock(chunks->mutex());
@@ -1330,6 +1381,7 @@ void HybridModule::render(HybridModuleContext &context) {
                     groupName = (*groupNames)[g];
                 }
                 const bool isTranslucentGroup = (groupName == "translucent");
+                const bool isDoubleSidedGroup = (groupName == "cutout_double_sided");
 
                 uint32_t flags = (static_cast<uint32_t>(meta.geometryType) & 0xFFu) << 8u;
                 if (meta.shortIndices) flags |= kDrawFlagShortIndices;
@@ -1338,7 +1390,8 @@ void HybridModule::render(HybridModuleContext &context) {
 
                 // Water, stained glass, ice/slime/honey ("translucent") and clear glass ("cutout") enter the
                 // forward transparent pass; hybrid_transparent.vert early-culls non-glass cutout triangles.
-                if (meta.geometryType == World::WORLD_TRANSPARENT) {
+                // Double-sided shared leaf faces ("cutout_double_sided") are strictly cutout leaves and skip it.
+                if (meta.geometryType == World::WORLD_TRANSPARENT && !isDoubleSidedGroup) {
                     transparentChunkCmds_.push_back(WindyChunkDrawCmd{
                         .indexAddr = baseAddr + meta.indexOffset,
                         .posAddr = baseAddr + meta.positionOffset,
@@ -1355,7 +1408,21 @@ void HybridModule::render(HybridModuleContext &context) {
 
                 if (meta.windy && (worldUbo.windStrength > 0.0f || prevWindStrength_ > 0.0f)) {
                     flags |= kDrawFlagWindy;
-                    windyChunkCmds_.push_back(WindyChunkDrawCmd{
+                    auto &cmds = isDoubleSidedGroup ? windyDoubleSidedChunkCmds_ : windyChunkCmds_;
+                    cmds.push_back(WindyChunkDrawCmd{
+                        .indexAddr = baseAddr + meta.indexOffset,
+                        .posAddr = baseAddr + meta.positionOffset,
+                        .matAddr = baseAddr + meta.materialOffset,
+                        .flags = flags,
+                        .sectionSlot = static_cast<uint32_t>(i),
+                        .indexCount = meta.indexCount,
+                        .sectionOffsetCamRel = glm::vec4(relX, relY, relZ, 0.0f),
+                    });
+                    continue;
+                }
+
+                if (isDoubleSidedGroup) {
+                    doubleSidedChunkCmds_.push_back(WindyChunkDrawCmd{
                         .indexAddr = baseAddr + meta.indexOffset,
                         .posAddr = baseAddr + meta.positionOffset,
                         .matAddr = baseAddr + meta.materialOffset,
@@ -1381,10 +1448,44 @@ void HybridModule::render(HybridModuleContext &context) {
         }
     }
 
+    // 3a1. Static double-sided shared leaf faces (canonical middle plane of 2-block-thick canopies).
+    if (!doubleSidedChunkCmds_.empty()) {
+        cmd->bindGraphicsPipeline(doubleSidedGBufferPipeline_);
+        for (const WindyChunkDrawCmd &draw : doubleSidedChunkCmds_) {
+            const HybridDrawPushConstants pc{
+                .indexAddr = draw.indexAddr,
+                .posAddr = draw.posAddr,
+                .matAddr = draw.matAddr,
+                .flags = draw.flags,
+                .sectionSlot = draw.sectionSlot,
+                .sectionOffsetCamRel = draw.sectionOffsetCamRel,
+            };
+            vkCmdPushConstants(vkCmd, gbufferLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            vkCmdDraw(vkCmd, draw.indexCount, 1u, 0u, 0u);
+        }
+    }
+
     // 3a2. Windy foliage chunk geometries (dynamicMotion write enabled for swaying leaves & plants).
     if (!windyChunkCmds_.empty()) {
         cmd->bindGraphicsPipeline(windyGBufferPipeline_);
         for (const WindyChunkDrawCmd &draw : windyChunkCmds_) {
+            const HybridDrawPushConstants pc{
+                .indexAddr = draw.indexAddr,
+                .posAddr = draw.posAddr,
+                .matAddr = draw.matAddr,
+                .flags = draw.flags,
+                .sectionSlot = draw.sectionSlot,
+                .sectionOffsetCamRel = draw.sectionOffsetCamRel,
+            };
+            vkCmdPushConstants(vkCmd, gbufferLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            vkCmdDraw(vkCmd, draw.indexCount, 1u, 0u, 0u);
+        }
+    }
+
+    // 3a3. Windy double-sided shared leaf faces (dynamicMotion write enabled + no back-face culling).
+    if (!windyDoubleSidedChunkCmds_.empty()) {
+        cmd->bindGraphicsPipeline(windyDoubleSidedGBufferPipeline_);
+        for (const WindyChunkDrawCmd &draw : windyDoubleSidedChunkCmds_) {
             const HybridDrawPushConstants pc{
                 .indexAddr = draw.indexAddr,
                 .posAddr = draw.posAddr,

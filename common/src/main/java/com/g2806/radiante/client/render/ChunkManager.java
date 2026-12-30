@@ -338,8 +338,7 @@ public final class ChunkManager {
             faceShading = shading;
             forceAllDirty = true;
         }
-        boolean windOn = com.g2806.radiante.client.pipeline.PipelineSettings.isShaderPackToggleOn(
-            com.g2806.radiante.client.pipeline.RtAttributes.WIND_ATTRIBUTE);
+        boolean windOn = com.g2806.radiante.client.pipeline.PipelineSettings.isWindEnabled();
         if (windOn != wind) {
             wind = windOn;
             forceAllDirty = true;

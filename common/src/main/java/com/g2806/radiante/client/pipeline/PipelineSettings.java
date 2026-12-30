@@ -242,8 +242,16 @@ public final class PipelineSettings {
         return isShaderPackToggleOn(RtAttributes.BEDROCK_MATERIALS_ATTRIBUTE);
     }
 
+    /** Whether foliage wind is active (meshes carry wind codes and the GPU wind pass runs). */
+    public static boolean isWindEnabled() {
+        return Pipeline.usesHybrid() || isShaderPackToggleOn(RtAttributes.WIND_ATTRIBUTE);
+    }
+
     /** The wind's strength for this frame (WorldUBO.windStrength): the slider, or 0 with wind off or not offered. */
     public static float windStrength() {
+        if (Pipeline.usesHybrid()) {
+            return 1.0f;
+        }
         if (!isShaderPackToggleOn(RtAttributes.WIND_ATTRIBUTE)) {
             return 0.0f;
         }

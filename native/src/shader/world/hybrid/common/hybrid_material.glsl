@@ -13,6 +13,7 @@ const uint HYBRID_SURF_USE_TEXTURE = 1u << 1u;
 const uint HYBRID_SURF_USE_OVERLAY = 1u << 2u;
 const uint HYBRID_SURF_USE_GLINT = 1u << 3u;
 const uint HYBRID_SURF_USE_NORM = 1u << 4u;
+const uint HYBRID_SURF_USE_LIGHT = 1u << 5u;
 const uint HYBRID_SURF_FROST = 1u << 6u;
 const uint HYBRID_SURF_ALPHA_SHIFT = 8u;
 const uint HYBRID_SURF_EMISSION_OVERRIDE = 1u << 16u;
@@ -32,9 +33,11 @@ const uint HYBRID_SURF_GLOW_LIGHT = 1u << 31u;
 //   bit      16 : dynamic motion present in dynamicMotion attachment
 //   bit      17 : first-person hand / held item (depth partitioned in [0.5, 1.0])
 //   bits 18..25 : 8-bit perceptual metallic [0..255]
+//   bits 26..31 : 6-bit Minecraft skyLight [0..63] (0 = sealed cave/darkroom, 63 = open sky)
 const uint HYBRID_MAT_FLAG_DYNAMIC_MOTION = 1u << 16u;
 const uint HYBRID_MAT_FLAG_HAND = 1u << 17u;
 const uint HYBRID_MAT_METALLIC_SHIFT = 18u;
+const uint HYBRID_MAT_SKYLIGHT_SHIFT = 26u;
 
 // Vertex glow sentinels matching upstream radiante-pt/common/block_light_data.glsl.
 const float HYBRID_OWN_COLOURS_MARK = -500.0;
@@ -55,13 +58,66 @@ float hybridDecodeEmission(float encoded) {
     return e * e * HYBRID_MAX_ENCODED_EMISSION;
 }
 
-uint hybridPackMaterialWord(uint matId, float metallic, uint extraFlags) {
+uint hybridPackMaterialWord(uint matId, float metallic, float skyLight, uint extraFlags) {
     uint mByte = uint(clamp(round(clamp(metallic, 0.0, 1.0) * 255.0), 0.0, 255.0));
-    return (max(matId, 1u) & 0xFFFFu) | extraFlags | (mByte << HYBRID_MAT_METALLIC_SHIFT);
+    uint sBits = uint(clamp(round(clamp(skyLight, 0.0, 1.0) * 63.0), 0.0, 63.0));
+    return (max(matId, 1u) & 0xFFFFu) | extraFlags | (mByte << HYBRID_MAT_METALLIC_SHIFT) |
+           (sBits << HYBRID_MAT_SKYLIGHT_SHIFT);
+}
+
+uint hybridPackMaterialWord(uint matId, float metallic, uint extraFlags) {
+    return hybridPackMaterialWord(matId, metallic, 1.0, extraFlags);
 }
 
 float hybridUnpackMetallic(uint matWord) {
     return float((matWord >> HYBRID_MAT_METALLIC_SHIFT) & 0xFFu) / 255.0;
+}
+
+float hybridUnpackSkyLight(uint matWord) {
+    return float((matWord >> HYBRID_MAT_SKYLIGHT_SHIFT) & 0x3Fu) / 63.0;
+}
+
+// Decodes Minecraft vertex skyLight [0..1] from PackedMaterialVertex.light (sky channel is 0..240 in high 16 bits).
+float hybridDecodeVertexSkyLight(uint packedLight, uint packedData) {
+    if ((packedData & HYBRID_SURF_USE_LIGHT) == 0u) {
+        return 1.0;
+    }
+    bool overridden = (packedData & HYBRID_SURF_EMISSION_OVERRIDE) != 0u;
+    uint skyRaw = overridden ? ((packedLight >> 16u) & 255u) : (packedLight >> 16u);
+    return clamp(float(skyRaw) / 240.0, 0.0, 1.0);
+}
+
+// Shared per-texel linear RGB transmittance for stained/tinted/frosted glass (used by both forward glass pass
+// and RT sun shadows). Preserves border/streak alpha texture variation and gives white/gray glass realistic
+// frosted attenuation so white/gray stained glass is visible and casts soft shadows instead of vanishing.
+vec3 hybridStainedGlassTransmittance(vec3 srgbRgb, float alpha) {
+    if (alpha < 0.05) {
+        return vec3(1.0);
+    }
+    vec3 clamped = clamp(srgbRgb, vec3(0.0), vec3(1.0));
+    float maxC = max(clamped.r, max(clamped.g, clamped.b));
+    float minC = min(clamped.r, min(clamped.g, clamped.b));
+    float sat = (maxC > 1e-3) ? ((maxC - minC) / maxC) : 0.0;
+
+    // Hue-preserving filter for colored glass (matches labpbr.glsl glassTint).
+    vec3 hueTint = clamp(glassTint(clamped, alpha), vec3(0.0), vec3(1.0));
+    // Convert sRGB tint to linear light using fast exact curve (avoids requiring color_space.glsl include order).
+    vec3 linHue = mix(pow((hueTint + 0.055) / 1.055, vec3(2.4)), hueTint / 12.92,
+                      lessThanEqual(hueTint, vec3(0.04045)));
+
+    // Preserve border & diagonal glint texture detail (vanilla stained glass body ~0.38, glint ~0.55, border ~0.71).
+    float borderMask = smoothstep(0.42, 0.72, alpha);
+    float borderAtten = mix(1.0, 0.48, borderMask);
+
+    // Achromatic / low-saturation glass (white, light gray, gray, black) scatters & absorbs light instead of
+    // passing 100% through like clear glass; darker gray absorbs more than white.
+    float neutralWeight = 1.0 - smoothstep(0.12, 0.40, sat);
+    float whiteTrans = 1.0 - clamp(alpha * 0.95, 0.0, 0.65);
+    float darkTrans = clamp(0.14 + maxC * 0.48, 0.14, 0.62);
+    float neutralTrans = mix(whiteTrans, darkTrans, smoothstep(0.15, 0.75, 1.0 - maxC));
+    float achromaticScale = mix(1.0, neutralTrans, neutralWeight);
+
+    return clamp(linHue * borderAtten * achromaticScale, vec3(0.02), vec3(1.0));
 }
 
 // Decodes per-vertex albedoEmission while filtering upstream sentinels (animatedTexture, modelGlow, ownColours).

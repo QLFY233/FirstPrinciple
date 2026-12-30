@@ -98,6 +98,8 @@ public final class ChunkManager {
     static volatile boolean glassFrost;
     static volatile boolean seamlessBlocks;
     static volatile boolean seamlessPanes;
+    /** Hybrid-only interior culling for adjacent leaves, glass blocks and glass panes. */
+    static volatile boolean hybridAdjacentCull;
     /**
      * Newest build handed out for each section. A synchronous rebuild can overtake an older one still running in
      * the background, and the older one must not land on top of it afterwards.
@@ -343,6 +345,11 @@ public final class ChunkManager {
             wind = windOn;
             forceAllDirty = true;
         }
+        boolean hybridCull = com.g2806.radiante.client.pipeline.Pipeline.usesHybrid();
+        if (hybridCull != hybridAdjacentCull) {
+            hybridAdjacentCull = hybridCull;
+            forceAllDirty = true;
+        }
         // Frost on glass is meshed (GlassFrost): whether it is on, and which glass Seamless Glass joins, change what
         // every glass block's section holds.
         boolean frost = Options.snowAccumulation;
@@ -583,12 +590,19 @@ public final class ChunkManager {
         // divided back out unless it is wanted (FACE_SHADING_ATTRIBUTE): the colour left is the block's tint alone.
         boolean unshade = !faceShading;
         boolean windOn = wind;
+        boolean hybridCull = hybridAdjacentCull;
         // The lights Bedrock RTX adds at torches, lanterns and end rods, where blocks cast their glow as it does.
         boolean pointLights = com.g2806.radiante.client.pipeline.PipelineSettings.castsBedrockGlow();
         net.minecraft.world.level.CardinalLighting cardinal = region.cardinalLighting();
         BlockQuadOutput quadOutput = (x, y, z, quad, instance) -> {
             if (scratch.dropInwardFaces && facesInward(quad)) {
                 return;
+            }
+            if (scratch.adjacentCullMask != 0) {
+                Direction dir = quad.direction();
+                if ((scratch.adjacentCullMask & (1 << dir.ordinal())) != 0 && liesOnBlockBoundary(quad, dir)) {
+                    return;
+                }
             }
             if (scratch.torchHalo && isTorchHalo(quad)) {
                 // Seen through, with a glow of its own that lights nothing (the torch's point light does).
@@ -658,6 +672,33 @@ public final class ChunkManager {
             scratch.blockIsFrost = isFrost(blockState);
             scratch.blockIsThin = isThin(blockState);
             scratch.blockIsPane = scratch.blockIsGlass && isGlassPane(blockState);
+            scratch.adjacentCullMask = 0;
+            if (hybridCull) {
+                if (scratch.blockIsLeaves) {
+                    for (Direction d : Direction.values()) {
+                        if (isLeaves(region.getBlockState(pos.relative(d)))) {
+                            scratch.adjacentCullMask |= (1 << d.ordinal());
+                        }
+                    }
+                } else if (scratch.blockIsGlass) {
+                    if (scratch.blockIsPane) {
+                        for (Direction d : Direction.values()) {
+                            BlockState nb = region.getBlockState(pos.relative(d));
+                            boolean cull = d.getAxis().isVertical() ? isGlassPane(nb) : isGlass(nb);
+                            if (cull) {
+                                scratch.adjacentCullMask |= (1 << d.ordinal());
+                            }
+                        }
+                    } else {
+                        for (Direction d : Direction.values()) {
+                            BlockState nb = region.getBlockState(pos.relative(d));
+                            if (isGlass(nb) && !isGlassPane(nb)) {
+                                scratch.adjacentCullMask |= (1 << d.ordinal());
+                            }
+                        }
+                    }
+                }
+            }
             scratch.windKind = PBRVertexWriter.WIND_NONE;
             if (windOn) {
                 setWind(scratch, region, pos, blockState, SectionPos.sectionRelative(pos.getY()));
@@ -781,6 +822,22 @@ public final class ChunkManager {
         Direction direction = quad.direction();
         return direction.getStepX() * (corner.x() - 0.5f) + direction.getStepY() * (corner.y() - 0.5f)
             + direction.getStepZ() * (corner.z() - 0.5f) < 0.0f;
+    }
+
+    /** True when all four vertices of a quad lie on the outer unit-cube face for {@code direction}. */
+    static boolean liesOnBlockBoundary(BakedQuad quad, Direction direction) {
+        int sx = direction.getStepX();
+        int sy = direction.getStepY();
+        int sz = direction.getStepZ();
+        float target = (sx + sy + sz) > 0 ? 1.0f : 0.0f;
+        for (int v = 0; v < 4; v++) {
+            Vector3fc p = quad.position(v);
+            float coord = sx != 0 ? p.x() : (sy != 0 ? p.y() : p.z());
+            if (Math.abs(coord - target) > 1e-3f) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** How many sections the renderer holds geometry for. Minecraft's own count reads zero while it is off. */
@@ -1098,6 +1155,7 @@ public final class ChunkManager {
         private boolean blockIsPane;
         private boolean paneCapUp;
         private boolean paneCapDown;
+        private int adjacentCullMask;
         private final List<BakedQuad> panelQuads = new ArrayList<>();
         /** The block's faces are kept for the frost laid on its glass (GlassFrost). */
         boolean collectFrost;

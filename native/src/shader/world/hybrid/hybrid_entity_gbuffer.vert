@@ -76,7 +76,7 @@ layout(location = 3) out vec4 outUvAndGlint;
 layout(location = 4) out vec4 outColor;
 layout(location = 5) flat out uvec4 outTexAndMat;      // x=texId, y=glintTexId, z=matId, w=packedFlags
 layout(location = 6) flat out ivec4 outOverlayAndFlags; // xy=overlayUV, z=entityFlags, w=0
-layout(location = 7) out vec2 outRoughAndEmiss;        // x=roughness, y=emission
+layout(location = 7) out vec3 outRoughEmissSky; // x=roughness, y=emission, z=skyLight
 
 const uint kUseColorLayerBit = 1u << 0u;
 const uint kUseTextureBit = 1u << 1u;
@@ -158,6 +158,7 @@ void main() {
     uint packedOverlay = matBuf.w[base + 5u];
     uint packedGlintUV = matBuf.w[base + 6u];
     float albedoEmission = uintBitsToFloat(matBuf.w[base + 7u]);
+    uint packedLight = matBuf.w[base + 8u];
     uint packedData = matBuf.w[base + 9u];
 
     vec3 camRelPos = transformPoint3x4(d.modelRow0, d.modelRow1, d.modelRow2, localPos);
@@ -230,5 +231,5 @@ void main() {
     outColor = unpackUnorm4x8(packedColor);
     outTexAndMat = uvec4(packedTextures & 0xFFFFu, packedTextures >> 16u, matId, packedFlags);
     outOverlayAndFlags = ivec4(overlayUV, int(d.flags), 0);
-    outRoughAndEmiss = vec2(roughness, emission);
+    outRoughEmissSky = vec3(roughness, emission, hybridDecodeVertexSkyLight(packedLight, packedData));
 }

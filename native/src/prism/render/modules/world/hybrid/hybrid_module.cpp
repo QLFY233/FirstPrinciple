@@ -766,6 +766,11 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
         .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL,
     };
 
+    // Chunks enable back-face culling (frontFace = CLOCKWISE after flipProjectionY) to eliminate Z-fighting on
+    // Minecraft's back-to-back crossed quads (grass, flowers, amethyst clusters, pointed dripstone/ice) and leaves.
+    VkPipelineRasterizationStateCreateInfo chunkRaster = raster;
+    chunkRaster.cullMode = VK_CULL_MODE_BACK_BIT;
+
     // Chunks and world entities share Reverse-Z depth range [0.0, 0.5]; first-person hands use [0.5, 1.0]
     // so held items always pass in front of walls while still self-depth-testing against each other.
     gbufferPipeline_ =
@@ -777,7 +782,7 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .endShaderStage()
             .defineVertexInputState<void>()
             .defineViewportScissorState(makeViewport(0.0f, 0.5f))
-            .defineRasterizationState(raster)
+            .defineRasterizationState(chunkRaster)
             .defineDepthStencilState(reverseZDepth)
             .beginColorBlendAttachmentState()
             .defineDefaultColorBlendAttachmentState()
@@ -799,7 +804,7 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .endShaderStage()
             .defineVertexInputState<void>()
             .defineViewportScissorState(makeViewport(0.0f, 0.5f))
-            .defineRasterizationState(raster)
+            .defineRasterizationState(chunkRaster)
             .defineDepthStencilState(reverseZDepth)
             .beginColorBlendAttachmentState()
             .defineDefaultColorBlendAttachmentState()

@@ -47,7 +47,7 @@ layout(location = 6) flat in uint inPackedFlags;
 layout(location = 7) in float inRoughness;
 layout(location = 8) in float inEmission;
 layout(location = 9) in vec3 inPrevCamRelPos;
-layout(location = 10) in float inWindWeight;
+layout(location = 10) in vec2 inWindAndSky;
 
 // Internal Hybrid G-buffer attachments:
 // 0: albedoEmission  (R8G8B8A8_UNORM, linear albedo rgb + sqrt-encoded emission [0..16] in a)
@@ -156,7 +156,7 @@ void main() {
 
     vec2 dynMotion = vec2(0.0);
     uint extraFlags = 0u;
-    if (inWindWeight > 0.0) {
+    if (inWindAndSky.x > 0.0) {
         extraFlags = HYBRID_MAT_FLAG_DYNAMIC_MOTION;
         if ((frameUBO.flags & 1u) == 0u || frameUBO.prevWind.w > 0.5) {
             // Wind discontinuity / reset: emit large outlier motion to reject stale temporal history.
@@ -189,6 +189,6 @@ void main() {
 
     outAlbedoEmission = vec4(mat.albedo, hybridEncodeEmission(mat.emission));
     outNormalRoughness = vec4(mat.normal, mat.roughness);
-    outMaterialId = hybridPackMaterialWord(mat.materialId, mat.metallic, extraFlags);
+    outMaterialId = hybridPackMaterialWord(mat.materialId, mat.metallic, inWindAndSky.y, extraFlags);
     outDynamicMotion = dynMotion;
 }

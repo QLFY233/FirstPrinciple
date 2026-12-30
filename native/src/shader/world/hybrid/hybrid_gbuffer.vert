@@ -59,7 +59,7 @@ layout(location = 6) flat out uint outPackedFlags;
 layout(location = 7) out float outRoughness;
 layout(location = 8) out float outEmission;
 layout(location = 9) out vec3 outPrevCamRelPos;
-layout(location = 10) out float outWindWeight;
+layout(location = 10) out vec2 outWindAndSky; // x = windWeight, y = vertex skyLight [0..1]
 
 // Bit definitions matching native/src/shader/util/vertex.glsl & gpu::Vertex::*
 const uint kUseColorLayerBit = 1u << 0u;
@@ -134,6 +134,7 @@ void main() {
     float uvU;
     float uvV;
     float albedoEmission;
+    uint packedLight;
     uint packedData;
 
     if ((pc.flags & kDrawFlagCompactMat) != 0u) {
@@ -145,6 +146,7 @@ void main() {
         packedColor = matBuf.w[base + 1u];
         uvU = uintBitsToFloat(matBuf.w[base + 2u]);
         uvV = uintBitsToFloat(matBuf.w[base + 3u]);
+        packedLight = matBuf.w[base + 4u];
     } else {
         uint base = vIdx * 10u;
         packedNormal = matBuf.w[base + 0u];
@@ -153,6 +155,7 @@ void main() {
         uvU = uintBitsToFloat(matBuf.w[base + 3u]);
         uvV = uintBitsToFloat(matBuf.w[base + 4u]);
         albedoEmission = uintBitsToFloat(matBuf.w[base + 7u]);
+        packedLight = matBuf.w[base + 8u];
         packedData = matBuf.w[base + 9u];
     }
 
@@ -183,7 +186,7 @@ void main() {
 
     outCamRelPos = camRelPos;
     outPrevCamRelPos = prevCamRelPos;
-    outWindWeight = windFlag;
+    outWindAndSky = vec2(windFlag, hybridDecodeVertexSkyLight(packedLight, packedData));
     outNormal = ((packedData & kUseNormBit) != 0u) ? decodeOctNormal(packedNormal) : vec3(0.0);
     outUv = vec2(uvU, uvV);
     outColor = unpackUnorm4x8(packedColor);

@@ -142,6 +142,11 @@ void main() {
             waveN = normalize(vec3(-waveSlope.x, (geoN.y >= 0.0) ? 1.0 : -1.0, -waveSlope.y));
         }
 
+        // Sample vanilla animated water texture for crisp water surface pattern & flow streaks.
+        vec4 waterTex = useTexture ? texture(uTextures[nonuniformEXT(inTextureId)], inUv) : vec4(1.0);
+        float texLuma = dot(waterTex.rgb, vec3(0.299, 0.587, 0.114));
+        float texDetail = clamp((texLuma - 0.55) * 1.4, -0.30, 0.45);
+
         // Biome-shifted water extinction & scattering albedo (matching water_medium.glsl).
         vec3 vertexTint = useColor ? clamp(inColor.rgb, vec3(0.05), vec3(1.0)) : vec3(0.25, 0.46, 0.89);
         vec3 sigmaT;
@@ -171,7 +176,12 @@ void main() {
                                                  skyUBO.skyType, skyUBO.rainGradient);
             float sunDay = (skyUBO.skyType == 1u) ? smoothstep(-0.08, 0.16, sunDir.y) * (1.0 - 0.65 * clamp(skyUBO.rainGradient, 0.0, 1.0)) : 0.0;
             vec3 waterLight = skyOverhead * 0.75 + vec3(0.85, 0.90, 0.95) * (0.9 * sunDay);
-            vec3 inScatter = (vec3(1.0) - T) * waterAlb * waterLight * 0.55;
+            vec3 inScatter = (vec3(1.0) - T) * waterAlb * waterLight * (0.55 + 0.35 * texDetail);
+
+            // Subtle vanilla water texture film layered onto the surface so pixel ripples & flow remain visible.
+            vec3 waterTexLinear = srgbToLinear(clamp(waterTex.rgb * vertexTint, vec3(0.0), vec3(1.0)));
+            float texFilmAlpha = isHorizontal ? 0.16 : 0.28;
+            vec3 texFilm = waterTexLinear * waterLight * texFilmAlpha * (0.85 + 0.5 * texDetail);
 
             float ndotv = clamp(dot(waveN, viewDir), 0.0, 1.0);
             float F = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
@@ -191,8 +201,8 @@ void main() {
                                   ? (waveSlope * (0.012 * clamp(dRay * 0.35, 0.0, 1.0) * edgeFade.x * edgeFade.y))
                                   : vec2(0.0);
 
-            outModulate = vec4(T * (1.0 - F), surfaceLinearDepth);
-            outAccum = vec4(hybridSanitizeRadiance(inScatter * (1.0 - F) + reflRad * F), 1.0);
+            outModulate = vec4(T * (1.0 - F) * (1.0 - texFilmAlpha * 0.5), surfaceLinearDepth);
+            outAccum = vec4(hybridSanitizeRadiance((inScatter + texFilm) * (1.0 - F) + reflRad * F), 1.0);
             outRefract = refrOffset;
         } else {
             // Looking up from underwater through water exit face: Snell's window + TIR.
@@ -233,60 +243,91 @@ void main() {
         if (alphaMode == ALPHA_MODE_CUTOUT && alpha >= 0.9) {
             discard;
         }
-        // Single-count front-face rule prevents double-filtering the entry + exit faces of the same block or pane.
-        if (dot(geoN, viewDir) <= 0.0) {
+        bool frontFacing = dot(geoN, viewDir) > 0.0;
+        // Clear glass interior (alpha < 0.05) only reflects on the outer front face; skip back face.
+        if (!frontFacing && alpha < 0.05) {
             discard;
         }
 
-        vec3 N = geoN;
+        vec3 N = frontFacing ? geoN : -geoN;
         float ndotv = clamp(dot(N, viewDir), 0.0, 1.0);
         float F0 = isBlend ? 0.03 : 0.04;
-        float F = F0 + (1.0 - F0) * pow(1.0 - ndotv, 5.0);
+        // Only apply exterior Fresnel reflection on front faces (interior exit faces transmit cleanly).
+        float F = frontFacing ? (F0 + (1.0 - F0) * pow(1.0 - ndotv, 5.0)) : 0.0;
 
-        vec3 reflDir = reflect(-viewDir, N);
-        vec3 skyRefl = hybridSkyRadiance(reflDir, skyUBO.baseColor, skyUBO.horizonColor, sunDir, skyUBO.skyType,
-                                         skyUBO.rainGradient);
-        vec3 sunSpec = evalSunSpecRadiance(N, viewDir, sunDir, isBlend ? 0.10 : 0.03);
-        vec3 reflRad = skyRefl + sunSpec;
+        vec3 reflRad = vec3(0.0);
+        if (frontFacing) {
+            vec3 reflDir = reflect(-viewDir, N);
+            vec3 skyRefl = hybridSkyRadiance(reflDir, skyUBO.baseColor, skyUBO.horizonColor, sunDir, skyUBO.skyType,
+                                             skyUBO.rainGradient);
+            vec3 sunSpec = evalSunSpecRadiance(N, viewDir, sunDir, isBlend ? 0.10 : 0.03);
+            reflRad = skyRefl + sunSpec;
+        }
 
         if (alpha >= 0.95) {
+            if (!frontFacing) {
+                discard;
+            }
             // Opaque border pixel on a translucent-layer stained glass or ice block.
             vec3 linCol = srgbToLinear(srgbRgb);
             float emitScale = (worldUBO.emissionBrightness > 0.0) ? (worldUBO.emissionBrightness / 0.12) : 1.0;
-            vec3 litBorder = hybridShadeSurface(linCol, N, inEmission, sunDir, 1.0, skyUBO.baseColor,
+            vec3 litBorder = hybridShadeSurface(linCol, N, inEmission, sunDir, vec3(1.0), skyUBO.baseColor,
                                                 skyUBO.horizonColor, skyUBO.skyType, skyUBO.rainGradient,
-                                                worldUBO.sunBrightness, worldUBO.moonBrightness, emitScale);
+                                                worldUBO.sunBrightness, worldUBO.moonBrightness, emitScale, 1.0);
             outModulate = vec4(vec3(0.0), surfaceLinearDepth);
             outAccum = vec4(hybridSanitizeRadiance(litBorder), 1.0);
             outRefract = vec2(0.0);
             return;
         }
 
-        vec3 tint = vec3(1.0);
+        vec3 tintPerFace = vec3(1.0);
         vec3 veilRad = vec3(0.0);
         if (alpha >= 0.05) {
+            vec3 linCol = srgbToLinear(clamp(srgbRgb, vec3(0.0), vec3(1.0)));
+            float emitScale = (worldUBO.emissionBrightness > 0.0) ? (worldUBO.emissionBrightness / 0.12) : 1.0;
             if (isBlend) {
-                // Ice, slime, honey: translucent tint + subtle diffuse veil for upper-half alpha.
-                vec3 linCol = srgbToLinear(srgbRgb);
-                float veilOp = clamp(alpha * 2.0 - 1.0, 0.0, 0.65);
-                tint = mix(srgbToLinear(clamp(glassTint(srgbRgb, alpha), vec3(0.0), vec3(1.0))), vec3(0.0), veilOp);
-                float emitScale = (worldUBO.emissionBrightness > 0.0) ? (worldUBO.emissionBrightness / 0.12) : 1.0;
-                vec3 litVeil = hybridShadeSurface(linCol, N, inEmission, sunDir, 1.0, skyUBO.baseColor,
-                                                  skyUBO.horizonColor, skyUBO.skyType, skyUBO.rainGradient,
-                                                  worldUBO.sunBrightness, worldUBO.moonBrightness, emitScale);
-                veilRad = litVeil * veilOp;
+                // Ice, slime, honey: translucent tint + diffuse veil for upper-half alpha on front face.
+                vec3 fullTint = hybridStainedGlassTransmittance(srgbRgb, alpha);
+                float veilOp = frontFacing ? clamp(alpha * 2.0 - 1.0, 0.0, 0.65) : 0.0;
+                tintPerFace = sqrt(fullTint) * (1.0 - veilOp);
+                if (veilOp > 0.0) {
+                    vec3 litVeil = hybridShadeSurface(linCol, N, inEmission, sunDir, vec3(1.0), skyUBO.baseColor,
+                                                      skyUBO.horizonColor, skyUBO.skyType, skyUBO.rainGradient,
+                                                      worldUBO.sunBrightness, worldUBO.moonBrightness, emitScale, 1.0);
+                    veilRad = litVeil * veilOp;
+                }
             } else {
-                // Stained & tinted glass: evaluate glassTint in sRGB (calibrated for glassDarkness), then linearize.
-                tint = srgbToLinear(clamp(glassTint(srgbRgb, alpha), vec3(0.0), vec3(1.0)));
-                // Tinted glass attenuates view transmittance strongly while keeping crisp silhouette.
+                // Stained & tinted glass: sqrt(fullTint) per face so front + back == exact 1x tint AND adjacent
+                // glass blocks with culled shared faces (single, side-by-side, or stacked) stay seamlessly consistent!
+                vec3 fullTint = hybridStainedGlassTransmittance(srgbRgb, alpha);
                 float dark = glassDarkness(srgbRgb);
                 if (dark > 0.5) {
-                    tint *= mix(1.0, 0.28, smoothstep(0.5, 0.9, dark));
+                    fullTint *= mix(1.0, 0.25, smoothstep(0.5, 0.9, dark));
+                }
+                tintPerFace = sqrt(fullTint);
+
+                // Render crisp vanilla stained-glass pixel border, diagonal glint, and frosted white/gray body on front face.
+                if (frontFacing) {
+                    vec3 clamped = clamp(srgbRgb, vec3(0.0), vec3(1.0));
+                    float maxC = max(clamped.r, max(clamped.g, clamped.b));
+                    float minC = min(clamped.r, min(clamped.g, clamped.b));
+                    float sat = (maxC > 1e-3) ? ((maxC - minC) / maxC) : 0.0;
+                    float borderMask = smoothstep(0.42, 0.72, alpha);
+                    float neutralWeight = 1.0 - smoothstep(0.12, 0.40, sat);
+                    // Frosted white/gray glass shows a visible surface body; colored glass emphasizes pixel border & streaks.
+                    float bodyVeil = mix(0.10, 0.36, neutralWeight) * smoothstep(0.10, 0.55, alpha);
+                    float borderVeil = borderMask * mix(0.58, 0.74, neutralWeight);
+                    float veilOp = clamp(max(bodyVeil, borderVeil), 0.0, 0.78);
+                    vec3 litTex = hybridShadeSurface(linCol, N, inEmission, sunDir, vec3(1.0), skyUBO.baseColor,
+                                                     skyUBO.horizonColor, skyUBO.skyType, skyUBO.rainGradient,
+                                                     worldUBO.sunBrightness, worldUBO.moonBrightness, emitScale, 1.0);
+                    veilRad = litTex * veilOp;
+                    tintPerFace *= (1.0 - veilOp * 0.45);
                 }
             }
         }
 
-        outModulate = vec4(tint * (1.0 - F), surfaceLinearDepth);
+        outModulate = vec4(tintPerFace * (1.0 - F), surfaceLinearDepth);
         outAccum = vec4(hybridSanitizeRadiance(reflRad * F + veilRad), 1.0);
         outRefract = vec2(0.0);
         return;

@@ -71,7 +71,7 @@ vec3 hybridSkyRadiance(vec3 viewDir,
     return hybridSanitizeRadiance(sky);
 }
 
-// Evaluates linear HDR surface radiance (direct sun Lambertian with RGB transmission + hemisphere ambient + emissive).
+// Evaluates linear HDR surface radiance (direct sun Lambertian with RGB transmission + sky-modulated hemisphere ambient + emissive).
 vec3 hybridShadeSurface(vec3 albedo,
                         vec3 N,
                         float emission,
@@ -83,12 +83,14 @@ vec3 hybridShadeSurface(vec3 albedo,
                         float rainGradient,
                         float sunBrightness,
                         float moonBrightness,
-                        float emissionBrightness) {
+                        float emissionBrightness,
+                        float skyLight) {
     float rain = clamp(rainGradient, 0.0, 1.0);
     float rainAtten = 1.0 - 0.65 * rain;
     float sunScale = (sunBrightness > 0.0) ? sunBrightness : 1.0;
     float moonScale = (moonBrightness > 0.0) ? moonBrightness : 1.0;
     float emitScale = (emissionBrightness > 0.0) ? emissionBrightness : 1.0;
+    float skyFactor = pow(clamp(skyLight, 0.0, 1.0), 1.6);
 
     vec3 direct = vec3(0.0);
     vec3 ambient = vec3(0.0);
@@ -103,20 +105,23 @@ vec3 hybridShadeSurface(vec3 albedo,
         float sunIrradiance = 4.6 * sunScale * dayFactor * rainAtten;
         direct += (albedo * HYBRID_INV_PI) * (sunColor * sunIrradiance * ndotl * sunVisibility);
 
-        // Gentle moonlight fill when sun is below the horizon.
+        // Gentle moonlight fill when sun is below the horizon (gated by sky exposure so sealed rooms stay dark).
         float nightFactor = 1.0 - dayFactor;
         vec3 moonDir = normalize(-sunDir);
         float moonNdotl = max(dot(N, moonDir), 0.0);
-        direct += (albedo * HYBRID_INV_PI) * (vec3(0.35, 0.48, 0.78) * 0.22 * moonScale * nightFactor * moonNdotl);
+        direct += (albedo * HYBRID_INV_PI) *
+                  (vec3(0.35, 0.48, 0.78) * 0.22 * moonScale * nightFactor * moonNdotl * skyFactor);
 
-        // Hemisphere ambient fill (sky above, ground bounce below).
+        // Sky-exposure-modulated hemisphere ambient fill: open sky stays bright while sealed caves/darkrooms go dark.
         vec3 skyFill = mix(vec3(0.025, 0.035, 0.065), mix(vec3(0.28, 0.38, 0.55), vec3(0.22, 0.24, 0.27), rain),
                            dayFactor);
         vec3 groundFill = mix(vec3(0.015, 0.018, 0.026), vec3(0.11, 0.10, 0.09), dayFactor);
         if (dot(skyBaseColor, skyBaseColor) > 1e-4) {
             skyFill = mix(skyFill, skyBaseColor * mix(0.08, 0.42, dayFactor), 0.25);
         }
-        ambient = albedo * mix(groundFill, skyFill, N.y * 0.5 + 0.5);
+        vec3 openSkyAmbient = mix(groundFill, skyFill, N.y * 0.5 + 0.5);
+        vec3 sealedCaveFloor = vec3(0.0025, 0.0028, 0.0038);
+        ambient = albedo * mix(sealedCaveFloor, openSkyAmbient, skyFactor);
     } else if (skyType == 0u) {
         // Nether hemisphere ambient.
         vec3 topFill = max(skyBaseColor * 0.45, vec3(0.24, 0.12, 0.09));
@@ -134,6 +139,22 @@ vec3 hybridShadeSurface(vec3 albedo,
     float litShare = mix(1.0, 0.25, clamp(emitVal, 0.0, 1.0));
     vec3 emissive = albedo * emitVal * 2.5 * emitScale;
     return hybridSanitizeRadiance((direct + ambient) * litShare + emissive);
+}
+
+vec3 hybridShadeSurface(vec3 albedo,
+                        vec3 N,
+                        float emission,
+                        vec3 sunDir,
+                        vec3 sunVisibility,
+                        vec3 skyBaseColor,
+                        vec4 horizonColor,
+                        uint skyType,
+                        float rainGradient,
+                        float sunBrightness,
+                        float moonBrightness,
+                        float emissionBrightness) {
+    return hybridShadeSurface(albedo, N, emission, sunDir, sunVisibility, skyBaseColor, horizonColor, skyType,
+                              rainGradient, sunBrightness, moonBrightness, emissionBrightness, 1.0);
 }
 
 vec3 hybridShadeSurface(vec3 albedo,

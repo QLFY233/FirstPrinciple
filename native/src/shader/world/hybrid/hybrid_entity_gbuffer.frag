@@ -45,7 +45,7 @@ layout(location = 3) in vec4 inUvAndGlint;
 layout(location = 4) in vec4 inColor;
 layout(location = 5) flat in uvec4 inTexAndMat;      // x=texId, y=glintTexId, z=matId, w=packedFlags
 layout(location = 6) flat in ivec4 inOverlayAndFlags; // xy=overlayUV, z=entityFlags, w=0
-layout(location = 7) in vec2 inRoughAndEmiss;        // x=roughness, y=emission
+layout(location = 7) in vec3 inRoughEmissSky; // x=roughness, y=emission, z=skyLight
 
 layout(location = 0) out vec4 outAlbedoEmission;
 layout(location = 1) out vec4 outNormalRoughness;
@@ -86,7 +86,7 @@ void main() {
     vec4 texel = useTexture ? texture(uTextures[nonuniformEXT(textureId)], inUvAndGlint.xy) : vec4(1.0);
     vec3 linearRgb = vec3(1.0);
     float alpha = useTexture ? texel.a : 1.0;
-    float vertexEmission = max(inRoughAndEmiss.y, 0.0);
+    float vertexEmission = max(inRoughEmissSky.y, 0.0);
 
     bool hasSpecularTex = false;
     bool hasNormalTex = false;
@@ -201,7 +201,7 @@ void main() {
 
     HybridDecodedMaterial mat = hybridDecodeMaterial(
         linearRgb, alpha, texSpecular, texNormal, texRawMer, hasSpecularTex, hasNormalTex, hasRawMerTex,
-        vertexEmission, packedFlags, baseMatId, inRoughAndEmiss.x, frameUBO.skyType, N, viewDir, dp1, dp2, duv1, duv2);
+        vertexEmission, packedFlags, baseMatId, inRoughEmissSky.x, frameUBO.skyType, N, viewDir, dp1, dp2, duv1, duv2);
 
     // Compute exact per-pixel dynamic motion vector (prevPx - currSampleCenter) in rendering pixels.
     vec2 motion = vec2(0.0);
@@ -241,6 +241,6 @@ void main() {
     uint extraFlags = HYBRID_MAT_FLAG_DYNAMIC_MOTION | (isHand ? HYBRID_MAT_FLAG_HAND : 0u);
     outAlbedoEmission = vec4(mat.albedo, hybridEncodeEmission(mat.emission));
     outNormalRoughness = vec4(mat.normal, mat.roughness);
-    outMaterialId = hybridPackMaterialWord(mat.materialId, mat.metallic, extraFlags);
+    outMaterialId = hybridPackMaterialWord(mat.materialId, mat.metallic, inRoughEmissSky.z, extraFlags);
     outDynamicMotion = motion;
 }

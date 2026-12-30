@@ -666,7 +666,8 @@ public final class ChunkManager {
             // does not make it glow at every power.
             scratch.blockCastScale = EmissionTiles.castScale(blockState);
             scratch.blockCastHue = EmissionTiles.castHue(blockState);
-            scratch.blockIsUnlit = (EmissionTiles.isUnlit(blockState) && scratch.blockCastScale == 1.0f) || scratch.dustPower >= 0;
+            scratch.blockIsUnlit = (EmissionTiles.isUnlit(blockState) && scratch.blockCastScale == 1.0f) || scratch.dustPower >= 0
+                || (hybridCull && blockState.is(Blocks.TINTED_GLASS));
             scratch.blockIsPlant = isPlant(blockState);
             scratch.blockIsLeaves = isLeaves(blockState);
             scratch.blockIsFrost = isFrost(blockState);
@@ -728,7 +729,8 @@ public final class ChunkManager {
                 scratch.blockIsBlend = isBlend(blockState);
                 scratch.blockCastScale = EmissionTiles.castScale(blockState);
                 scratch.blockCastHue = EmissionTiles.castHue(blockState);
-                scratch.blockIsUnlit = (EmissionTiles.isUnlit(blockState) && scratch.blockCastScale == 1.0f) || scratch.dustPower >= 0;
+                scratch.blockIsUnlit = (EmissionTiles.isUnlit(blockState) && scratch.blockCastScale == 1.0f) || scratch.dustPower >= 0
+                    || (hybridCull && blockState.is(Blocks.TINTED_GLASS));
                 scratch.blockIsPlant = isPlant(blockState);
                 scratch.blockIsLeaves = isLeaves(blockState);
                 scratch.blockIsFrost = isFrost(blockState);

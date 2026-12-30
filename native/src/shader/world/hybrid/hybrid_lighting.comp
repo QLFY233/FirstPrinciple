@@ -228,9 +228,9 @@ bool accumulateShadowCandidate(rayQueryEXT rq,
 
     // 2. Glass (clear, stained, tinted) & Blended translucent blocks (ice, slime, honey).
     if ((packedData & (HYBRID_SURF_GLASS | HYBRID_SURF_BLEND)) != 0u) {
-        // Opaque borders (checked on BOTH faces to prevent back-border leaks) & tinted glass block sunlight fully.
-        bool isTintedBlocker =
-            ((packedData & HYBRID_SURF_GLASS) != 0u) && (alpha >= 0.35) && (glassDarkness(srgbCol) > 0.72);
+        // Opaque borders (checked on BOTH faces to prevent back-border leaks) & tinted_glass (marked UNLIT on glass
+        // in Hybrid chunk compilation) block sunlight fully, while gray/black stained glass transmit softly.
+        bool isTintedBlocker = ((packedData & HYBRID_SURF_GLASS) != 0u) && ((packedData & HYBRID_SURF_UNLIT) != 0u);
         if (alpha >= 0.9 || isTintedBlocker) {
             return true;
         }

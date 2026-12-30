@@ -15,6 +15,7 @@
 #include "prism/render/modules/world/dlss/dlss_module.hpp"
 #include "prism/render/modules/world/dlss/ngx_answers.hpp"
 #include "prism/render/modules/world/fsr_upscaler/fsr_upscaler_module.hpp"
+#include "prism/render/modules/world/hybrid/hybrid_module.hpp"
 #ifdef PRISM_ENABLE_NRD
 #include "prism/render/modules/world/nrd/nrd_module.hpp"
 #endif
@@ -651,6 +652,11 @@ void Pipeline::collectWorldModules() {
     auto device = framework != nullptr ? framework->device() : nullptr;
 
     registerWorldModule<RayTracingModule>();
+    if (device != nullptr && device->isRayQueryEnabled()) {
+        registerWorldModule<HybridModule>();
+    } else {
+        radiante::out() << "[Pipeline] hybrid module skipped: device lacks VK_KHR_ray_query support." << std::endl;
+    }
 #ifdef PRISM_ENABLE_NRD
     registerWorldModule<NrdModule>();
 #endif

@@ -53,6 +53,11 @@ public class Pipeline {
         /** Whether the GPU can run Radiante Flux. */
         boolean flux();
 
+        /** Whether the native renderer provides the Radiante Hybrid module. */
+        default boolean hybrid() {
+            return hasModule(HYBRID_MODULE_NAME);
+        }
+
         /** Whether a shader pack, by its stored path, has a frame for Radiante Flux. */
         boolean packHasFlux(String pack);
 
@@ -92,6 +97,11 @@ public class Pipeline {
         }
 
         @Override
+        public boolean hybrid() {
+            return isNativeModuleAvailable(HYBRID_MODULE_NAME);
+        }
+
+        @Override
         public boolean packHasFlux(String pack) {
             return ShaderPackLibrary.hasFluxFrame(pack);
         }
@@ -104,6 +114,8 @@ public class Pipeline {
 
     static Host host = RENDERER;
     public static final String RAY_TRACING_MODULE_NAME = "render_pipeline.module.ray_tracing.name";
+    public static final String HYBRID_MODULE_NAME = "render_pipeline.module.hybrid.name";
+    public static final String HYBRID_USE_JITTER_ATTR = "render_pipeline.module.hybrid.attribute.use_jitter";
     static final String RAY_TRACING_SHADER_PACK_PATH_ATTRIBUTE = "render_pipeline.module.ray_tracing.attribute.shader_pack_path";
     static final String BUILT_IN_SHADER_PACK_PATH = "shaders/world/ray_tracing/radiante-pt.zip";
     static final String SHADER_PACK_CONFIG_FILE = "configs.json";
@@ -125,6 +137,14 @@ public class Pipeline {
      * have their stored values. {@link #followTracer()} keeps the two in step.
      */
     private volatile boolean flux;
+    /** Whether the modules are put together for Radiante Hybrid (raster primary visibility + ray-query lighting). */
+    private volatile boolean hybrid;
+    /** Explicit renderer mode requested by config, UI or automation ("pt", "flux", "hybrid"). */
+    private volatile String requestedRenderer = PATH_TRACER;
+    /** Renderer mode actually active after capability and pack checks ("pt", "flux", "hybrid"). */
+    private volatile String activeRenderer = PATH_TRACER;
+    /** Non-empty machine-readable reason when activeRenderer fell back from requestedRenderer. */
+    private volatile String fallbackReason = "";
     /**
      * Runtime attributes changed since the last build, by name, for pushRuntimeChanges to hand to the renderer.
      * Names rather than the attributes themselves: every build replaces the attribute lists.
@@ -198,8 +218,9 @@ public class Pipeline {
         return true;
     }
 
-    static final String FLUX = "flux";
-    static final String PATH_TRACER = "pt";
+    public static final String FLUX = "flux";
+    public static final String PATH_TRACER = "pt";
+    public static final String HYBRID = "hybrid";
 
     /** Whether the renderer can draw with Radiante Flux here. On a phone it draws with nothing else. */
     public static boolean fluxAvailable() {
@@ -213,13 +234,56 @@ public class Pipeline {
         }
     }
 
+    /** Whether the renderer can draw with Radiante Hybrid here (desktop with the native Hybrid module available). */
+    public static boolean hybridAvailable() {
+        if (host.phone()) {
+            return false;
+        }
+        if (INSTANCE.moduleEntries == null || !INSTANCE.moduleEntries.containsKey(HYBRID_MODULE_NAME)) {
+            return false;
+        }
+        try {
+            return host.hybrid() && host.hasModule(HYBRID_MODULE_NAME);
+        } catch (UnsatisfiedLinkError olderRenderer) {
+            return false;
+        }
+    }
+
     /** Whether Radiante Flux draws the pipeline as it is put together now. */
     public static boolean usesFlux() {
-        return INSTANCE.flux || host.phone();
+        return (INSTANCE.flux && !INSTANCE.hybrid) || host.phone();
+    }
+
+    /** Whether Radiante Hybrid draws the pipeline as it is put together now. */
+    public static boolean usesHybrid() {
+        return INSTANCE.hybrid && !host.phone();
+    }
+
+    /** Whether Hybrid is the renderer requested, even if it had to fall back. */
+    public static boolean hybridChosen() {
+        return HYBRID.equals(INSTANCE.requestedRenderer);
+    }
+
+    /** The renderer mode requested ("pt", "flux", or "hybrid"). */
+    public static String requestedRenderer() {
+        return INSTANCE.requestedRenderer;
+    }
+
+    /** The renderer mode active after capability and shader-pack checks ("pt", "flux", or "hybrid"). */
+    public static String activeRenderer() {
+        return INSTANCE.activeRenderer;
+    }
+
+    /** Empty when activeRenderer matches requestedRenderer; otherwise the reason for falling back. */
+    public static String fallbackReason() {
+        return INSTANCE.fallbackReason;
     }
 
     /** Whether Flux is the tracer chosen, although it may not draw: see {@link #fluxDraws}. */
     public static boolean fluxChosen() {
+        if (HYBRID.equals(INSTANCE.requestedRenderer)) {
+            return false;
+        }
         AttributeConfig tracer = findAttribute(getRayTracingModule(), RtAttributes.TRACER_ATTRIBUTE);
         return tracer != null && FLUX.equals(tracer.value);
     }
@@ -232,34 +296,135 @@ public class Pipeline {
         return host.phone() || chosen && fluxAvailable() && host.packHasFlux(pack);
     }
 
+    /** Normalises a renderer name into one of {@link #PATH_TRACER}, {@link #FLUX}, or {@link #HYBRID}. */
+    static String normaliseRenderer(String renderer) {
+        if (HYBRID.equalsIgnoreCase(renderer)) {
+            return HYBRID;
+        }
+        if (FLUX.equalsIgnoreCase(renderer)) {
+            return FLUX;
+        }
+        return PATH_TRACER;
+    }
+
+    /**
+     * Resolves {@code requested} against GPU/module availability and the active shader pack, updating
+     * {@code requestedRenderer}, {@code activeRenderer}, {@code fallbackReason}, {@code hybrid}, and {@code flux},
+     * and logging whenever the renderer state changes or falls back.
+     */
+    static void applyRendererSelection(String requested, String pack) {
+        String norm = normaliseRenderer(requested);
+        String active;
+        String reason;
+        if (host.phone()) {
+            active = FLUX;
+            reason = FLUX.equals(norm) ? "" : "phone_flux_only";
+        } else if (HYBRID.equals(norm)) {
+            if (hybridAvailable()) {
+                active = HYBRID;
+                reason = "";
+            } else {
+                active = PATH_TRACER;
+                reason = "hybrid_module_unavailable";
+            }
+        } else if (FLUX.equals(norm)) {
+            if (fluxDraws(true, pack)) {
+                active = FLUX;
+                reason = "";
+            } else if (!fluxAvailable()) {
+                active = PATH_TRACER;
+                reason = "flux_unavailable";
+            } else {
+                active = PATH_TRACER;
+                reason = "pack_without_flux";
+            }
+        } else {
+            active = PATH_TRACER;
+            reason = "";
+        }
+
+        String prevRequested = INSTANCE.requestedRenderer;
+        String prevActive = INSTANCE.activeRenderer;
+        String prevFallback = INSTANCE.fallbackReason;
+        INSTANCE.requestedRenderer = norm;
+        INSTANCE.activeRenderer = active;
+        INSTANCE.fallbackReason = reason;
+        INSTANCE.hybrid = HYBRID.equals(active);
+        INSTANCE.flux = FLUX.equals(active);
+
+        if (!Objects.equals(prevRequested, norm) || !Objects.equals(prevActive, active)
+                || !Objects.equals(prevFallback, reason)) {
+            if (!reason.isEmpty()) {
+                RadianteClient.LOGGER.warn("Renderer mode changed: requested={} active={} fallback={}",
+                    norm, active, reason);
+            } else {
+                RadianteClient.LOGGER.info("Renderer mode changed: requested={} active={} fallback=none",
+                    norm, active);
+            }
+        }
+    }
+
+    /**
+     * Switches the active renderer mode ("pt", "flux", or "hybrid") and assembles the preset for it, keeping shared
+     * module settings as {@link #switchToPresetMode} does. The caller builds it.
+     */
+    public static void switchRenderer(String renderer, String presetName) {
+        String norm = normaliseRenderer(renderer);
+        String pack = shaderPackPath();
+        applyRendererSelection(norm, pack);
+        if (!INSTANCE.hybrid) {
+            setModuleValue(RAY_TRACING_MODULE_NAME, RtAttributes.TRACER_ATTRIBUTE,
+                FLUX.equals(INSTANCE.requestedRenderer) ? FLUX : PATH_TRACER);
+        }
+        switchToPresetMode(presetName);
+        if (!INSTANCE.hybrid) {
+            // Ensure the ray tracing module carries the requested PT/Flux tracer even when returning from Hybrid
+            // (where carry-over had no ray tracing module and stored overrides could hold an older tracer value).
+            AttributeConfig tracer = findAttribute(getRayTracingModule(), RtAttributes.TRACER_ATTRIBUTE);
+            if (tracer != null) {
+                tracer.value = FLUX.equals(INSTANCE.requestedRenderer) ? FLUX : PATH_TRACER;
+            }
+        }
+    }
+
     /**
      * Chooses the tracer and puts the preset together for it, keeping the settings as {@link #switchToPresetMode} does:
      * Flux cleans its own light, so its pipelines have no NRD. The caller builds it.
      */
     public static void switchTracer(boolean toFlux, String presetName) {
-        setModuleValue(RAY_TRACING_MODULE_NAME, RtAttributes.TRACER_ATTRIBUTE, toFlux ? FLUX : PATH_TRACER);
-        INSTANCE.flux = fluxDraws(toFlux, shaderPackPath());
-        switchToPresetMode(presetName);
+        switchRenderer(toFlux ? FLUX : PATH_TRACER, presetName);
     }
 
     /**
-     * Puts the preset together anew when it is not the one for the tracer that is going to draw: the tracer came with a
-     * settings code, or another shader pack was chosen that has no frame for Flux. Every module keeps the values it
-     * has, the ones not saved yet too. A pipeline of the player's own is left as it is.
+     * Puts the preset together anew when it is not the one for the renderer that is going to draw: the tracer came
+     * with a settings code, another shader pack was chosen that has no frame for Flux, or Hybrid availability changed.
+     * Every module keeps the values it has, the ones not saved yet too. A pipeline of the player's own is left as it
+     * is.
      */
     static void followTracer() {
-        boolean draws = fluxDraws(fluxChosen(), shaderPackPath());
-        if (draws == usesFlux()) {
-            return;
+        boolean wasHybrid = usesHybrid();
+        boolean wasFlux = usesFlux();
+        if (HYBRID.equals(INSTANCE.requestedRenderer)) {
+            applyRendererSelection(HYBRID, shaderPackPath());
+            if (usesHybrid() == wasHybrid && usesFlux() == wasFlux) {
+                return;
+            }
+        } else {
+            boolean chosen = fluxChosen();
+            applyRendererSelection(chosen ? FLUX : PATH_TRACER, shaderPackPath());
+            if (usesHybrid() == wasHybrid && usesFlux() == wasFlux) {
+                return;
+            }
         }
-        INSTANCE.flux = draws;
         Presets active = Presets.byKey(INSTANCE.activePresetName);
         if (INSTANCE.mode != PipelineMode.PRESET || active == null) {
             return;
         }
         List<Module> before = new ArrayList<>(INSTANCE.modules);
         // Ray Reconstruction stays as it was: trying a pack Flux cannot draw, and going back, turned it off.
-        assemblePreset(isPresetAvailable(active.key, draws) ? active.key : byDefault(active, draws).key);
+        String nextPreset = isPresetAvailable(active.key) ? active.key
+            : usesHybrid() ? getBestAvailablePresetName() : byDefault(active, usesFlux()).key;
+        assemblePreset(nextPreset);
         for (Module module : INSTANCE.modules) {
             for (Module old : before) {
                 if (Objects.equals(module.name, old.name)) {
@@ -268,8 +433,8 @@ public class Pipeline {
             }
         }
         normaliseRayReconstruction();
-        RadianteClient.LOGGER.info("The world is drawn by {} now: {}", draws ? "Radiante Flux" : "Radiante PT",
-            INSTANCE.activePresetName);
+        String rendererLabel = usesHybrid() ? "Radiante Hybrid" : usesFlux() ? "Radiante Flux" : "Radiante PT";
+        RadianteClient.LOGGER.info("The world is drawn by {} now: {}", rendererLabel, INSTANCE.activePresetName);
     }
 
     /**
@@ -287,7 +452,28 @@ public class Pipeline {
     }
 
     public static boolean isPresetAvailable(String presetName) {
+        if (usesHybrid()) {
+            return isHybridPresetAvailable(presetName);
+        }
         return isPresetAvailable(presetName, usesFlux());
+    }
+
+    /**
+     * Whether a preset can run here with Radiante Hybrid. Hybrid supports Native (RT_NRD), FSR, XeSS, and DLSS Super
+     * Resolution (RT_NRD_DLSS), never DLSS Ray Reconstruction (RT_DLSSRR) or phone GSR (RT_GSR).
+     */
+    public static boolean isHybridPresetAvailable(String presetName) {
+        if (host.phone() || !hybridAvailable()) {
+            return false;
+        }
+        Presets preset = Presets.byKey(presetName);
+        if (preset == null || preset == Presets.RT_DLSSRR || preset == Presets.RT_GSR) {
+            return false;
+        }
+        String upscaler = PresetAssembly.upscalerOf(preset);
+        return areModulesAvailable(HYBRID_MODULE_NAME, TONE_MAPPING_MODULE_NAME, POST_RENDER_MODULE_NAME)
+            && (upscaler == null || isModuleAvailable(upscaler))
+            && (preset != Presets.RT_NRD_DLSS || host.dlssSuperResolution());
     }
 
     /** Whether a preset can run here with that tracer. Those of Flux are the same without NRD: it cleans its own light. */
@@ -472,6 +658,15 @@ public class Pipeline {
     public static Module getRayTracingModule() {
         for (Module module : INSTANCE.modules) {
             if (module != null && Objects.equals(module.name, RAY_TRACING_MODULE_NAME)) {
+                return module;
+            }
+        }
+        return null;
+    }
+
+    public static Module getHybridModule() {
+        for (Module module : INSTANCE.modules) {
+            if (module != null && Objects.equals(module.name, HYBRID_MODULE_NAME)) {
                 return module;
             }
         }
@@ -669,7 +864,8 @@ public class Pipeline {
     public static String processPresetName(String presetName) {
         String requestedPresetName = presetName;
         if (requestedPresetName == null || requestedPresetName.isEmpty()) {
-            requestedPresetName = byDefault(Presets.RT_DLSSRR, usesFlux()).key;
+            requestedPresetName = usesHybrid() ? getBestAvailablePresetName()
+                : byDefault(Presets.RT_DLSSRR, usesFlux()).key;
         }
 
         // Checked against the enum rather than a hand written list: a preset missing from that list was silently
@@ -682,10 +878,11 @@ public class Pipeline {
             }
         }
         if (!known) {
-            requestedPresetName = byDefault(Presets.RT_DLSSRR, usesFlux()).key;
+            requestedPresetName = usesHybrid() ? getBestAvailablePresetName()
+                : byDefault(Presets.RT_DLSSRR, usesFlux()).key;
         }
 
-        if (isPresetAvailable(requestedPresetName)) {
+        if (requestedPresetName != null && isPresetAvailable(requestedPresetName)) {
             return requestedPresetName;
         }
 
@@ -777,15 +974,20 @@ public class Pipeline {
             // a plainer preset: its shaders are not in the bundle compiled with Radiante, and building them held the
             // first safe start for minutes with nothing on screen, much like the hang it stands in for.
             INSTANCE.mode = PipelineMode.PRESET;
-            INSTANCE.flux = fluxDraws(false, null);
+            applyRendererSelection(PATH_TRACER, null);
             assembleDefault();
             build();
             return;
         }
         PipelineConfigStorage storage = PipelineStore.loadConfigStorage();
         // Before anything is put together: it says what a preset is made of, and which ones there are.
-        INSTANCE.flux = fluxDraws(
-            FLUX.equals(PipelineStore.storedValue(storage, RAY_TRACING_MODULE_NAME, RtAttributes.TRACER_ATTRIBUTE)),
+        String storedRenderer = storage == null ? null : storage.renderer;
+        boolean storedFluxAttr = FLUX.equals(
+            PipelineStore.storedValue(storage, RAY_TRACING_MODULE_NAME, RtAttributes.TRACER_ATTRIBUTE));
+        String requested = HYBRID.equalsIgnoreCase(storedRenderer) ? HYBRID
+            : (FLUX.equalsIgnoreCase(storedRenderer) || (storedRenderer == null && storedFluxAttr)) ? FLUX
+            : PATH_TRACER;
+        applyRendererSelection(requested,
             PipelineStore.storedValue(storage, RAY_TRACING_MODULE_NAME, RAY_TRACING_SHADER_PACK_PATH_ATTRIBUTE));
 
         if (storage == null) {
@@ -839,6 +1041,7 @@ public class Pipeline {
         // new format
         public String mode;
         public String presetName;
+        public String renderer;
         public PipelineStorage pipeline;
         public List<PresetStoredModule> presetModules;
 

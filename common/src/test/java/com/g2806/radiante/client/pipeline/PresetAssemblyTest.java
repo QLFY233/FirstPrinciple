@@ -45,6 +45,7 @@ class PresetAssemblyTest {
     private static boolean onAPhone;
     private static boolean rayReconstruction = true;
     private static boolean nrd = true;
+    private static boolean hybrid = true;
     /** What a shader pack answers for its attributes, as the renderer's JSON; null for none. */
     private static String packAttributes;
 
@@ -61,7 +62,13 @@ class PresetAssemblyTest {
         Pipeline.host = new Pipeline.Host() {
             @Override
             public boolean hasModule(String name) {
-                return nrd || !name.equals(Pipeline.NRD_MODULE_NAME);
+                if (name.equals(Pipeline.NRD_MODULE_NAME)) {
+                    return nrd;
+                }
+                if (name.equals(Pipeline.HYBRID_MODULE_NAME)) {
+                    return hybrid;
+                }
+                return true;
             }
 
             @Override
@@ -91,6 +98,11 @@ class PresetAssemblyTest {
             }
 
             @Override
+            public boolean hybrid() {
+                return hybrid;
+            }
+
+            @Override
             public boolean packHasFlux(String pack) {
                 return !OTHER_PACK.equals(pack);
             }
@@ -112,6 +124,7 @@ class PresetAssemblyTest {
         superResolution = true;
         rayReconstruction = true;
         nrd = true;
+        hybrid = true;
         packAttributes = null;
         Pipeline.switchTracer(false, null);
     }
@@ -401,5 +414,128 @@ class PresetAssemblyTest {
         assertEquals("render_pipeline.false", FluxSettings.phoneDefault(RtAttributes.PARALLAX_ATTRIBUTE));
         onAPhone = false;
         assertEquals(null, FluxSettings.phoneDefault(RtAttributes.PARALLAX_ATTRIBUTE));
+    }
+
+    /** The value built for an attribute of the active Hybrid module. */
+    private static String builtHybrid(String attribute) {
+        return PipelineBuild.attributesForBuild(Pipeline.getHybridModule()).stream()
+            .filter(config -> config.name.equals(attribute)).findFirst().orElseThrow().value;
+    }
+
+    @Test
+    void hybridAssemblesSupportedPresetsAndRejectsUnsupported() {
+        nrd = false;
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_NRD_FSR.key);
+        assertTrue(Pipeline.usesHybrid());
+        assertTrue(Pipeline.hybridChosen());
+        assertFalse(Pipeline.usesFlux());
+        assertEquals(Pipeline.HYBRID, Pipeline.requestedRenderer());
+        assertEquals(Pipeline.HYBRID, Pipeline.activeRenderer());
+        assertEquals("", Pipeline.fallbackReason());
+
+        assertFalse(Pipeline.isPresetAvailable(Presets.RT_DLSSRR.key), "Hybrid rejects DLSS Ray Reconstruction");
+        assertFalse(Pipeline.isPresetAvailable(Presets.RT_GSR.key), "Hybrid rejects phone GSR");
+
+        for (Presets preset : List.of(Presets.RT_NRD, Presets.RT_NRD_FSR, Presets.RT_NRD_XESS, Presets.RT_NRD_DLSS)) {
+            assertTrue(Pipeline.isPresetAvailable(preset.key), preset.name + " available in Hybrid");
+            Pipeline.switchRenderer(Pipeline.HYBRID, preset.key);
+            holdsTogether(preset, false);
+            assertTrue(has(Pipeline.HYBRID_MODULE_NAME), preset.name + " has Hybrid module");
+            assertFalse(has(Pipeline.RAY_TRACING_MODULE_NAME), preset.name + " has no Ray Tracing module");
+            assertFalse(has(Pipeline.NRD_MODULE_NAME) || has(Pipeline.TEMPORAL_ACCUMULATION_MODULE_NAME),
+                preset.name + " has no NRD or Temporal Accumulation");
+            String upscaler = PresetAssembly.upscalerOf(preset);
+            assertEquals(upscaler == null ? 3 : 4, Pipeline.INSTANCE.modules.size(), preset.name);
+            if (preset == Presets.RT_NRD_DLSS) {
+                Module dlss = module(Pipeline.DLSS_MODULE_NAME);
+                assertNotNull(dlss);
+                assertEquals("render_pipeline.false", PipelineSettings.getModuleValue(
+                    Pipeline.DLSS_MODULE_NAME, PipelineSettings.RAY_RECONSTRUCTION_ATTRIBUTE));
+                for (String guide : PresetAssembly.RAY_RECONSTRUCTION_GUIDES) {
+                    assertFalse(connected(dlss, guide), "DLSS SR in Hybrid leaves RR guide open: " + guide);
+                }
+                for (String required : List.of("radiance", "linear_depth", "first_hit_depth", "motion_vector",
+                    "normal_roughness")) {
+                    assertTrue(connected(dlss, required), "DLSS SR in Hybrid connects " + required);
+                }
+            }
+        }
+    }
+
+    @Test
+    void hybridDisablesJitterForNativeAndKeepsJitterForUpscalers() {
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_NRD.key);
+        assertEquals("render_pipeline.false", builtHybrid(Pipeline.HYBRID_USE_JITTER_ATTR),
+            "Hybrid Native forces use_jitter=false for build");
+        assertEquals("render_pipeline.true", PipelineSettings.getModuleValue(
+            Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_USE_JITTER_ATTR),
+            "stored Hybrid use_jitter default stays true");
+
+        for (Presets upscaled : List.of(Presets.RT_NRD_FSR, Presets.RT_NRD_XESS, Presets.RT_NRD_DLSS)) {
+            Pipeline.switchRenderer(Pipeline.HYBRID, upscaled.key);
+            assertEquals("render_pipeline.true", builtHybrid(Pipeline.HYBRID_USE_JITTER_ATTR),
+                "Hybrid with " + upscaled.name + " keeps use_jitter=true");
+        }
+    }
+
+    @Test
+    void switchingPtFluxHybridAndBackPreservesPtAndFluxAssembly() {
+        Pipeline.switchRenderer(Pipeline.PATH_TRACER, Presets.RT_NRD_FSR.key);
+        assertEquals(Pipeline.PATH_TRACER, Pipeline.activeRenderer());
+        assertTrue(has(Pipeline.RAY_TRACING_MODULE_NAME) && has(Pipeline.NRD_MODULE_NAME));
+        holdsTogether(Presets.RT_NRD_FSR, false);
+
+        Pipeline.switchRenderer(Pipeline.FLUX, Presets.RT_NRD_FSR.key);
+        assertEquals(Pipeline.FLUX, Pipeline.activeRenderer());
+        assertTrue(Pipeline.usesFlux() && !Pipeline.usesHybrid());
+        assertTrue(has(Pipeline.RAY_TRACING_MODULE_NAME) && !has(Pipeline.NRD_MODULE_NAME));
+        holdsTogether(Presets.RT_NRD_FSR, true);
+
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_NRD_FSR.key);
+        assertEquals(Pipeline.HYBRID, Pipeline.activeRenderer());
+        assertTrue(Pipeline.usesHybrid() && !Pipeline.usesFlux());
+        assertTrue(has(Pipeline.HYBRID_MODULE_NAME) && !has(Pipeline.RAY_TRACING_MODULE_NAME));
+        holdsTogether(Presets.RT_NRD_FSR, false);
+
+        Pipeline.switchRenderer(Pipeline.PATH_TRACER, Presets.RT_NRD_FSR.key);
+        assertEquals(Pipeline.PATH_TRACER, Pipeline.activeRenderer());
+        assertFalse(Pipeline.usesHybrid() || Pipeline.usesFlux());
+        assertFalse(Pipeline.fluxChosen());
+        assertTrue(has(Pipeline.RAY_TRACING_MODULE_NAME) && has(Pipeline.NRD_MODULE_NAME));
+        assertEquals(Pipeline.PATH_TRACER, PipelineSettings.getModuleValue(
+            Pipeline.RAY_TRACING_MODULE_NAME, RtAttributes.TRACER_ATTRIBUTE));
+        holdsTogether(Presets.RT_NRD_FSR, false);
+
+        Pipeline.switchRenderer(Pipeline.FLUX, Presets.RT_NRD_FSR.key);
+        assertEquals(Pipeline.FLUX, Pipeline.activeRenderer());
+        assertTrue(Pipeline.usesFlux() && Pipeline.fluxChosen() && !Pipeline.usesHybrid());
+        assertTrue(has(Pipeline.RAY_TRACING_MODULE_NAME) && !has(Pipeline.NRD_MODULE_NAME));
+        assertEquals(Pipeline.FLUX, PipelineSettings.getModuleValue(
+            Pipeline.RAY_TRACING_MODULE_NAME, RtAttributes.TRACER_ATTRIBUTE));
+        holdsTogether(Presets.RT_NRD_FSR, true);
+    }
+
+    @Test
+    void hybridFallbackWhenModuleUnavailableOrPresetUnsupported() {
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_DLSSRR.key);
+        assertTrue(Pipeline.usesHybrid());
+        assertEquals(Presets.RT_NRD_DLSS.key, Pipeline.INSTANCE.activePresetName,
+            "RT_DLSSRR falls back to DLSS SR in Hybrid");
+
+        superResolution = false;
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_DLSSRR.key);
+        assertTrue(Pipeline.usesHybrid());
+        assertEquals(Presets.RT_NRD_FSR.key, Pipeline.INSTANCE.activePresetName,
+            "without DLSS SR, Hybrid falls back to FSR");
+
+        superResolution = true;
+        hybrid = false;
+        assertFalse(Pipeline.hybridAvailable());
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_NRD_FSR.key);
+        assertFalse(Pipeline.usesHybrid());
+        assertEquals(Pipeline.HYBRID, Pipeline.requestedRenderer());
+        assertEquals(Pipeline.PATH_TRACER, Pipeline.activeRenderer());
+        assertEquals("hybrid_module_unavailable", Pipeline.fallbackReason());
+        assertTrue(has(Pipeline.RAY_TRACING_MODULE_NAME) && has(Pipeline.NRD_MODULE_NAME));
     }
 }

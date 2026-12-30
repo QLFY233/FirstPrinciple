@@ -36,11 +36,13 @@ public final class PipelineSettings {
     /**
      * The upscaler of the active pipeline and its quality mode, for the debug screen: "DLSS Balanced + Ray
      * Reconstruction", "DLSS Balanced (NRD denoiser)", "FSR3 Upscaler Quality", on a phone "GSR 2 Performance", or
-     * "Native" when nothing upscales; with "(Radiante Flux)" after it on a PC that draws with that.
+     * "Native" when nothing upscales; with "(Radiante Flux)" or "(Radiante Hybrid)" after it on a PC that draws with
+     * those renderers.
      */
     public static String describeUpscaler() {
-        String upscaler = describePipelineUpscaler()
-            + (Pipeline.usesFlux() && !Pipeline.host.phone() ? " (Radiante Flux)" : "");
+        String rendererSuffix = Pipeline.usesHybrid() ? " (Radiante Hybrid)"
+            : Pipeline.usesFlux() && !Pipeline.host.phone() ? " (Radiante Flux)" : "";
+        String upscaler = describePipelineUpscaler() + rendererSuffix;
         int[] size = com.g2806.radiante.client.render.RadianteRenderer.lastOutputSize();
         if (size[0] > 0 && (size[0] != size[2] || size[1] != size[3])) {
             // A lower output resolution: what the pipeline upscales to, then what brings that to the window.
@@ -74,7 +76,7 @@ public final class PipelineSettings {
                 AttributeConfig rayReconstruction = findAttribute(module, RAY_RECONSTRUCTION_ATTRIBUTE);
                 if (rayReconstruction != null && Objects.equals(rayReconstruction.value, "render_pipeline.true")) {
                     description.append(" + ").append(I18n.get(RAY_RECONSTRUCTION_ATTRIBUTE));
-                } else if (!Pipeline.usesFlux()) {
+                } else if (!Pipeline.usesFlux() && !Pipeline.usesHybrid()) {
                     // Said outright: without it the line read the same as DLSS with a missing suffix.
                     description.append(" (NRD denoiser)");
                 }

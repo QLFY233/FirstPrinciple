@@ -280,11 +280,14 @@ bool DLSSModule::setOrCreateInputImages(std::vector<std::shared_ptr<gpu::DeviceL
         return false;
     }
 
+    const auto wp = worldPipeline_.lock();
+    const bool noRrGuides = tracer::flux() || wp == nullptr || wp->shaderPack() == nullptr;
+
     Frame &frame = frames_[frameIndex];
     for (uint32_t i = 0; i < inputImageNum; i++) {
         if (images[i] == nullptr) {
-            // Guides only Ray Reconstruction reads, which Flux does not connect to super resolution.
-            const bool unread = !rayReconstruction_ && tracer::flux() &&
+            // Guides only Ray Reconstruction reads, which Flux and Hybrid do not connect to super resolution.
+            const bool unread = !rayReconstruction_ && noRrGuides &&
                                 (i == DiffuseAlbedo || i == SpecularAlbedo || i == SpecularHitDepth);
             images[i] = gpu::DeviceLocalImage::create(framework->device(), framework->vma(), false,
                                                       unread ? 1 : inputWidth_, unread ? 1 : inputHeight_, 1, formats[i],

@@ -1,4 +1,5 @@
 #include "hybrid_core/compare.hpp"
+#include "hybrid_core/frame_contract.hpp"
 #include "hybrid_core/image_io.hpp"
 #include "hybrid_core/metrics.hpp"
 #include "hybrid_core/procedural_scene.hpp"
@@ -766,6 +767,111 @@ void testRlSceneValidationRejections() {
     fs::remove_all(baseTmp, ec);
 }
 
+void testFrameContractHelpers() {
+    // 1. Sun shadow mode & debug view enum parsers (exact contract strings + rejection of unknown values).
+    {
+        hybrid_core::HybridSunShadowMode mode = hybrid_core::HybridSunShadowMode::Off;
+        CHECK(hybrid_core::parseHybridSunShadowMode("ray_query", mode) &&
+              mode == hybrid_core::HybridSunShadowMode::RayQuery);
+        CHECK(hybrid_core::parseHybridSunShadowMode("off", mode) && mode == hybrid_core::HybridSunShadowMode::Off);
+        CHECK(!hybrid_core::parseHybridSunShadowMode("RAY_QUERY", mode));
+        CHECK(!hybrid_core::parseHybridSunShadowMode("shadows", mode));
+
+        hybrid_core::HybridDebugView view = hybrid_core::HybridDebugView::Off;
+        const std::pair<const char *, hybrid_core::HybridDebugView> kViews[] = {
+            {"off", hybrid_core::HybridDebugView::Off},
+            {"albedo", hybrid_core::HybridDebugView::Albedo},
+            {"normal", hybrid_core::HybridDebugView::Normal},
+            {"depth", hybrid_core::HybridDebugView::Depth},
+            {"sun_vis", hybrid_core::HybridDebugView::SunVis},
+            {"motion", hybrid_core::HybridDebugView::Motion},
+            {"material_id", hybrid_core::HybridDebugView::MaterialId},
+        };
+        for (const auto &[name, expected] : kViews) {
+            CHECK(hybrid_core::parseHybridDebugView(name, view) && view == expected);
+            CHECK(hybrid_core::hybridDebugViewName(expected) == name);
+        }
+        CHECK(!hybrid_core::parseHybridDebugView("wireframe", view));
+    }
+
+    // 2. undoRadianteViewFlip is an involution matching diag(-1, 1, -1) * V.
+    {
+        glm::mat4 v(1.0f);
+        v[0] = glm::vec4(-1.0f, 0.0f, 0.0f, 0.0f);
+        v[1] = glm::vec4(0.0f, 0.98481f, -0.17365f, 0.0f);
+        v[2] = glm::vec4(0.0f, -0.17365f, -0.98481f, 0.0f);
+        const glm::mat4 vMc = hybrid_core::undoRadianteViewFlip(v);
+        CHECK(std::fabs(vMc[0][0] - 1.0f) < 1e-6f);
+        CHECK(std::fabs(vMc[1][1] - 0.98481f) < 1e-6f);
+        CHECK(std::fabs(vMc[1][2] - 0.17365f) < 1e-6f);
+        CHECK(std::fabs(vMc[2][1] - (-0.17365f)) < 1e-6f);
+        CHECK(std::fabs(vMc[2][2] - 0.98481f) < 1e-6f);
+        const glm::mat4 roundTrip = hybrid_core::undoRadianteViewFlip(vMc);
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                CHECK(std::fabs(roundTrip[c][r] - v[c][r]) < 1e-6f);
+            }
+        }
+    }
+
+    // 3. normalizeVulkanForwardZProj restores near->0, far->1 for MC 26.4 reverse-Z passed through glToVulkan,
+    //    while leaving already forward-Z projections untouched.
+    {
+        // Real MC 26.4 projection after Buffers::setAndUploadWorldUniformBuffer's glToVulkan:
+        glm::mat4 mcProj(0.0f);
+        mcProj[0][0] = 0.8033332f;
+        mcProj[1][1] = -1.428148f;
+        mcProj[2][2] = -0.4999756f;
+        mcProj[2][3] = -1.0f;
+        mcProj[3][2] = 0.02500122f;
+
+        const glm::mat4 fwd = hybrid_core::normalizeVulkanForwardZProj(mcProj);
+        const glm::vec4 cNear = fwd * glm::vec4(0.0f, 0.0f, -2.0f, 1.0f);
+        const glm::vec4 cFar = fwd * glm::vec4(0.0f, 0.0f, -50.0f, 1.0f);
+        const float zNear = cNear.z / cNear.w;
+        const float zFar = cFar.z / cFar.w;
+        CHECK(cNear.w > 0.0f && cFar.w > 0.0f);
+        CHECK(zNear > 0.0f && zNear < zFar && zFar < 1.0f);
+
+        // Already forward-Z projection must be returned unchanged.
+        const glm::mat4 unchanged = hybrid_core::normalizeVulkanForwardZProj(fwd);
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                CHECK(std::fabs(unchanged[c][r] - fwd[c][r]) < 1e-6f);
+            }
+        }
+
+        // Sub-pixel jitter shifts NDC XY by (-2*jx/W, -2*jy/H).
+        const glm::mat4 jit = hybrid_core::applyVulkanPixelJitter(fwd, glm::vec2(0.25f, -0.5f), 1000u, 500u);
+        const glm::vec4 pUnjit = fwd * glm::vec4(0.0f, 0.0f, -10.0f, 1.0f);
+        const glm::vec4 pJit = jit * glm::vec4(0.0f, 0.0f, -10.0f, 1.0f);
+        CHECK(std::fabs((pJit.x / pJit.w) - (pUnjit.x / pUnjit.w) - (-0.0005f)) < 1e-6f);
+        CHECK(std::fabs((pJit.y / pJit.w) - (pUnjit.y / pUnjit.w) - (+0.002f)) < 1e-6f);
+    }
+
+    // 4. HybridFrustum Gribb-Hartmann extraction & AABB culling in Vulkan [0, 1] clip space.
+    {
+        hybrid_core::CameraSpec cam{};
+        cam.eye = glm::vec3(0.0f, 0.0f, 0.0f);
+        cam.target = glm::vec3(0.0f, 0.0f, -1.0f);
+        cam.up = glm::vec3(0.0f, 1.0f, 0.0f);
+        cam.fovYDeg = 70.0f;
+        cam.nearPlane = 0.1f;
+        cam.farPlane = 100.0f;
+        const auto mats = hybrid_core::buildCameraMatrices(cam, 1280u, 720u);
+        const auto frustum = hybrid_core::HybridFrustum::extractVulkan(mats.viewProj);
+
+        // Box directly in front of camera -> visible.
+        CHECK(frustum.intersectsAabb(glm::vec3(-1.0f, -1.0f, -12.0f), glm::vec3(1.0f, 1.0f, -8.0f)));
+        // Box strictly behind camera -> culled.
+        CHECK(!frustum.intersectsAabb(glm::vec3(-1.0f, -1.0f, 5.0f), glm::vec3(1.0f, 1.0f, 10.0f)));
+        // Box far to the right outside FOV -> culled.
+        CHECK(!frustum.intersectsAabb(glm::vec3(50.0f, -1.0f, -12.0f), glm::vec3(55.0f, 1.0f, -8.0f)));
+        // Box beyond far plane -> culled.
+        CHECK(!frustum.intersectsAabb(glm::vec3(-1.0f, -1.0f, -150.0f), glm::vec3(1.0f, 1.0f, -120.0f)));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -780,6 +886,7 @@ int main() {
     testRlSceneFormatRoundTrip();
     testRlSceneFixtureValidateAndLoad();
     testRlSceneValidationRejections();
+    testFrameContractHelpers();
 
     if (gFailures != 0) {
         std::cerr << "hybrid_core_tests: " << gFailures << " failure(s)\n";

@@ -11,6 +11,8 @@ set(HYBRID_SHADER_SRC_DIR "${PROJECT_SOURCE_DIR}/src/shader/world/hybrid")
 set(HYBRID_SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/hybrid_shaders/world/hybrid")
 file(MAKE_DIRECTORY "${HYBRID_SHADER_OUT_DIR}")
 
+file(GLOB HYBRID_SHADER_COMMON_DEPS CONFIGURE_DEPENDS "${HYBRID_SHADER_SRC_DIR}/common/*.glsl")
+
 set(HYBRID_SHADER_SOURCES
     "${HYBRID_SHADER_SRC_DIR}/m1a_triangle.vert"
     "${HYBRID_SHADER_SRC_DIR}/m1a_triangle.frag"
@@ -31,8 +33,8 @@ foreach(HYBRID_SHADER ${HYBRID_SHADER_SOURCES})
     add_custom_command(
         OUTPUT "${SPV_OUT}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${HYBRID_SHADER_OUT_DIR}"
-        COMMAND "${HYBRID_GLSLANG_VALIDATOR}" -V "${HYBRID_SHADER}" -o "${SPV_OUT}" --target-env vulkan1.4
-        DEPENDS "${HYBRID_SHADER}"
+        COMMAND "${HYBRID_GLSLANG_VALIDATOR}" -V "${HYBRID_SHADER}" -o "${SPV_OUT}" --target-env vulkan1.4 -I${PROJECT_SOURCE_DIR}/src -I${PROJECT_SOURCE_DIR}/src/shader
+        DEPENDS "${HYBRID_SHADER}" ${HYBRID_SHADER_COMMON_DEPS}
         COMMENT "Compiling hybrid shader ${SHADER_NAME}${SHADER_EXT} -> ${SHADER_NAME}_${SHADER_STAGE}.spv"
         VERBATIM
     )

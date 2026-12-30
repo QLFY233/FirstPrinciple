@@ -1028,6 +1028,26 @@ public final class DevAutomation {
                     com.g2806.radiante.client.pipeline.Pipeline.switchToPresetMode(parts[1]);
                     yield true;
                 }
+                // renderer:pt | renderer:flux | renderer:hybrid | renderer:hybrid:strict
+                case "renderer" -> {
+                    String[] spec = parts[1].split(":", 2);
+                    String target = spec[0].trim().toLowerCase(java.util.Locale.ROOT);
+                    boolean strict = spec.length > 1 && "strict".equalsIgnoreCase(spec[1].trim());
+                    com.g2806.radiante.client.pipeline.Pipeline.switchRenderer(target,
+                        com.g2806.radiante.client.pipeline.Pipeline.INSTANCE.getActivePresetName());
+                    String requested = com.g2806.radiante.client.pipeline.Pipeline.requestedRenderer();
+                    String activeRenderer = com.g2806.radiante.client.pipeline.Pipeline.activeRenderer();
+                    String fallback = com.g2806.radiante.client.pipeline.Pipeline.fallbackReason();
+                    String fallbackText = fallback.isEmpty() ? "none" : fallback;
+                    RadianteClient.LOGGER.info("[dev] renderer requested={} active={} fallback={}",
+                        requested, activeRenderer, fallbackText);
+                    if (strict && !target.equals(activeRenderer)) {
+                        RadianteClient.LOGGER.error(
+                            "[dev] renderer strict check failed: requested={} active={} fallback={}",
+                            requested, activeRenderer, fallbackText);
+                    }
+                    yield true;
+                }
                 case "clouds" -> com.g2806.radiante.client.pipeline.PipelineSettings.setCloudMode(
                     com.g2806.radiante.client.pipeline.PipelineSettings.CLOUD_MODES.get(Integer.parseInt(parts[1])));
                 // attr:<attribute name>:<value>, any shader pack attribute.
@@ -1042,8 +1062,8 @@ public final class DevAutomation {
                 }
                 default -> false;
             };
-            // A preset switch assembles a new pipeline, so it is always built.
-            boolean rebuilt = changed && applyPipelineChange(parts[0].equals("preset"));
+            // A preset or renderer switch assembles a new pipeline, so it is always built.
+            boolean rebuilt = changed && applyPipelineChange(parts[0].equals("preset") || parts[0].equals("renderer"));
             RadianteClient.LOGGER.info("[dev] pipeline {} rebuilt {}{}", action.substring(5), rebuilt,
                 changed && !rebuilt ? " (runtime)" : "");
         } else if (action.startsWith("rt=")) {

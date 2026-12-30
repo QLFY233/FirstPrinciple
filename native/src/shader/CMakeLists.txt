@@ -11,7 +11,7 @@ if(NOT PRISM_ENABLE_NRD)
     # They include a header NRD's own build writes.
     list(FILTER GLSL_SHADERS EXCLUDE REGEX "/world/nrd/")
 endif()
-file(GLOB_RECURSE GLSL_DEPENDS CONFIGURE_DEPENDS "../common/*.hpp" "../common/*.glsl" "util/*.glsl")
+file(GLOB_RECURSE GLSL_DEPENDS CONFIGURE_DEPENDS "../common/*.hpp" "../common/*.glsl" "util/*.glsl" "world/hybrid/common/*.glsl")
 
 set(SPIRV_OUTPUT_PATH "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY ${SPIRV_OUTPUT_PATH})

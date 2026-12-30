@@ -47,30 +47,58 @@ abstract class SettingsUpscalerRows extends SettingsChoices {
         return OptionInstance.cachedConstantTooltip(Component.translatable(key + ".tooltip"));
     }
 
-    /** The ray tracers to choose from, where the GPU runs both. */
+    /** The renderers to choose from, where the GPU runs more than one. */
     enum Tracer {
-        PT, FLUX;
+        PT, FLUX, HYBRID;
 
         String key() {
             return "options.radiante.tracer." + name().toLowerCase(java.util.Locale.ROOT);
         }
     }
 
-    /** Radiante PT or Radiante Flux; null where there is only one. */
+    private static List<Tracer> offeredTracers() {
+        if (RadianteRenderer.isPhone()) {
+            return List.of();
+        }
+        List<Tracer> offered = new ArrayList<>();
+        offered.add(Tracer.PT);
+        if (Pipeline.fluxAvailable()) {
+            offered.add(Tracer.FLUX);
+        }
+        if (Pipeline.hybridAvailable()) {
+            offered.add(Tracer.HYBRID);
+        }
+        return offered;
+    }
+
+    private Tracer pickedTracer() {
+        return hybridPicked() ? Tracer.HYBRID : fluxPicked() ? Tracer.FLUX : Tracer.PT;
+    }
+
+    /** Radiante PT, Radiante Flux, or Radiante Hybrid; null where there is only one. */
     OptionInstance<Tracer> tracerOption() {
-        if (!offersTracer()) {
+        List<Tracer> offered = offeredTracers();
+        if (offered.size() <= 1) {
             return null;
+        }
+        Tracer current = pickedTracer();
+        if (!offered.contains(current)) {
+            current = Tracer.PT;
         }
         return new OptionInstance<>("options.radiante.tracer", value -> net.minecraft.client.gui.components.Tooltip.create(
             Component.translatable("options.radiante.tracer.tooltip").append("\n")
                 .append(Component.translatable(value.key() + ".about"))),
             (caption, value) -> Component.translatable(value.key()),
-            new OptionInstance.Enum<>(List.of(Tracer.values()), Codec.STRING.xmap(Tracer::valueOf, Tracer::name)),
-            fluxPicked() ? Tracer.FLUX : Tracer.PT, value -> {
-                if ((value == Tracer.FLUX) == fluxPicked()) {
+            new OptionInstance.Enum<>(offered, Codec.STRING.xmap(Tracer::valueOf, Tracer::name)),
+            current, value -> {
+                if (value == pickedTracer()) {
                     return;
                 }
-                pickTracer(value == Tracer.FLUX);
+                switch (value) {
+                    case FLUX -> pickTracer(true);
+                    case HYBRID -> pickHybrid();
+                    case PT -> pickTracer(false);
+                }
                 // Its settings, and what the others below can be, change with it.
                 if (this.minecraft != null) {
                     this.minecraft.execute(this::reopenWithSameChoices);
@@ -223,7 +251,7 @@ abstract class SettingsUpscalerRows extends SettingsChoices {
 
     /** Clouds come from the shader pack, which ray marches them, so nothing has to be submitted for them. */
     OptionInstance<String> cloudModeOption() {
-        if (!PipelineSettings.supportsClouds()) {
+        if (hybrid() || !PipelineSettings.supportsClouds()) {
             return null;
         }
 
@@ -375,7 +403,7 @@ abstract class SettingsUpscalerRows extends SettingsChoices {
 
     /** ReSTIR for block lights, where the shader pack has it. */
     OptionInstance<Boolean> restirOption() {
-        if (!PipelineSettings.supportsShaderPackToggle(RtAttributes.RESTIR_ATTRIBUTE)) {
+        if (hybrid() || !PipelineSettings.supportsShaderPackToggle(RtAttributes.RESTIR_ATTRIBUTE)) {
             return null;
         }
         if (this.pendingRestir == null) {
@@ -387,7 +415,7 @@ abstract class SettingsUpscalerRows extends SettingsChoices {
 
     /** ReSTIR GI for the first bounce of light, where the shader pack has it. */
     OptionInstance<Boolean> restirGiOption() {
-        if (!PipelineSettings.supportsShaderPackToggle(RtAttributes.RESTIR_GI_ATTRIBUTE)) {
+        if (hybrid() || !PipelineSettings.supportsShaderPackToggle(RtAttributes.RESTIR_GI_ATTRIBUTE)) {
             return null;
         }
         if (this.pendingRestirGi == null) {

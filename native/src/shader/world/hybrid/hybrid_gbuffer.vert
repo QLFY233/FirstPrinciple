@@ -1,0 +1,181 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Zero-copy BDA vertex pulling directly from Radiante's Chunk1::geometryBuffer.
+// Uses pure std430 buffer references (no scalarBlockLayout requirement) matching chunk_geometry.cpp & util/vertex.glsl.
+
+layout(std430, buffer_reference, buffer_reference_align = 4) readonly buffer UintBuffer {
+    uint w[];
+};
+
+layout(std430, buffer_reference, buffer_reference_align = 8) readonly buffer PosWideBuffer {
+    vec4 v[]; // xyz = local section position, w = wind code
+};
+
+layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
+    mat4 rasterViewProj; // Vulkan forward-Z view-projection (jittered when use_jitter == true)
+    mat4 rasterView;     // undoRadianteViewFlip(cameraEffectedViewMat)
+    uint width;
+    uint height;
+    uint flags;
+    uint pad0;
+} frameUBO;
+
+layout(push_constant) uniform HybridDrawPushConstants {
+    uint64_t indexAddr;       // raw untagged device address of index region
+    uint64_t posAddr;         // raw untagged device address of position region
+    uint64_t matAddr;         // raw untagged device address of material region
+    uint flags;               // bit0=shortIndices, bit1=widePos, bit2=compactMat, bits8..15=geometryType
+    uint sectionSlot;         // chunk slot id (reserved for debugging)
+    vec4 sectionOffsetCamRel; // xyz = vec3(double(chunk.x) - cameraPos.x, ...), w = 0
+} pc;
+
+layout(location = 0) out vec3 outCamRelPos;
+layout(location = 1) out vec3 outNormal;
+layout(location = 2) out vec2 outUv;
+layout(location = 3) out vec4 outColor;
+layout(location = 4) flat out uint outTextureId;
+layout(location = 5) flat out uint outMaterialId;
+layout(location = 6) flat out uint outPackedFlags;
+layout(location = 7) out float outRoughness;
+layout(location = 8) out float outEmission;
+
+// Bit definitions matching native/src/shader/util/vertex.glsl & gpu::Vertex::*
+const uint kUseColorLayerBit = 1u << 0u;
+const uint kUseTextureBit = 1u << 1u;
+const uint kUseNormBit = 1u << 4u;
+const uint kFrostSurfaceBit = 1u << 6u;
+const uint kAlphaModeShift = 8u;
+const uint kWaterSurfaceBit = 1u << 17u;
+const uint kGlassSurfaceBit = 1u << 20u;
+const uint kPlantSurfaceBit = 1u << 21u;
+const uint kBlendSurfaceBit = 1u << 25u;
+const uint kUnlitSurfaceBit = 1u << 26u;
+const uint kThinSurfaceBit = 1u << 27u;
+const uint kLavaSurfaceBit = 1u << 28u;
+const uint kLeavesSurfaceBit = 1u << 30u;
+const uint kGlowLightSurfaceBit = 1u << 31u;
+
+const uint kDrawFlagShortIndices = 1u << 0u;
+const uint kDrawFlagWidePos = 1u << 1u;
+const uint kDrawFlagCompactMat = 1u << 2u;
+
+const uint kAlphaModeCutout = 1u;
+const uint kAlphaModeTransparent = 2u;
+
+vec3 decodeOctNormal(uint packedNormal) {
+    if (packedNormal == 0x80008000u) {
+        return vec3(0.0);
+    }
+    vec2 e = unpackSnorm2x16(packedNormal);
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {
+        vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    float len = length(n);
+    return (len > 1e-6) ? (n / len) : vec3(0.0);
+}
+
+void main() {
+    uint k = uint(gl_VertexIndex);
+
+    // 1. Pull vertex index (uint16 packed in uint32 words when shortIndices is set, else uint32).
+    UintBuffer idxBuf = UintBuffer(pc.indexAddr);
+    uint vIdx;
+    if ((pc.flags & kDrawFlagShortIndices) != 0u) {
+        vIdx = (idxBuf.w[k >> 1u] >> ((k & 1u) * 16u)) & 0xFFFFu;
+    } else {
+        vIdx = idxBuf.w[k];
+    }
+
+    // 2. Pull local section position (float3+wind when widePos is set, else 4 x half packed in 2 uint32 words).
+    vec3 localPos;
+    if ((pc.flags & kDrawFlagWidePos) != 0u) {
+        PosWideBuffer posBuf = PosWideBuffer(pc.posAddr);
+        localPos = posBuf.v[vIdx].xyz;
+    } else {
+        UintBuffer posBuf = UintBuffer(pc.posAddr);
+        vec2 xy = unpackHalf2x16(posBuf.w[vIdx * 2u]);
+        vec2 zw = unpackHalf2x16(posBuf.w[vIdx * 2u + 1u]);
+        localPos = vec3(xy.x, xy.y, zw.x);
+    }
+
+    // 3. Pull packed material fields (5-word shared header + 5 words/vert when compact, else 10 words/vert).
+    UintBuffer matBuf = UintBuffer(pc.matAddr);
+    uint packedNormal;
+    uint packedTextures;
+    uint packedColor;
+    float uvU;
+    float uvV;
+    float albedoEmission;
+    uint packedData;
+
+    if ((pc.flags & kDrawFlagCompactMat) != 0u) {
+        packedTextures = matBuf.w[0];
+        albedoEmission = uintBitsToFloat(matBuf.w[3]);
+        packedData = matBuf.w[4];
+        uint base = 5u + vIdx * 5u;
+        packedNormal = matBuf.w[base + 0u];
+        packedColor = matBuf.w[base + 1u];
+        uvU = uintBitsToFloat(matBuf.w[base + 2u]);
+        uvV = uintBitsToFloat(matBuf.w[base + 3u]);
+    } else {
+        uint base = vIdx * 10u;
+        packedNormal = matBuf.w[base + 0u];
+        packedTextures = matBuf.w[base + 1u];
+        packedColor = matBuf.w[base + 2u];
+        uvU = uintBitsToFloat(matBuf.w[base + 3u]);
+        uvV = uintBitsToFloat(matBuf.w[base + 4u]);
+        albedoEmission = uintBitsToFloat(matBuf.w[base + 7u]);
+        packedData = matBuf.w[base + 9u];
+    }
+
+    vec3 camRelPos = localPos + pc.sectionOffsetCamRel.xyz;
+    gl_Position = frameUBO.rasterViewProj * vec4(camRelPos, 1.0);
+
+    outCamRelPos = camRelPos;
+    outNormal = ((packedData & kUseNormBit) != 0u) ? decodeOctNormal(packedNormal) : vec3(0.0);
+    outUv = vec2(uvU, uvV);
+    outColor = unpackUnorm4x8(packedColor);
+    outTextureId = packedTextures & 0xFFFFu;
+
+    uint alphaMode = (packedData >> kAlphaModeShift) & 0xFu;
+    bool isUnlit = (packedData & kUnlitSurfaceBit) != 0u;
+    bool isLava = (packedData & kLavaSurfaceBit) != 0u;
+    bool isWater = (packedData & kWaterSurfaceBit) != 0u;
+    bool isGlassOrIce = (packedData & (kGlassSurfaceBit | kBlendSurfaceBit | kFrostSurfaceBit)) != 0u;
+    bool isFoliage = (packedData & (kPlantSurfaceBit | kLeavesSurfaceBit | kThinSurfaceBit)) != 0u;
+    bool isGlowLight = (packedData & kGlowLightSurfaceBit) != 0u;
+
+    float emission = (!isUnlit && !isnan(albedoEmission) && !isinf(albedoEmission) && albedoEmission > 0.0)
+                         ? albedoEmission
+                         : 0.0;
+    if (isLava && emission <= 0.0) {
+        emission = 1.0;
+    }
+    bool isEmissive = !isUnlit && (emission > 0.0 || isGlowLight);
+
+    if (isEmissive) {
+        outMaterialId = 5u;
+        outRoughness = 0.50;
+    } else if (isWater) {
+        outMaterialId = 3u;
+        outRoughness = 0.08;
+    } else if (isGlassOrIce || alphaMode == kAlphaModeTransparent) {
+        outMaterialId = 4u;
+        outRoughness = 0.15;
+    } else if (isFoliage || alphaMode == kAlphaModeCutout) {
+        outMaterialId = 2u;
+        outRoughness = 0.80;
+    } else {
+        outMaterialId = 1u;
+        outRoughness = 0.85;
+    }
+
+    // Carry useColorLayer (bit0), useTexture (bit1), and alphaMode (bits 8..11) to fragment shader.
+    outPackedFlags = (packedData & (kUseColorLayerBit | kUseTextureBit)) | (alphaMode << kAlphaModeShift);
+    outEmission = emission;
+}

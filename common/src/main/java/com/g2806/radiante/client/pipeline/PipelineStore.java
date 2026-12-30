@@ -325,6 +325,7 @@ final class PipelineStore {
         PipelineConfigStorage storage = new PipelineConfigStorage();
         storage.mode = INSTANCE.mode.toString();
         storage.presetName = INSTANCE.activePresetName;
+        storage.renderer = Pipeline.requestedRenderer();
 
         if (INSTANCE.mode == PipelineMode.PIPELINE) {
             storage.pipeline = capturePipelineStorage();

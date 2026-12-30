@@ -18,6 +18,9 @@ if(NOT WIN32)
 endif()
 target_link_libraries(prismrt PUBLIC ngx ${JNI_LIBRARIES} VulkanMemoryAllocator volk::volk minizip tinyexpr
                                    nlohmann_json::nlohmann_json)
+if(TARGET hybrid_core)
+    target_link_libraries(prismrt PRIVATE hybrid_core)
+endif()
 
 if(DEFINED ENV{VULKAN_SDK} AND NOT "$ENV{VULKAN_SDK}" STREQUAL "")
     set(PRISM_VULKAN_SDK "$ENV{VULKAN_SDK}")

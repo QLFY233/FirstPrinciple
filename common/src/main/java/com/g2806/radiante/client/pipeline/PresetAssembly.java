@@ -1,6 +1,7 @@
 package com.g2806.radiante.client.pipeline;
 
 import static com.g2806.radiante.client.pipeline.Pipeline.DLSS_MODULE_NAME;
+import static com.g2806.radiante.client.pipeline.Pipeline.HYBRID_MODULE_NAME;
 import static com.g2806.radiante.client.pipeline.PipelineSettings.FSR_MODULE_NAME;
 import static com.g2806.radiante.client.pipeline.Pipeline.INSTANCE;
 import static com.g2806.radiante.client.pipeline.Pipeline.NRD_MODULE_NAME;
@@ -156,6 +157,64 @@ final class PresetAssembly {
                     connect(rayTracingModule.getOutputImageConfig(guide), upscalerModule.getInputImageConfig(guide));
                 }
             }
+        }
+
+        finishWith(upscalerModule, dlss ? "processed" : "upscaled_radiance", "upscaled_", toneMappingModule,
+                postRenderModule);
+    }
+
+    /**
+     * Any preset with Radiante Hybrid: rasterized primary visibility plus hardware ray-query lighting, feeding its five
+     * outputs directly to the optional upscaler (FSR, XeSS, or DLSS Super Resolution), tone mapping and post render
+     * without NRD or Ray Reconstruction.
+     */
+    private static void assembleHybridInternal(Presets preset) {
+        if (preset == null || preset == Presets.RT_DLSSRR || preset == Presets.RT_GSR) {
+            throw new RuntimeException("Unsupported Hybrid preset: " + preset);
+        }
+        clear();
+
+        Module hybridModule = addModule(HYBRID_MODULE_NAME);
+
+        String upscaler = upscalerOf(preset);
+        Module upscalerModule = upscaler == null ? null : addModule(upscaler);
+
+        Module toneMappingModule = addModule(TONE_MAPPING_MODULE_NAME);
+
+        Module postRenderModule = addModule(POST_RENDER_MODULE_NAME);
+
+        hybridModule.x = 100;
+        hybridModule.y = 220;
+        if (upscalerModule != null) {
+            upscalerModule.x = 380;
+            upscalerModule.y = 220;
+        }
+        toneMappingModule.x = 660;
+        toneMappingModule.y = 120;
+        postRenderModule.x = 660;
+        postRenderModule.y = 300;
+
+        INSTANCE.activePresetName = preset.key;
+
+        if (upscalerModule == null) {
+            finishWith(hybridModule, "radiance", "", toneMappingModule, postRenderModule);
+            return;
+        }
+
+        boolean dlss = preset.usesDlss();
+        connect(hybridModule.getOutputImageConfig("radiance"),
+                upscalerModule.getInputImageConfig(dlss ? "radiance" : "color"));
+        connect(hybridModule.getOutputImageConfig("linear_depth"),
+                upscalerModule.getInputImageConfig(dlss ? "linear_depth" : "depth"));
+        connect(hybridModule.getOutputImageConfig("first_hit_depth"),
+                upscalerModule.getInputImageConfig("first_hit_depth"));
+        connect(hybridModule.getOutputImageConfig("motion_vector"),
+                upscalerModule.getInputImageConfig("motion_vector"));
+        connect(hybridModule.getOutputImageConfig("normal_roughness"),
+                upscalerModule.getInputImageConfig("normal_roughness"));
+        if (dlss) {
+            // Hybrid outputs shaded radiance without Ray Reconstruction guides, so DLSS runs in SR mode only.
+            setRayReconstructionOn(upscalerModule, false);
         }
 
         finishWith(upscalerModule, dlss ? "processed" : "upscaled_radiance", "upscaled_", toneMappingModule,
@@ -599,6 +658,10 @@ final class PresetAssembly {
 
     static void assemblePresetByKeyInternal(String presetName) {
         Presets preset = Presets.byKey(presetName);
+        if (preset != null && Pipeline.usesHybrid()) {
+            assembleHybridInternal(preset);
+            return;
+        }
         if (preset == Presets.RT_GSR || preset != null && Pipeline.usesFlux()) {
             assembleFluxInternal(preset);
             // The module comes with the path tracer chosen, and what was chosen is only read from the module.

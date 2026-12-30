@@ -1,0 +1,121 @@
+#pragma once
+
+#include "common/shared.hpp"
+#include "hybrid_core/frame_contract.hpp"
+#include "prism/all_extern.hpp"
+#include "prism/gpu/gpu.hpp"
+#include "prism/render/modules/world/world_module.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+class Framework;
+class FrameworkContext;
+class WorldPipeline;
+struct WorldPipelineContext;
+class WorldPrepare;
+struct WorldPrepareContext;
+struct HybridModuleContext;
+
+// Windows Vulkan Hybrid world renderer: rasterizes solid and cutout Minecraft chunks directly from
+// Chunk1::geometryBuffer via zero-copy buffer device addresses into a compact G-buffer, then shades
+// the visible surface with hardware Ray Query sun shadows over WorldPrepare's TLAS and writes the
+// five upstream output images consumed by FSR3 / DLSS SR / XeSS / ToneMapping / PostRender.
+class HybridModule : public WorldModule, public SharedObject<HybridModule> {
+    friend HybridModuleContext;
+
+  public:
+    constexpr static std::string_view NAME = "render_pipeline.module.hybrid.name";
+    constexpr static uint32_t inputImageNum = 0;
+    constexpr static uint32_t outputImageNum = 5;
+
+    enum Output : uint32_t {
+        Radiance = 0,        // VK_FORMAT_R16G16B16A16_SFLOAT
+        LinearDepth = 1,     // VK_FORMAT_R16_SFLOAT
+        FirstHitDepth = 2,   // VK_FORMAT_R16_SFLOAT
+        MotionVector = 3,    // VK_FORMAT_R16G16_SFLOAT
+        NormalRoughness = 4, // VK_FORMAT_R16G16B16A16_SFLOAT
+    };
+
+    HybridModule();
+
+    void init(std::shared_ptr<Framework> framework, std::shared_ptr<WorldPipeline> worldPipeline);
+
+    bool setOrCreateInputImages(std::vector<std::shared_ptr<gpu::DeviceLocalImage>> &images,
+                                std::vector<VkFormat> &formats,
+                                uint32_t frameIndex) override;
+    bool setOrCreateOutputImages(std::vector<std::shared_ptr<gpu::DeviceLocalImage>> &images,
+                                 std::vector<VkFormat> &formats,
+                                 uint32_t frameIndex) override;
+
+    void setAttributes(int attributeCount, std::vector<std::string> &attributeKVs) override;
+    bool setRuntimeAttribute(const std::string &key, const std::string &value) override;
+
+    void build() override;
+    std::vector<std::shared_ptr<WorldModuleContext>> &contexts() override;
+
+    void bindTexture(std::shared_ptr<gpu::Sampler> sampler,
+                     std::shared_ptr<gpu::DeviceLocalImage> image,
+                     int index) override;
+
+    void preClose() override;
+
+  private:
+    struct Frame {
+        std::array<std::shared_ptr<gpu::DeviceLocalImage>, outputImageNum> outputs{};
+
+        // Internal G-buffer attachments.
+        std::shared_ptr<gpu::DeviceLocalImage> albedoEmission;
+        std::shared_ptr<gpu::DeviceLocalImage> normalRoughness;
+        std::shared_ptr<gpu::DeviceLocalImage> materialId;
+        std::shared_ptr<gpu::DeviceLocalImage> depth;
+        std::shared_ptr<gpu::Framebuffer> framebuffer;
+
+        // Per-frame uniforms & descriptor tables.
+        std::shared_ptr<gpu::HostVisibleBuffer> gbufferFrameUbo;
+        std::shared_ptr<gpu::HostVisibleBuffer> lightingUbo;
+        std::shared_ptr<gpu::DescriptorTable> gbufferTable;
+        std::shared_ptr<gpu::DescriptorTable> lightingTable;
+    };
+
+    void createRenderPass(const std::shared_ptr<gpu::Device> &device);
+    void createFrameResources(Framework &framework);
+    void createPipelines(const std::shared_ptr<gpu::Device> &device);
+    void render(HybridModuleContext &context);
+
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+
+    std::atomic<bool> useJitter_{true};
+    std::atomic<uint32_t> sunShadowMode_{static_cast<uint32_t>(hybrid_core::HybridSunShadowMode::RayQuery)};
+    std::atomic<uint32_t> debugView_{static_cast<uint32_t>(hybrid_core::HybridDebugView::Off)};
+
+    glm::mat4 prevRasterViewProj_{1.0f};
+    glm::dvec3 prevCameraPos_{0.0};
+    bool hasPrevCamera_ = false;
+
+    std::shared_ptr<WorldPrepare> worldPrepare_;
+    std::shared_ptr<gpu::Sampler> gbufferSampler_;
+    std::shared_ptr<gpu::RenderPass> gbufferRenderPass_;
+    std::shared_ptr<gpu::GraphicsPipeline> gbufferPipeline_;
+    std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
+
+    std::vector<Frame> frames_;
+    std::vector<std::shared_ptr<WorldModuleContext>> contexts_;
+};
+
+struct HybridModuleContext : public WorldModuleContext, public SharedObject<HybridModuleContext> {
+    std::weak_ptr<HybridModule> hybridModule;
+    std::shared_ptr<WorldPrepareContext> worldPrepareContext;
+
+    HybridModuleContext(std::shared_ptr<FrameworkContext> frameworkContext,
+                        std::shared_ptr<WorldPipelineContext> worldPipelineContext,
+                        std::shared_ptr<HybridModule> hybridModule);
+
+    void render() override;
+};

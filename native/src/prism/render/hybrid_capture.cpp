@@ -1,5 +1,6 @@
 #include "prism/render/hybrid_capture.hpp"
 
+#include "hybrid_core/frame_contract.hpp"
 #include "prism/gpu/gpu.hpp"
 #include "prism/render/buffers.hpp"
 #include "prism/render/chunks.hpp"
@@ -1398,8 +1399,12 @@ void HybridCapture::onFrame(Framework &framework, uint32_t outputWidth, uint32_t
                     std::memcpy(dst, glm::value_ptr(id), 16u * sizeof(float));
                 }
             };
-            copyMat4Finite(worldUbo.cameraViewMat, rec.cameraViewMat);
-            copyMat4Finite(worldUbo.cameraProjMat, rec.cameraProjMat);
+            // Undo RadianteRenderer.toRendererView's diag(-1, 1, -1) flip and normalize MC 26.4's reverse-Z
+            // projection to standard Vulkan forward-Z [0, 1] so RenderLab offline replay matches in-game 1:1.
+            const glm::mat4 rasterViewMat = hybrid_core::undoRadianteViewFlip(worldUbo.cameraEffectedViewMat);
+            const glm::mat4 rasterProjMat = hybrid_core::normalizeVulkanForwardZProj(worldUbo.cameraProjMat);
+            copyMat4Finite(rasterViewMat, rec.cameraViewMat);
+            copyMat4Finite(rasterProjMat, rec.cameraProjMat);
             rec.cameraJitter[0] = finiteOr(worldUbo.cameraJitter.x, 0.0f);
             rec.cameraJitter[1] = finiteOr(worldUbo.cameraJitter.y, 0.0f);
             rec.gameTime = finiteOr(worldUbo.gameTime, 0.0f);

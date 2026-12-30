@@ -182,13 +182,17 @@ public final class PipelineBuild {
     private static final String JITTER_ATTRIBUTE = "render_pipeline.module.ray_tracing.attribute.use_jitter";
 
     /**
-     * The value a ray tracing attribute is built with, where that hangs on the pipeline and not on the player: what is
-     * stored stays, and counts again with another pipeline. Ray Reconstruction wants Flux's light as traced and for every
-     * pixel; and with no upscaler to gather the moved camera's frames, Flux's picture would only tremble.
+     * The value a ray tracing or hybrid attribute is built with, where that hangs on the pipeline and not on the
+     * player: what is stored stays, and counts again with another pipeline. Ray Reconstruction wants Flux's light as
+     * traced and for every pixel; and with no upscaler to gather the moved camera's frames, Flux's or Hybrid's picture
+     * would only tremble.
      */
     static String valueForBuild(AttributeConfig attribute) {
         if (attribute.name == null) {
             return attribute.value;
+        }
+        if (HYBRID_USE_JITTER_ATTR.equals(attribute.name)) {
+            return Objects.equals(INSTANCE.activePresetName, Presets.RT_NRD.key) ? FALSE : attribute.value;
         }
         if (!usesFlux()) {
             // Chosen, but not with this pack or on this GPU: the renderer is told who draws, not what is stored.
@@ -209,6 +213,13 @@ public final class PipelineBuild {
         if (module.attributeConfigs == null) {
             return new ArrayList<>();
         }
+        if (Objects.equals(module.name, HYBRID_MODULE_NAME)) {
+            List<AttributeConfig> attributes = Module.copyAttributeConfigs(module.attributeConfigs);
+            for (AttributeConfig attribute : attributes) {
+                attribute.value = valueForBuild(attribute);
+            }
+            return attributes;
+        }
         if (!Objects.equals(module.name, RAY_TRACING_MODULE_NAME)) {
             return module.attributeConfigs;
         }
@@ -227,9 +238,9 @@ public final class PipelineBuild {
         return attributes;
     }
 
-    /** Whether an input may stay without a source: Flux with DLSS super resolution connects no guides it does not read. */
+    /** Whether an input may stay without a source: Flux or Hybrid with DLSS super resolution connects no guides it does not read. */
     private static boolean mayStayOpen(Module module, ImageConfig input) {
-        return usesFlux() && !usesRayReconstruction() && Objects.equals(module.name, DLSS_MODULE_NAME)
+        return (usesFlux() || usesHybrid()) && !usesRayReconstruction() && Objects.equals(module.name, DLSS_MODULE_NAME)
             && PresetAssembly.RAY_RECONSTRUCTION_GUIDES.contains(input.name);
     }
 

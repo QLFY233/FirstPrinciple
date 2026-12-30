@@ -29,8 +29,8 @@ import net.minecraft.network.chat.Component;
  */
 abstract class SettingsChoices extends VersionCompat.DrawnScreen {
 
-    /** Radiante Flux chosen rather than the path tracer; null until read. Whether it draws is {@link #flux()}'s to say. */
-    private Boolean pendingFlux;
+    /** Renderer chosen rather than the default path tracer ("pt", "flux", or "hybrid"); null until read. */
+    private String pendingRenderer;
     /** Whether the GPU and the shader pack in use let Flux draw; null until read. */
     private Boolean fluxCanDraw;
     Presets pendingPreset;
@@ -182,7 +182,7 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
 
     /** Carries every choice made so far over from the screen this one replaces. */
     void carryOver(SettingsChoices previous) {
-        this.pendingFlux = previous.pendingFlux;
+        this.pendingRenderer = previous.pendingRenderer;
         this.pendingPreset = previous.pendingPreset;
         this.staged.putAll(previous.staged);
         this.pendingAddons.putAll(previous.pendingAddons);
@@ -250,17 +250,28 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         return this.pendingPreset != null && this.pendingPreset.usesDlss();
     }
 
-    /** Whether there are two ray tracers to choose from: a phone has Flux alone, an older GPU the path tracer alone. */
+    /** Whether there are multiple renderers to choose from: a phone has Flux alone. */
     static boolean offersTracer() {
-        return !RadianteRenderer.isPhone() && Pipeline.fluxAvailable();
+        return !RadianteRenderer.isPhone() && (Pipeline.fluxAvailable() || Pipeline.hybridAvailable());
+    }
+
+    /** The renderer mode chosen here ("pt", "flux", or "hybrid"), applied or not. */
+    String rendererPicked() {
+        if (this.pendingRenderer == null) {
+            this.pendingRenderer = Pipeline.hybridChosen() ? Pipeline.HYBRID
+                : Pipeline.fluxChosen() ? Pipeline.FLUX : Pipeline.PATH_TRACER;
+        }
+        return this.pendingRenderer;
     }
 
     /** Whether Flux is the tracer chosen here, applied or not. */
     boolean fluxPicked() {
-        if (this.pendingFlux == null) {
-            this.pendingFlux = Pipeline.fluxChosen();
-        }
-        return this.pendingFlux;
+        return Pipeline.FLUX.equals(rendererPicked());
+    }
+
+    /** Whether Hybrid is the renderer chosen here, applied or not. */
+    boolean hybridPicked() {
+        return Pipeline.HYBRID.equals(rendererPicked());
     }
 
     /** Whether the shader pack in use can be drawn by Flux; one with no frame for it keeps the path tracer. */
@@ -273,17 +284,27 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
 
     /** Whether Flux draws as things are chosen here. */
     boolean flux() {
-        return RadianteRenderer.isPhone() || fluxPicked() && fluxCanDraw();
+        return RadianteRenderer.isPhone() || (!hybrid() && fluxPicked() && fluxCanDraw());
     }
 
-    /** Whether a setting of the shader pack does something with the tracer chosen here. */
+    /** Whether Radiante Hybrid draws as things are chosen here. */
+    boolean hybrid() {
+        return !RadianteRenderer.isPhone() && hybridPicked() && Pipeline.hybridAvailable();
+    }
+
+    /** Whether a setting of the shader pack does something with the renderer chosen here. */
     boolean counts(String attribute) {
+        if (hybrid() && attribute != null
+            && attribute.startsWith("render_pipeline.module.ray_tracing.attribute.")
+            && !RtAttributes.TRACER_ATTRIBUTE.equals(attribute)) {
+            return false;
+        }
         return !flux() || !FluxSettings.leavesOut(attribute);
     }
 
-    /** What Ray Reconstruction starts as with the tracer chosen here (Pipeline.byDefault). */
+    /** What Ray Reconstruction starts as with the renderer chosen here (Pipeline.byDefault). */
     boolean rayReconstructionByDefault() {
-        return Pipeline.byDefault(Presets.RT_DLSSRR, flux()) == Presets.RT_DLSSRR;
+        return !hybrid() && Pipeline.byDefault(Presets.RT_DLSSRR, flux()) == Presets.RT_DLSSRR;
     }
 
     /** Whether the pipeline chosen here has Ray Reconstruction clean the picture. */
@@ -291,7 +312,7 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         return appliedPreset() == Presets.RT_DLSSRR;
     }
 
-    /** Chooses the tracer, with Ray Reconstruction as that one starts with it, and Flux at the quality level shown. */
+    /** Chooses PT or Flux, with Ray Reconstruction as that one starts with it, and Flux at the quality level shown. */
     void pickTracer(boolean toFlux) {
         QualityPreset level = currentQuality();
         setTracer(toFlux);
@@ -301,9 +322,26 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         }
     }
 
+    /** Chooses Radiante Hybrid and moves off any preset Hybrid does not support. */
+    void pickHybrid() {
+        setRenderer(Pipeline.HYBRID);
+    }
+
     void setTracer(boolean toFlux) {
-        this.pendingFlux = toFlux;
+        setRenderer(toFlux ? Pipeline.FLUX : Pipeline.PATH_TRACER);
+    }
+
+    void setRenderer(String renderer) {
+        this.pendingRenderer = renderer;
         this.pendingRayReconstruction = rayReconstructionByDefault();
+        if (this.pendingPreset != null && !entryAvailable(this.pendingPreset)) {
+            // Cleanly move off an unsupported preset (such as DLSS RR without DLSS SR, or phone GSR).
+            this.pendingPreset = entryAvailable(Presets.RT_DLSSRR) ? Presets.RT_DLSSRR
+                : presetAvailable(Presets.RT_NRD_FSR) ? Presets.RT_NRD_FSR
+                : presetAvailable(Presets.RT_NRD_XESS) ? Presets.RT_NRD_XESS
+                : presetAvailable(Presets.RT_NRD) ? Presets.RT_NRD : null;
+            this.shownPreset = null;
+        }
     }
 
     private boolean fluxAsNew() {
@@ -365,7 +403,8 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
     }
 
     boolean presetAvailable(Presets preset) {
-        return Pipeline.isPresetAvailable(preset.key, flux());
+        return hybrid() ? Pipeline.isHybridPresetAvailable(preset.key)
+            : Pipeline.isPresetAvailable(preset.key, flux());
     }
 
     /**
@@ -488,8 +527,9 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
                 PipelineSettings.DLSS_MODES.get(quality.dlssMode)));
             dlssMatches &= upscalerModes() == null || this.pendingUpscalerMode == null
                 || Objects.equals(this.pendingUpscalerMode, upscalerModeFor(quality));
-            boolean fogMatches = this.pendingVolumetricFog == null || this.pendingVolumetricFog == quality.fog(onPhone());
-            boolean cloudsMatch = this.pendingCloudMode == null || Objects.equals(chosenClouds(),
+            boolean fogMatches = hybrid() || this.pendingVolumetricFog == null
+                || this.pendingVolumetricFog == quality.fog(onPhone());
+            boolean cloudsMatch = hybrid() || this.pendingCloudMode == null || Objects.equals(chosenClouds(),
                 PipelineSettings.shownCloudMode(PipelineSettings.CLOUD_MODES.get(quality.clouds(onPhone())), flux()));
             // What the tracer chosen does not read says nothing about the level. A phone's levels leave the fog alone.
             boolean shaderMatches = (this.pendingBounces == null || !counts(RtAttributes.RAY_BOUNCES_ATTRIBUTE)
@@ -623,7 +663,7 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         stage("outputResolution", OutputResolution.DEFAULT.name());
         stage("outputResolutionPercent", OutputResolution.DEFAULT_PERCENT);
         this.forgetStoredSettings = true;
-        this.pendingFlux = Boolean.FALSE;
+        this.pendingRenderer = Pipeline.PATH_TRACER;
         // DLSS where the GPU has it, otherwise FSR, which every GPU runs: never back to no upscaler at all.
         this.pendingPreset = entryAvailable(Presets.RT_DLSSRR) ? Presets.RT_DLSSRR
             : presetAvailable(Presets.RT_NRD_FSR) ? Presets.RT_NRD_FSR
@@ -811,9 +851,11 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
             structural = true;
         }
         Presets appliedPreset = appliedPreset();
-        if (this.pendingFlux != null && this.pendingFlux != Pipeline.fluxChosen()) {
-            // What the preset is made of hangs on the tracer, so it is put together anew even when it is the same one.
-            Pipeline.switchTracer(this.pendingFlux, appliedPreset != null ? appliedPreset.key
+        String currentRenderer = Pipeline.hybridChosen() ? Pipeline.HYBRID
+            : Pipeline.fluxChosen() ? Pipeline.FLUX : Pipeline.PATH_TRACER;
+        if (this.pendingRenderer != null && !Objects.equals(this.pendingRenderer, currentRenderer)) {
+            // What the preset is made of hangs on the renderer, so it is put together anew even when it is the same one.
+            Pipeline.switchRenderer(this.pendingRenderer, appliedPreset != null ? appliedPreset.key
                 : Pipeline.INSTANCE.getActivePresetName());
             changed = true;
             structural = true;

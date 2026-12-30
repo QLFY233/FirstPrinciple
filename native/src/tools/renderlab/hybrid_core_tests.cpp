@@ -851,7 +851,7 @@ void testFrameContractHelpers() {
 
     // 4. HybridFrustum Gribb-Hartmann extraction & AABB culling in Vulkan [0, 1] clip space.
     {
-        hybrid_core::CameraSpec cam{};
+        hybrid_core::HybridCamera cam{};
         cam.eye = glm::vec3(0.0f, 0.0f, 0.0f);
         cam.target = glm::vec3(0.0f, 0.0f, -1.0f);
         cam.up = glm::vec3(0.0f, 1.0f, 0.0f);

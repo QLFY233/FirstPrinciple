@@ -351,34 +351,11 @@ vec2 safeMotion(vec2 m) {
     return clamp(m, vec2(-16384.0), vec2(16384.0));
 }
 
-bool tryWriteVisCache(uint slot,
-                      uint tag,
-                      uint verEpoch,
-                      uint clusterFrameIdx,
-                      vec3 localVis,
-                      bool hasFreshPreload,
-                      vec3 preloadedVis) {
-    if (hasFreshPreload) {
-        if (all(lessThanEqual(abs(preloadedVis - localVis), vec3(0.08)))) {
-            return false;
-        }
-    } else {
-        HybridVisCacheEntry cur = uVisCache.entries[slot];
-        if (cur.keyTag == tag &&
-            cur.versionEpoch == verEpoch &&
-            (clusterFrameIdx - cur.lastFrame) < 2u) {
-            vec3 curVis;
-            if (hybridUnpackVisCacheValue(cur.packedVisConf, tag, verEpoch, curVis) &&
-                all(lessThanEqual(abs(curVis - localVis), vec3(0.08)))) {
-                return false;
-            }
-        }
-    }
+void writeVisCacheEntry(uint slot, uint tag, uint verEpoch, uint clusterFrameIdx, vec3 localVis) {
     uVisCache.entries[slot].keyTag = tag;
     uVisCache.entries[slot].versionEpoch = verEpoch;
     uVisCache.entries[slot].lastFrame = clusterFrameIdx;
     uVisCache.entries[slot].packedVisConf = hybridPackVisCacheValue(localVis, tag, verEpoch);
-    return true;
 }
 
 void main() {
@@ -516,13 +493,13 @@ void main() {
             uint clusterCount = min(cluster.count, HYBRID_CLUSTER_MAX_LIGHTS);
             uint clusterOverflow = cluster.overflow;
 
-            // Evaluate all cluster candidates (up to 8) and keep sorted descending by score = luma * priorityBias.
+            // Evaluate cluster candidates (up to 8) and keep sorted descending by score = luma * priorityBias.
+            // Keep per-thread register footprint minimal (no 8-element vec3/cache arrays across Ray Query calls)
+            // to prevent VGPR spills on high-occupancy RTX warps.
             const uint kMaxPixelLocalRays = 4u;
             uint maxLocalRays =
                 (hybridUBO.hasTlas != 0u) ? min(uClusterUBO.maxLocalRaysPerPx, kMaxPixelLocalRays) : 0u;
             uint candLightIdx[8];
-            vec3 candContrib[8];
-            float candLuma[8];
             float candScore[8];
             uint candCount = 0u;
 
@@ -546,103 +523,99 @@ void main() {
                     uint pos = candCount;
                     while (pos > 0u && candScore[pos - 1u] < score) {
                         candLightIdx[pos] = candLightIdx[pos - 1u];
-                        candContrib[pos] = candContrib[pos - 1u];
-                        candLuma[pos] = candLuma[pos - 1u];
                         candScore[pos] = candScore[pos - 1u];
                         pos--;
                     }
                     candLightIdx[pos] = lightIdx;
-                    candContrib[pos] = contrib;
-                    candLuma[pos] = luma;
                     candScore[pos] = score;
                     candCount++;
                 }
             }
 
-            // World-space local-light visibility cache probe & RT ray budget allocation.
-            uint candCacheSlot[8];
-            uint candCacheTag[8];
-            uint candVerEpoch[8];
-            bool candCacheHit[8];
-            bool candCacheFresh[8];
-            bool candProbeEligible[8];
-            vec3 candCachedVis[8];
-
+            // World-space local-light visibility cache probe & RT ray budget allocation (streaming, zero vec3 arrays).
             bool visCacheEnabled = (uClusterUBO.visCacheMask != 0u) && (maxLocalRays > 0u);
             uint clusterFrameIdx = uClusterUBO.frameIndex;
             uint sceneVer = uClusterUBO.sceneVersion;
             uint maxCacheAge = max(uClusterUBO.visCacheMaxAge, 1u);
 
-            uint maxProbeCount = min(candCount, 6u);
-            float minProbeLuma = (candCount > 0u) ? (0.025 * candLuma[0]) : 0.0;
+            uint traceLightIdx[4];
+            uint traceCount = 0u;
+            uint traceWasHitMask = 0u;
+            vec3 cachedDirectLocal = vec3(0.0);
+            ivec3 worldHalfCell = ivec3(0);
+            uint normalAxis = 0u;
 
-            if (candCount > 0u) {
-                ivec3 worldHalfCell =
+            if (candCount > 0u && maxLocalRays > 0u) {
+                worldHalfCell =
                     hybridUBO.cameraCellOrigin.xyz + ivec3(floor(camRelPos * 2.0 + hybridUBO.cameraCellFrac.xyz));
-                uint normalAxis = hybridNormalAxis6(N);
-                for (uint i = 0u; i < candCount; ++i) {
-                    candCacheSlot[i] = 0u;
-                    candCacheTag[i] = 0u;
-                    candVerEpoch[i] = 0u;
-                    candCacheHit[i] = false;
-                    candCacheFresh[i] = false;
-                    candProbeEligible[i] = (i > 0u) && (i < maxProbeCount) && (candLuma[i] >= minProbeLuma);
-                    candCachedVis[i] = vec3(0.0);
-                    if (visCacheEnabled && (i == 0u || candProbeEligible[i] || i < maxLocalRays)) {
-                        HybridLocalLight l = uLocalLights.lights[candLightIdx[i]];
+                normalAxis = hybridNormalAxis6(N);
+
+                // Slot 0 (top-1 candidate) always traces a fresh RT ray.
+                traceLightIdx[traceCount++] = candLightIdx[0];
+
+                uint maxProbeCount = min(candCount, 6u);
+                float minProbeScore = 0.025 * candScore[0];
+                uint rotCand = (maxProbeCount > 1u)
+                                   ? (1u + ((clusterFrameIdx + uint(px.x) + uint(px.y)) % (maxProbeCount - 1u)))
+                                   : 0u;
+                bool rotHit = false;
+                vec3 rotCachedVis = vec3(0.0);
+                uint rotLightIdx = 0u;
+
+                for (uint i = 1u; i < candCount; ++i) {
+                    uint lightIdx = candLightIdx[i];
+                    bool eligible = visCacheEnabled && (i < maxProbeCount) && (candScore[i] >= minProbeScore);
+                    if (eligible) {
+                        HybridLocalLight l = uLocalLights.lights[lightIdx];
                         uvec2 h = hybridVisCacheHash(l.stableIdLo, l.stableIdHi, worldHalfCell, normalAxis);
                         uint slot = h.x & uClusterUBO.visCacheMask;
                         uint tag = h.y;
                         uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(l));
-                        candCacheSlot[i] = slot;
-                        candCacheTag[i] = tag;
-                        candVerEpoch[i] = verEpoch;
-                        // Top-1 candidate (i == 0) always traces a real RT ray; probe cache only for significant
-                        // top-6 candidates (candLuma >= 0.025 * top0Luma).
-                        if (candProbeEligible[i]) {
-                            HybridVisCacheEntry entry = uVisCache.entries[slot];
-                            uint age = clusterFrameIdx - entry.lastFrame;
-                            if (entry.keyTag == tag && entry.versionEpoch == verEpoch && age <= maxCacheAge) {
-                                vec3 unpackedVis;
-                                if (hybridUnpackVisCacheValue(entry.packedVisConf, tag, verEpoch, unpackedVis)) {
-                                    candCacheHit[i] = true;
-                                    candCacheFresh[i] = (age < 2u);
-                                    candCachedVis[i] = unpackedVis;
-                                }
+                        HybridVisCacheEntry entry = uVisCache.entries[slot];
+                        uint age = clusterFrameIdx - entry.lastFrame;
+                        vec3 unpackedVis;
+                        if (entry.keyTag == tag && entry.versionEpoch == verEpoch && age <= maxCacheAge &&
+                            hybridUnpackVisCacheValue(entry.packedVisConf, tag, verEpoch, unpackedVis)) {
+                            if (i == rotCand) {
+                                rotHit = true;
+                                rotCachedVis = unpackedVis;
+                                rotLightIdx = lightIdx;
+                            } else {
+                                vec3 contrib = hybridEvalLocalLightUnshadowed(l, camRelPos, N, surfV, albedo,
+                                                                              roughness, metallic);
+                                cachedDirectLocal += contrib * unpackedVis;
+                                pxVisCacheHits++;
                             }
+                            continue;
                         }
-                    }
-                }
-            }
-
-            uint traceCandIdx[4];
-            uint traceCount = 0u;
-            uint tracedMask = 0u;
-            if (candCount > 0u && maxLocalRays > 0u) {
-                // Slot 0 (top-1 candidate) always traces a fresh RT ray.
-                traceCandIdx[traceCount++] = 0u;
-                tracedMask |= 1u;
-
-                // Prioritize highest-score significant cache-miss candidates (plus top maxLocalRays fallback) for RT.
-                for (uint i = 1u; i < candCount && traceCount < maxLocalRays; ++i) {
-                    if (!candCacheHit[i] && (candProbeEligible[i] || i < maxLocalRays)) {
-                        traceCandIdx[traceCount++] = i;
-                        tracedMask |= (1u << i);
-                    }
-                }
-
-                // If all significant candidates hit the cache, rotate refresh across significant candidates smoothly.
-                if (traceCount < maxLocalRays && maxProbeCount > 1u) {
-                    uint rem = maxProbeCount - 1u;
-                    uint startRot = (clusterFrameIdx + uint(px.x) + uint(px.y)) % rem;
-                    for (uint r = 0u; r < rem && traceCount < maxLocalRays; ++r) {
-                        uint candSlot = 1u + ((startRot + r) % rem);
-                        if (candProbeEligible[candSlot] && (tracedMask & (1u << candSlot)) == 0u) {
-                            traceCandIdx[traceCount++] = candSlot;
-                            tracedMask |= (1u << candSlot);
+                        // Cache miss: prioritize into remaining RT ray budget, otherwise strictly 0 (iron law).
+                        if (traceCount < maxLocalRays) {
+                            traceLightIdx[traceCount++] = lightIdx;
+                        } else {
+                            pxVisCacheMisses++;
+                            pxSkippedNoEvidence++;
                         }
+                    } else if (i < maxLocalRays && traceCount < maxLocalRays) {
+                        traceLightIdx[traceCount++] = lightIdx;
+                    } else {
+                        pxSkippedNoEvidence++;
                     }
                 }
+
+                if (rotHit) {
+                    if (traceCount < maxLocalRays) {
+                        traceWasHitMask |= (1u << traceCount);
+                        traceLightIdx[traceCount++] = rotLightIdx;
+                    } else {
+                        HybridLocalLight rl = uLocalLights.lights[rotLightIdx];
+                        vec3 contrib =
+                            hybridEvalLocalLightUnshadowed(rl, camRelPos, N, surfV, albedo, roughness, metallic);
+                        cachedDirectLocal += contrib * rotCachedVis;
+                        pxVisCacheHits++;
+                    }
+                }
+            } else if (candCount > 0u) {
+                pxSkippedNoEvidence += candCount;
             }
 
             // Primary celestial light: Sun by day (sunDir.y >= -0.04), Moon by night (sunDir.y < -0.04).
@@ -756,24 +729,29 @@ void main() {
                 }
             }
 
-            // Hardware Ray Query local shadows (disk-jittered soft when enabled) + visibility cache writes.
-            vec3 directLocal = vec3(0.0);
+            // Hardware Ray Query local shadows (disk-jittered soft when enabled) + zero-read subsampled cache writes.
+            vec3 directLocal = cachedDirectLocal;
             if (needLocalRays) {
                 bool isFirstPerson = (worldUBO.isFirstPerson & 1u) != 0u;
                 uint localRayFlags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
                 if (simpleShadow || hybridUBO.hasGeometryTables == 0u) {
                     localRayFlags |= gl_RayFlagsOpaqueEXT;
                 }
+                bool refreshWritePixel = (((uint(px.x) ^ uint(px.y) ^ clusterFrameIdx) & 3u) == 0u);
                 for (uint w = 0u; w < traceCount; ++w) {
-                    uint ci = traceCandIdx[w];
-                    HybridLocalLight light = uLocalLights.lights[candLightIdx[ci]];
+                    HybridLocalLight light = uLocalLights.lights[traceLightIdx[w]];
+                    vec3 contrib =
+                        hybridEvalLocalLightUnshadowed(light, camRelPos, N, surfV, albedo, roughness, metallic);
                     vec3 toLightCenter = light.posRange.xyz - shadowOrigin;
                     float centerDist = length(toLightCenter);
                     if (centerDist <= 1e-4) {
-                        directLocal += candContrib[ci];
-                        if (visCacheEnabled &&
-                            tryWriteVisCache(candCacheSlot[ci], candCacheTag[ci], candVerEpoch[ci], clusterFrameIdx,
-                                             vec3(1.0), candCacheFresh[ci], candCachedVis[ci])) {
+                        directLocal += contrib;
+                        bool doWrite = visCacheEnabled && (((traceWasHitMask & (1u << w)) == 0u) || refreshWritePixel);
+                        if (doWrite) {
+                            uvec2 h = hybridVisCacheHash(light.stableIdLo, light.stableIdHi, worldHalfCell, normalAxis);
+                            uint slot = h.x & uClusterUBO.visCacheMask;
+                            uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(light));
+                            writeVisCacheEntry(slot, h.y, verEpoch, clusterFrameIdx, vec3(1.0));
                             pxVisCacheWrites++;
                         }
                         continue;
@@ -880,7 +858,7 @@ void main() {
                     if (rayQueryGetIntersectionTypeEXT(lrq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
                         localVis = shadowTrans * waterTint;
                         if (max(localVis.r, max(localVis.g, localVis.b)) > 1e-4) {
-                            directLocal += candContrib[ci] * localVis;
+                            directLocal += contrib * localVis;
                             pxRaysLit++;
                         } else {
                             localVis = vec3(0.0);
@@ -890,28 +868,16 @@ void main() {
                         pxRaysOccluded++;
                     }
 
-                    if (visCacheEnabled &&
-                        tryWriteVisCache(candCacheSlot[ci], candCacheTag[ci], candVerEpoch[ci], clusterFrameIdx,
-                                         localVis, candCacheFresh[ci], candCachedVis[ci])) {
+                    // Always write on cache misses for immediate warmup; subsample refreshes (w==0 or hit) 1/4 per
+                    // pixel to eliminate redundant global SSBO write traffic while keeping every half-cell fresh.
+                    bool isRefreshOnly = (w == 0u) || ((traceWasHitMask & (1u << w)) != 0u);
+                    if (visCacheEnabled && (!isRefreshOnly || refreshWritePixel)) {
+                        uvec2 h = hybridVisCacheHash(light.stableIdLo, light.stableIdHi, worldHalfCell, normalAxis);
+                        uint slot = h.x & uClusterUBO.visCacheMask;
+                        uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(light));
+                        writeVisCacheEntry(slot, h.y, verEpoch, clusterFrameIdx, localVis);
                         pxVisCacheWrites++;
                     }
-                }
-            }
-
-            // Evaluate remaining non-traced candidates strictly from validated visibility cache hits (iron law: no
-            // unshadowed direct light is ever added on a cache miss).
-            for (uint i = 0u; i < candCount; ++i) {
-                if ((tracedMask & (1u << i)) != 0u) {
-                    continue;
-                }
-                if (candCacheHit[i]) {
-                    directLocal += candContrib[i] * candCachedVis[i];
-                    pxVisCacheHits++;
-                } else {
-                    if (candProbeEligible[i]) {
-                        pxVisCacheMisses++;
-                    }
-                    pxSkippedNoEvidence++;
                 }
             }
 

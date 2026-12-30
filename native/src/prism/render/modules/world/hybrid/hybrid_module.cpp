@@ -49,7 +49,7 @@ constexpr uint32_t kEntityFlagZOffsetForward = 1u << 3u;
 
 constexpr size_t kInitialEntityDrawCapacity = 256u;
 
-// Matches hybrid_gbuffer.vert & hybrid_entity_gbuffer.{vert,frag} HybridFrameUBO (std140).
+// Matches hybrid_gbuffer.{vert,frag} & hybrid_entity_gbuffer.{vert,frag} HybridFrameUBO (std140).
 struct HybridFrameUniforms {
     glm::mat4 rasterViewProj;
     glm::mat4 rasterView;
@@ -64,8 +64,12 @@ struct HybridFrameUniforms {
     uint32_t height;
     uint32_t flags;
     uint32_t overlayTextureID;
+    uint32_t skyType;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 };
-static_assert(sizeof(HybridFrameUniforms) == 496, "HybridFrameUniforms must match hybrid_gbuffer.vert");
+static_assert(sizeof(HybridFrameUniforms) == 512, "HybridFrameUniforms must match hybrid_gbuffer.vert");
 
 // Matches hybrid_gbuffer.vert & hybrid_entity_gbuffer.vert HybridDrawPushConstants.
 struct HybridDrawPushConstants {
@@ -136,6 +140,12 @@ std::shared_ptr<gpu::DescriptorTable> makeGBufferDescriptorTable(const std::shar
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .descriptorCount = 1,
             .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 3,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
         })
         .endDescriptorLayoutSetBinding()
         .endDescriptorLayoutSet()
@@ -370,6 +380,7 @@ void HybridModule::preClose() {
     handGBufferPipeline_ = nullptr;
     lightingPipeline_ = nullptr;
     gbufferRenderPass_ = nullptr;
+    defaultTextureMappingBuffer_ = nullptr;
     gbufferSampler_ = nullptr;
     frames_.clear();
     worldPrepare_ = nullptr;
@@ -436,6 +447,16 @@ void HybridModule::createFrameResources(Framework &framework) {
     constexpr VkImageUsageFlags kDepthAttachmentUsage =
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
+    // Fallback TextureMapping SSBO filled with -1 indices so fragment shaders can bind safely before first upload.
+    defaultTextureMappingBuffer_ = gpu::HostVisibleBuffer::create(
+        vma, device, sizeof(gpu::Data::TextureMapping), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    {
+        std::vector<gpu::Data::TextureMapEntry> emptyMap(
+            kMaxBindlessTextures, gpu::Data::TextureMapEntry{-1, -1, 0, -1});
+        defaultTextureMappingBuffer_->uploadToBuffer(emptyMap.data(),
+                                                     emptyMap.size() * sizeof(gpu::Data::TextureMapEntry), 0);
+    }
+
     for (Frame &frame : frames_) {
         frame.albedoEmission = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
                                                              VK_FORMAT_R8G8B8A8_UNORM, kColorAttachmentUsage);
@@ -468,7 +489,9 @@ void HybridModule::createFrameResources(Framework &framework) {
 
         frame.gbufferTable = makeGBufferDescriptorTable(device);
         frame.gbufferTable->bindBuffer(frame.gbufferFrameUbo, 0, 1)
-            ->bindBuffer(frame.entityDrawBuffer, 0, 2);
+            ->bindBuffer(frame.entityDrawBuffer, 0, 2)
+            ->bindBuffer(defaultTextureMappingBuffer_, 0, 3);
+        frame.boundTextureMappingBuffer = defaultTextureMappingBuffer_->vkBuffer();
 
         frame.lightingTable = makeLightingDescriptorTable(device);
         frame.lightingTable
@@ -686,7 +709,15 @@ void HybridModule::render(HybridModuleContext &context) {
     frameUniforms.height = height_;
     frameUniforms.flags = hasPrevCamera_ ? 1u : 0u;
     frameUniforms.overlayTextureID = worldUbo.overlayTextureID;
+    frameUniforms.skyType = worldUbo.skyType;
     frame.gbufferFrameUbo->uploadToBuffer(&frameUniforms);
+
+    const auto texMapBuf = buffers->textureMappingBuffer();
+    const auto &activeTexMapBuf = (texMapBuf != nullptr) ? texMapBuf : defaultTextureMappingBuffer_;
+    if (activeTexMapBuf != nullptr && frame.boundTextureMappingBuffer != activeTexMapBuf->vkBuffer()) {
+        frame.gbufferTable->bindBuffer(activeTexMapBuf, 0, 3);
+        frame.boundTextureMappingBuffer = activeTexMapBuf->vkBuffer();
+    }
 
     const bool hasTlas = context.worldPrepareContext->tlas != nullptr;
     HybridLightingUniforms lightingUniforms{};

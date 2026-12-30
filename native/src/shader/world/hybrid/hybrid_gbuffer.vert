@@ -3,6 +3,8 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
+#include "world/hybrid/common/hybrid_material.glsl"
+
 // Zero-copy BDA vertex pulling directly from Radiante's Chunk1::geometryBuffer.
 // Uses pure std430 buffer references (no scalarBlockLayout requirement) matching chunk_geometry.cpp & util/vertex.glsl.
 
@@ -28,6 +30,10 @@ layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
     uint height;
     uint flags;                  // bit0 = hasPrevCamera
     uint overlayTextureID;       // WorldUBO.overlayTextureID (mob hurt/creeper overlay)
+    uint skyType;                // 0 = Nether, 1 = Overworld, 2 = End
+    uint pad0;
+    uint pad1;
+    uint pad2;
 } frameUBO;
 
 layout(push_constant) uniform HybridDrawPushConstants {
@@ -150,25 +156,13 @@ void main() {
     outTextureId = packedTextures & 0xFFFFu;
 
     uint alphaMode = (packedData >> kAlphaModeShift) & 0xFu;
-    bool isUnlit = (packedData & kUnlitSurfaceBit) != 0u;
-    bool isLava = (packedData & kLavaSurfaceBit) != 0u;
     bool isWater = (packedData & kWaterSurfaceBit) != 0u;
     bool isGlassOrIce = (packedData & (kGlassSurfaceBit | kBlendSurfaceBit | kFrostSurfaceBit)) != 0u;
     bool isFoliage = (packedData & (kPlantSurfaceBit | kLeavesSurfaceBit | kThinSurfaceBit)) != 0u;
-    bool isGlowLight = (packedData & kGlowLightSurfaceBit) != 0u;
 
-    float emission = (!isUnlit && !isnan(albedoEmission) && !isinf(albedoEmission) && albedoEmission > 0.0)
-                         ? albedoEmission
-                         : 0.0;
-    if (isLava && emission <= 0.0) {
-        emission = 1.0;
-    }
-    bool isEmissive = !isUnlit && (emission > 0.0 || isGlowLight);
-
-    if (isEmissive) {
-        outMaterialId = 5u;
-        outRoughness = 0.50;
-    } else if (isWater) {
+    // Assign base non-emissive material class & conservative default roughness; per-texel emission
+    // promotes materialId to 5u dynamically in hybrid_gbuffer.frag via hybridDecodeMaterial().
+    if (isWater) {
         outMaterialId = 3u;
         outRoughness = 0.08;
     } else if (isGlassOrIce || alphaMode == kAlphaModeTransparent) {
@@ -182,7 +176,10 @@ void main() {
         outRoughness = 0.85;
     }
 
-    // Carry useColorLayer (bit0), useTexture (bit1), and alphaMode (bits 8..11) to fragment shader.
-    outPackedFlags = (packedData & (kUseColorLayerBit | kUseTextureBit)) | (alphaMode << kAlphaModeShift);
-    outEmission = emission;
+    // Forward texture/color flags, alphaMode, and surface classification bits to fragment shader.
+    uint keepMask = kUseColorLayerBit | kUseTextureBit | kFrostSurfaceBit | (0xFu << kAlphaModeShift) |
+                    kWaterSurfaceBit | kGlassSurfaceBit | kPlantSurfaceBit | kBlendSurfaceBit | kUnlitSurfaceBit |
+                    kThinSurfaceBit | kLavaSurfaceBit | kLeavesSurfaceBit | kGlowLightSurfaceBit;
+    outPackedFlags = packedData & keepMask;
+    outEmission = hybridDecodeVertexEmission(albedoEmission, packedData);
 }

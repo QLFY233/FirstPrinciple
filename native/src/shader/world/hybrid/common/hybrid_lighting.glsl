@@ -129,8 +129,11 @@ vec3 hybridShadeSurface(vec3 albedo,
         ambient = albedo * mix(botFill, topFill, N.y * 0.5 + 0.5);
     }
 
-    vec3 emissive = albedo * max(emission, 0.0) * 2.5 * emitScale;
-    return hybridSanitizeRadiance(direct + ambient + emissive);
+    float emitVal = max(emission, 0.0);
+    // Glowing texels self-dominate instead of catching full sunlight on top of their emission (matches pt_material).
+    float litShare = mix(1.0, 0.25, clamp(emitVal, 0.0, 1.0));
+    vec3 emissive = albedo * emitVal * 2.5 * emitScale;
+    return hybridSanitizeRadiance((direct + ambient) * litShare + emissive);
 }
 
 vec3 hybridMaterialDebugColor(uint materialId) {

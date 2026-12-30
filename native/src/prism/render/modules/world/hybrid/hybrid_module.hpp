@@ -84,6 +84,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         std::shared_ptr<gpu::HostVisibleBuffer> lightingUbo;
         std::shared_ptr<gpu::DescriptorTable> gbufferTable;
         std::shared_ptr<gpu::DescriptorTable> lightingTable;
+        VkBuffer boundTextureMappingBuffer = VK_NULL_HANDLE;
     };
 
     // Matches hybrid_entity_gbuffer.vert HybridEntityDraw (std430, 144 bytes).
@@ -128,6 +129,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
 
     std::shared_ptr<WorldPrepare> worldPrepare_;
     std::shared_ptr<gpu::Sampler> gbufferSampler_;
+    std::shared_ptr<gpu::HostVisibleBuffer> defaultTextureMappingBuffer_;
     std::shared_ptr<gpu::RenderPass> gbufferRenderPass_;
     std::shared_ptr<gpu::GraphicsPipeline> gbufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> entityGBufferPipeline_;

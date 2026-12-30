@@ -3,6 +3,8 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
+#include "world/hybrid/common/hybrid_material.glsl"
+
 // Zero-copy BDA vertex pulling directly from Radiante's Entity GPU buffers (world entities,
 // block entities, dropped items, sign text, and first-person hands / held items).
 
@@ -28,6 +30,10 @@ layout(std140, set = 0, binding = 1) uniform HybridFrameUBO {
     uint height;
     uint flags;
     uint overlayTextureID;
+    uint skyType;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 } frameUBO;
 
 struct HybridEntityDraw {
@@ -187,27 +193,13 @@ void main() {
                                  : ivec2(int(packedOverlay << 16u) >> 16, int(packedOverlay) >> 16);
 
     uint alphaMode = (packedData >> kAlphaModeShift) & 0xFu;
-    bool isUnlit = (packedData & kUnlitSurfaceBit) != 0u;
-    bool isLava = (packedData & kLavaSurfaceBit) != 0u;
     bool isWater = (packedData & kWaterSurfaceBit) != 0u;
     bool isGlassOrIce = (packedData & (kGlassSurfaceBit | kBlendSurfaceBit | kFrostSurfaceBit)) != 0u;
     bool isFoliage = (packedData & (kPlantSurfaceBit | kLeavesSurfaceBit | kThinSurfaceBit)) != 0u;
-    bool isGlowLight = (packedData & kGlowLightSurfaceBit) != 0u;
-
-    float emission = (!isUnlit && !isnan(albedoEmission) && !isinf(albedoEmission) && albedoEmission > 0.0)
-                         ? albedoEmission
-                         : 0.0;
-    if (isLava && emission <= 0.0) {
-        emission = 1.0;
-    }
-    bool isEmissive = !isUnlit && (emission > 0.0 || isGlowLight);
 
     uint matId;
     float roughness;
-    if (isEmissive) {
-        matId = 5u;
-        roughness = 0.50;
-    } else if (isWater) {
+    if (isWater) {
         matId = 3u;
         roughness = 0.08;
     } else if (isGlassOrIce || alphaMode == kAlphaModeTransparent) {
@@ -221,8 +213,12 @@ void main() {
         roughness = 0.72;
     }
 
-    uint keepMask = kUseColorLayerBit | kUseTextureBit | kUseOverlayBit | kUseGlintBit;
-    uint packedFlags = (packedData & keepMask) | (alphaMode << kAlphaModeShift);
+    uint keepMask = kUseColorLayerBit | kUseTextureBit | kUseOverlayBit | kUseGlintBit | kFrostSurfaceBit |
+                    (0xFu << kAlphaModeShift) | kWaterSurfaceBit | kGlassSurfaceBit | kPlantSurfaceBit |
+                    kBlendSurfaceBit | kUnlitSurfaceBit | kThinSurfaceBit | kLavaSurfaceBit | kLeavesSurfaceBit |
+                    kGlowLightSurfaceBit;
+    uint packedFlags = packedData & keepMask;
+    float emission = hybridDecodeVertexEmission(albedoEmission, packedData);
 
     outCamRelPos = camRelPos;
     outPrevCamRelPos = prevCamRelPos;

@@ -7,15 +7,15 @@
 | 字段 | 当前值 |
 |---|---|
 | 当前里程碑 | `M0` ✅ · `M1a` ✅ · `M1b` ✅ · `M1c` ✅ · `M2` ✅ · `M3a–M3c` + 固定双层树冠 ✅ · `M3d` 原生通过（DLSS 待补）· `M4a` ✅ · **`M4b` ✅（M4 全部验收通过）** |
-| 当前任务 | `T01–T17 (M0–M3)` + 固定双层树冠 + `M4a` + `M4b` ✅ · **下一步进入 `M5`（DDGI 采光、窗光与彩色反弹、单墙防漏与封窗失效）** |
+| 当前任务 | [M4 画质回归](experiments/20261231-M4-lighting-regression.md) · 完成实机回归后进入 M5 |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
 | 最后通过的轻量 RenderLab CI | Run [`52759166018`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52759166018) · SHA `2ebe3263a847f2ce4c9002c27f70419ae66241e4`（`2m 50s`，L0 + M4b 活跃簇/缓存/软影全绿） |
-| 最后通过的全量 Fabric CI | Run [`52764911125`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52764911125) · SHA `99b024859cd89d732a60068bc3d3777fe82123f2`（L0 + L2 全部全绿） |
+| 最后通过的全量 Fabric CI | Run [`52906320201`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52906320201) · SHA `5b7b53db300873f5460a4cda28ac32b6a02a1bd5`（原生与 Java 测试、Fabric 打包、JAR/DLL 校验通过） |
 | 可回退基线 | `99b024859cd89d732a60068bc3d3777fe82123f2`（M4b 活跃簇裁剪、可见性缓存、RT 软影与降噪通过） / `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
-| 最后更新日期 | `2026-12-30` |
+| 最后更新日期 | `2026-12-31` |
 
 ## 进度清单
 
@@ -70,9 +70,13 @@
   - **L1 RenderLab 无标签 60 帧验收**：活跃簇裁剪 0/921,600 差异（MAE `0.000000`），4 灯超额缓存命中率 **`99.97%`**，单墙暗室全程 `0.0000` 漏光，拆/补墙首有效帧响应通过。
   - **L2 实机验收（1080p RD=12 Native 关 FG）**：`d01` 日月软影、`d03` 海晶灯零自遮挡软影、`d03b` 暗室 0 漏光（`lit=0 / 1,619,071`）、`d05b` 花窗与 `d05c` 双层树冠软影全绿；`forest` 实测 **`201.7 FPS`**（GPU `4.426 ms`），`nether` 满载实测 **`210.5 FPS`**（GPU **`4.110 ms`**，低于 M4a 硬影基线 `4.160 ms`）。详见 [M4b 实验记录](experiments/20261230-M4b-soft-shadows-and-cache.md)。
 
+### M4 实机回归
+
+见[实验记录](experiments/20261231-M4-lighting-regression.md)。五个手部机位漏灯像素归零，三灯漏算归零，史莱姆透明、末地烛基座和草地纹理通过实机对照。静止半影帧间变化明显减少，固定颗粒仍可见。铁栏杆斜视和整包性能对照待收尾。
+
 ## 当前阻塞 / 未验证项（BLOCKED）
 
-- M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照；RR 和 XeSS 未验证。
+- M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照。PT 的 RR 已在隔离实例出图，Hybrid 缺少 RR 引导图，XeSS 未验证。
 - `voxy_mc_26_4`: Voxy 尚无 MC 26.4.1 发布版本，M7 前复查。
 
 ## 下一步 · M5（采光与间接光 DDGI）

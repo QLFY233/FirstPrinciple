@@ -1,0 +1,91 @@
+#pragma once
+
+#include <glm/glm.hpp>
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace hybrid_core {
+
+// Mirror common/ddgi_grid.glsl. Local grid indices map to persistent physical
+// slots. Each slot has two banks, so updating a subset never copies the atlas.
+class DdgiGrid {
+  public:
+    static constexpr int width = 24, height = 12, depth = 24;
+    static constexpr uint32_t count = width * height * depth;
+    static constexpr uint32_t budget = 2048;
+    static constexpr uint32_t probeBytes = 16 + 36 * 8 + 196 * 4;
+    struct Frame {
+        glm::vec4 origin[2]; // position of first probe relative to camera, spacing
+        glm::uvec2 lookup[2 * count]; // physical bank index, accumulated updates (0 invalid)
+        uint32_t work[budget]; // logical index for each compute workgroup
+    };
+    static_assert(sizeof(Frame) == 32 + count * 16 + budget * 4);
+
+    DdgiGrid() : slots(2 * count), candidates(count) {}
+
+    void schedule(glm::dvec3 camera, bool reset, Frame &out) {
+        ++tick;
+        if (reset) std::fill(slots.begin(), slots.end(), Slot{});
+        for (int level = 0; level < 2; ++level) {
+            const int spacing = level == 0 ? 1 : 4;
+            const glm::ivec3 first = glm::ivec3(glm::floor(camera / double(spacing))) -
+                                     glm::ivec3(width / 2, height / 2, depth / 2);
+            const glm::dvec3 start = glm::dvec3(first) * double(spacing) + 0.5 - camera;
+            out.origin[level] = glm::vec4(glm::vec3(start), float(spacing));
+            uint32_t i = 0;
+            for (int z = 0; z < depth; ++z) {
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x, ++i) {
+                        const glm::ivec3 cell = first + glm::ivec3(x, y, z);
+                        const uint32_t id = level * count + wrap(cell.x, width) +
+                            width * (wrap(cell.y, height) + height * wrap(cell.z, depth));
+                        auto &slot = slots[id];
+                        if (slot.cell != cell) slot = Slot{cell};
+                        const uint32_t logical = level * count + i;
+                        out.lookup[logical] = glm::uvec2(id * 2 + (slot.samples & 1u), slot.samples);
+                        const int dx = 2 * x + 1 - width, dy = 2 * y + 1 - height, dz = 2 * z + 1 - depth;
+                        candidates[i] = Candidate{slot.last, dx * dx + dy * dy + dz * dz, logical};
+                    }
+                }
+            }
+            // Fill new cells from the camera out, then rotate through the oldest.
+            constexpr uint32_t nearBudget = budget * 3 / 4;
+            const uint32_t updates = level == 0 ? nearBudget : budget - nearBudget;
+            std::nth_element(candidates.begin(), candidates.begin() + updates, candidates.end(),
+                             [](const Candidate &a, const Candidate &b) {
+                if (a.last != b.last) return a.last < b.last;
+                if (a.distance != b.distance) return a.distance < b.distance;
+                return a.logical < b.logical;
+            });
+            for (uint32_t j = 0; j < updates; ++j) {
+                const uint32_t logical = candidates[j].logical;
+                out.work[level * nearBudget + j] = logical;
+                auto &entry = out.lookup[logical];
+                auto &slot = slots[entry.x / 2];
+                slot.last = tick;
+                entry.x ^= 1u;
+                entry.y = ++slot.samples;
+            }
+        }
+    }
+
+  private:
+    static int wrap(int v, int n) { return (v % n + n) % n; }
+    struct Slot {
+        glm::ivec3 cell{0};
+        uint32_t samples = 0;
+        uint64_t last = 0;
+    };
+    struct Candidate {
+        uint64_t last;
+        int distance;
+        uint32_t logical;
+    };
+    uint64_t tick = 0;
+    std::vector<Slot> slots;
+    std::vector<Candidate> candidates;
+};
+
+} // namespace hybrid_core

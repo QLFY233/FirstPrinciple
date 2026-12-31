@@ -174,6 +174,10 @@ bool generateM4aLocalLightFixture(const std::string &outDir,
                                   uint32_t numFrames,
                                   std::string &errorOut);
 
+// Sixteen equal phases isolating diffuse bounce, window transmission, sky, single-wall
+// isolation, light changes and camera translation. The default sequence has 256 frames.
+bool generateM5DdgiFixture(const std::string &outDir, uint32_t numFrames, std::string &errorOut);
+
 nlohmann::json toJson(const RlValidationReport &report);
 
 } // namespace hybrid_core

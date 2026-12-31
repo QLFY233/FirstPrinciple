@@ -6,7 +6,7 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform accelerationStructureEXT uTopLevelAS;
+#include "world/hybrid/common/replay_lighting_inputs.glsl"
 layout(set = 0, binding = 1) uniform sampler2D uDepthTex;
 layout(set = 0, binding = 2) uniform sampler2D uAlbedoTex;
 layout(set = 0, binding = 3) uniform sampler2D uNormalRoughnessTex;
@@ -24,44 +24,9 @@ layout(std430, set = 0, binding = 9) buffer RayStatsBuffer {
     uint litRays;
 } uRayStats;
 
-layout(std140, set = 0, binding = 10) uniform LightingUniforms {
-    mat4 invViewProj;         // inverse(cameraProjMat * cameraViewMat) -> camera-relative space
-    vec4 sunDirAndIrradiance; // xyz = unit vector toward sun, w = sunIrradiance
-    vec4 params0;             // x = shadowBias, y = ambientScale, z = exposure, w = reserved
-    vec4 fogColorAndRain;     // rgb = fog/horizon color, a = rainGradient [0..1]
-    uvec4 flags;              // x = width, y = height, z = traceSunRays (1 = enabled, 0 = off), w = debugView
-    ivec4 cameraCellOrigin;   // xyz = splitCameraHalfCell origin, w = sceneVersion
-    vec4 cameraCellFrac;      // xyz = splitCameraHalfCell frac, w = softShadowSunHalfAngleRad (0.0 = hard ref)
-} ubo;
-
-layout(std430, set = 0, binding = 11) readonly buffer HybridLightList {
-    HybridLocalLight uLocalLights[];
+layout(std430, set = 0, binding = 19) readonly buffer DdgiLighting {
+    vec4 indirect[];
 };
-
-layout(std430, set = 0, binding = 12) readonly buffer HybridClusterGrid {
-    HybridCluster uClusters[];
-};
-
-layout(std140, set = 0, binding = 13) uniform HybridClusterUBOBlock {
-    mat4 invUnjitteredProj;
-    mat4 rasterView;
-    uint gridX;
-    uint gridY;
-    uint gridZ;
-    uint activeLightCount;
-    float zNear;
-    float zFar;
-    float logDepthScale;
-    float logDepthBias;
-    uint screenWidth;
-    uint screenHeight;
-    uint maxLocalRaysPerPx;
-    uint sceneVersion;
-    uint flags;
-    uint frameIndex;
-    uint visCacheMask;
-    uint visCacheMaxAge;
-} uCluster;
 
 layout(std430, set = 0, binding = 14) buffer HybridLocalLightStatsBlock {
     HybridLocalLightStats uLocalStats;
@@ -433,7 +398,8 @@ void main() {
             const float kInvPi = 0.31830988618;
             float rainAtten = 1.0 - 0.65 * clamp(ubo.fogColorAndRain.a, 0.0, 1.0);
             vec3 directSun = (albedo * kInvPi) * (ubo.sunDirAndIrradiance.w * rainAtten * ndotl * sunVisibility);
-            vec3 ambientFill = albedo * ubo.params0.y;
+            vec3 ambientFill = ubo.params0.w > 0.0 ? indirect[uint(px.y) * width + uint(px.x)].rgb
+                                                 : albedo * ubo.params0.y;
             vec3 emissiveTerm = albedo * emission;
             vec3 hdr = (directSun + localDirect + ambientFill + emissiveTerm) * ubo.params0.z;
             vec3 tonemapped = hdr / (1.0 + hdr);

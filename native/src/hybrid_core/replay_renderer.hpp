@@ -24,6 +24,9 @@ struct ReplayFrameSummary {
     double gbufferMs = 0.0;
     double clusterMarkMs = 0.0;
     double lightClusterMs = 0.0;
+    double ddgiUpdateMs = 0.0;
+    double ddgiResolveMs = 0.0;
+    bool ddgiReset = false;
     double sunRayQueryMs = 0.0;
     double readbackMs = 0.0;
     double totalGpuMs = 0.0;
@@ -43,6 +46,7 @@ struct ReplayConfig {
     uint32_t widthOverride = 0;       // 0 -> use scene frame width
     uint32_t heightOverride = 0;      // 0 -> use scene frame height
     bool requireHybridCapabilities = true;
+    bool ddgi = false;
     HybridSceneParams params{};
 };
 
@@ -76,6 +80,9 @@ struct ReplayResult {
     std::string sunShadowCompSha256;
     std::string clusterMarkCompSha256;
     std::string lightClusterCompSha256;
+    bool ddgi = false;
+    std::string ddgiUpdateSha256;
+    std::string ddgiResolveSha256;
 
     std::vector<uint32_t> dumpedFrames;
     std::vector<ReplayFrameSummary> frameSummaries;

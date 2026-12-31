@@ -1,5 +1,6 @@
 #include "hybrid_core/replay_renderer.hpp"
 
+#include "hybrid_core/ddgi_grid.hpp"
 #include "hybrid_core/frame_contract.hpp"
 #include "hybrid_core/image_io.hpp"
 #include "hybrid_core/metrics.hpp"
@@ -26,6 +27,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -346,6 +348,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     ReplayResult result{};
     result.sceneDir = config.sceneDir;
     result.effectiveParams = config.params;
+    result.ddgi = config.ddgi;
     result.requestedRenderer = "hybrid";
     result.activeRenderer = "none";
 
@@ -466,8 +469,12 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     // Step 3: Load M1c + M4a + M4b SPIR-V shaders.
     const fs::path shaderDir(config.shaderDir);
     std::vector<uint32_t> gbufVertSpv, gbufFragSpv, shadowCompSpv, clusterMarkCompSpv, clusterCompSpv;
+    std::vector<uint32_t> updateSpv, resolveSpv;
     std::string spvErr;
-    if (!loadSpirvFile(shaderDir / "m1c_gbuffer_vert.spv", gbufVertSpv, result.gbufferVertSha256, spvErr) ||
+    if ((config.ddgi &&
+         (!loadSpirvFile(shaderDir / "replay_ddgi_update_comp.spv", updateSpv, result.ddgiUpdateSha256, spvErr) ||
+          !loadSpirvFile(shaderDir / "replay_ddgi_resolve_comp.spv", resolveSpv, result.ddgiResolveSha256, spvErr))) ||
+        !loadSpirvFile(shaderDir / "m1c_gbuffer_vert.spv", gbufVertSpv, result.gbufferVertSha256, spvErr) ||
         !loadSpirvFile(shaderDir / "m1c_gbuffer_frag.spv", gbufFragSpv, result.gbufferFragSha256, spvErr) ||
         !loadSpirvFile(shaderDir / "m1c_sun_shadow_comp.spv", shadowCompSpv, result.sunShadowCompSha256, spvErr) ||
         !loadSpirvFile(shaderDir / "hybrid_cluster_mark_comp.spv", clusterMarkCompSpv, result.clusterMarkCompSha256, spvErr) ||
@@ -522,6 +529,9 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
 
     GpuBuffer uboBuf{}, rayStatsBuf{};
     GpuBuffer localLightsBuf{}, clusterGridBuf{}, clusterUboBuf{}, localLightStatsBuf{};
+    GpuBuffer sectionAddresses{}, gridFrame{}, atlas{}, indirect{}, stagingIndirect{};
+    auto grid = config.ddgi ? std::make_unique<DdgiGrid>() : nullptr;
+    auto gridUpload = config.ddgi ? std::make_unique<DdgiGrid::Frame>() : nullptr;
     GpuBuffer tileActiveSliceMaskBuf{}, visCacheBuf{};
     GpuBuffer blasScratchBuf{}, instanceBuf{}, tlasBuf{}, tlasScratchBuf{};
     GpuBuffer stagingFinal{}, stagingAlbedo{}, stagingNormal{}, stagingSunVis{}, stagingDepthPrev{}, stagingDepthF32{}, stagingMatId{};
@@ -561,6 +571,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     VkPipeline clusterPipeline = VK_NULL_HANDLE;
     VkPipelineLayout compPipeLayout = VK_NULL_HANDLE;
     VkPipeline compPipeline = VK_NULL_HANDLE;
+    VkShaderModule updateModule = VK_NULL_HANDLE, resolveModule = VK_NULL_HANDLE;
+    VkPipeline updatePipeline = VK_NULL_HANDLE, resolvePipeline = VK_NULL_HANDLE;
     VkCommandPool commandPool = VK_NULL_HANDLE;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
     VkQueryPool queryPool = VK_NULL_HANDLE;
@@ -592,6 +604,10 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
         if (queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, queryPool, nullptr);
         if (commandPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, commandPool, nullptr);
+        if (updatePipeline) vkDestroyPipeline(device, updatePipeline, nullptr);
+        if (resolvePipeline) vkDestroyPipeline(device, resolvePipeline, nullptr);
+        if (updateModule) vkDestroyShaderModule(device, updateModule, nullptr);
+        if (resolveModule) vkDestroyShaderModule(device, resolveModule, nullptr);
         if (compPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, compPipeline, nullptr);
         if (compPipeLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, compPipeLayout, nullptr);
         if (clusterPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, clusterPipeline, nullptr);
@@ -646,6 +662,11 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         destroyGpuBuffer(allocator, instanceBuf);
         destroyGpuBuffer(allocator, blasScratchBuf);
         destroyGpuBuffer(allocator, visCacheBuf);
+        destroyGpuBuffer(allocator, sectionAddresses);
+        destroyGpuBuffer(allocator, gridFrame);
+        destroyGpuBuffer(allocator, atlas);
+        destroyGpuBuffer(allocator, indirect);
+        destroyGpuBuffer(allocator, stagingIndirect);
         destroyGpuBuffer(allocator, tileActiveSliceMaskBuf);
         destroyGpuBuffer(allocator, localLightStatsBuf);
         destroyGpuBuffer(allocator, clusterUboBuf);
@@ -801,7 +822,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     VkQueryPoolCreateInfo qpInfo{};
     qpInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     qpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qpInfo.queryCount = 8;
+    qpInfo.queryCount = config.ddgi ? 10 : 8;
     if (vkCreateQueryPool(device, &qpInfo, nullptr, &queryPool) != VK_SUCCESS) {
         return fail(ExitCode::DeviceOrInternalError, "vkCreateQueryPool failed.");
     }
@@ -910,7 +931,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             cmdImageBarrier(commandBuffer, *u.dstImg,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         }
         if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) {
@@ -977,6 +998,26 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         !createGpuBuffer(allocator, tileMaskBufBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, false, tileActiveSliceMaskBuf) ||
         !createGpuBuffer(allocator, visCacheBufBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, false, visCacheBuf)) {
         return fail(ExitCode::DeviceOrInternalError, "Failed to create staging/uniform/stats/local-light/cache buffers.");
+    }
+
+    if (config.ddgi) {
+        const auto maxSections = scene.initialSections.size() +
+            std::count_if(scene.events.begin(), scene.events.end(), [](const auto &e) { return e.op == "section.patch"; });
+        const VkDeviceSize atlasBytes = 4ull * DdgiGrid::count * DdgiGrid::probeBytes;
+        const VkDeviceSize tableBytes = std::max<size_t>(1, maxSections) * 2 * sizeof(VkDeviceAddress);
+        const VkDeviceSize indirectBytes = pixelCount * sizeof(glm::vec4);
+        if (std::max({atlasBytes, tableBytes, indirectBytes}) > props2.properties.limits.maxStorageBufferRange ||
+            props2.properties.limits.maxPerStageDescriptorSamplers < kMaxSceneTextures + 4) {
+            return fail(ExitCode::BlockedCapability, "Insufficient storage buffer range or samplers for DDGI.");
+        }
+        if (!createGpuBuffer(allocator, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false, sectionAddresses) ||
+            !createGpuBuffer(allocator, sizeof(DdgiGrid::Frame), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false, gridFrame) ||
+            !createGpuBuffer(allocator, atlasBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, false, atlas) ||
+            !createGpuBuffer(allocator, indirectBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                             false, false, indirect) ||
+            !createGpuBuffer(allocator, indirectBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, stagingIndirect)) {
+            return fail(ExitCode::DeviceOrInternalError, "Failed to allocate DDGI resources.");
+        }
     }
 
     // Zero-initialize device-local visibility cache (1 MiB) and tile active-slice mask once at replay start.
@@ -1102,8 +1143,9 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         !makeShaderMod(gbufFragSpv, gbufFragMod) ||
         !makeShaderMod(shadowCompSpv, shadowCompMod) ||
         !makeShaderMod(clusterMarkCompSpv, clusterMarkCompMod) ||
-        !makeShaderMod(clusterCompSpv, clusterCompMod)) {
-        return fail(ExitCode::ShaderOrInterfaceMismatch, "vkCreateShaderModule failed for M1c/M4a/M4b shaders.");
+        !makeShaderMod(clusterCompSpv, clusterCompMod) ||
+        (config.ddgi && (!makeShaderMod(updateSpv, updateModule) || !makeShaderMod(resolveSpv, resolveModule)))) {
+        return fail(ExitCode::ShaderOrInterfaceMismatch, "vkCreateShaderModule failed for replay shaders.");
     }
 
     {
@@ -1112,6 +1154,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         gbufBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         gbufBinding.descriptorCount = kMaxSceneTextures;
         gbufBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (config.ddgi) gbufBinding.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
 
         VkDescriptorSetLayoutCreateInfo gbufDsl{};
         gbufDsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -1158,7 +1201,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     }
 
     {
-        VkDescriptorSetLayoutBinding compBindings[16]{};
+        VkDescriptorSetLayoutBinding compBindings[20]{};
         compBindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         compBindings[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         compBindings[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -1175,10 +1218,13 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         compBindings[13] = {13, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         compBindings[14] = {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         compBindings[15] = {15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (uint32_t i = 16; i < 20; ++i) {
+            compBindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
 
         VkDescriptorSetLayoutCreateInfo compDsl{};
         compDsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        compDsl.bindingCount = 16;
+        compDsl.bindingCount = 20;
         compDsl.pBindings = compBindings;
         if (vkCreateDescriptorSetLayout(device, &compDsl, nullptr, &compDescLayout) != VK_SUCCESS) {
             return fail(ExitCode::DeviceOrInternalError, "vkCreateDescriptorSetLayout failed for compute.");
@@ -1190,7 +1236,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxSceneTextures + 6u},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 15},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
         };
         VkDescriptorPoolCreateInfo dpInfo{};
@@ -1315,6 +1361,17 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         writes[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compDescSet, 15, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &visCacheInfo, nullptr};
 
         vkUpdateDescriptorSets(device, 15, writes, 0, nullptr);
+
+        // Binding 19 also exists in the baseline lighting pipeline. Keep the
+        // descriptors valid when DDGI is off without allocating a probe atlas.
+        const GpuBuffer *buffers[] = {&sectionAddresses, &gridFrame, &atlas, &indirect};
+        for (uint32_t i = 0; i < 4; ++i) {
+            const auto &buf = config.ddgi ? *buffers[i] : localLightsBuf;
+            VkDescriptorBufferInfo info{buf.buffer, 0, buf.size};
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compDescSet, 16u + i,
+                                       0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &info, nullptr};
+            vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+        }
     }
 
     // Create Graphics Pipeline.
@@ -1470,8 +1527,9 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
 
         VkPipelineLayoutCreateInfo compPlInfo{};
         compPlInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-        compPlInfo.setLayoutCount = 1;
-        compPlInfo.pSetLayouts = &compDescLayout;
+        VkDescriptorSetLayout layouts[] = {compDescLayout, gbufDescLayout};
+        compPlInfo.setLayoutCount = config.ddgi ? 2 : 1;
+        compPlInfo.pSetLayouts = layouts;
         if (vkCreatePipelineLayout(device, &compPlInfo, nullptr, &compPipeLayout) != VK_SUCCESS) {
             return fail(ExitCode::DeviceOrInternalError, "vkCreatePipelineLayout failed for M1c compute.");
         }
@@ -1485,6 +1543,14 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         compPipeInfo.layout = compPipeLayout;
         if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &compPipeline) != VK_SUCCESS) {
             return fail(ExitCode::ShaderOrInterfaceMismatch, "vkCreateComputePipelines failed for m1c_sun_shadow.");
+        }
+        if (config.ddgi) {
+            compPipeInfo.stage.module = updateModule;
+            if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &updatePipeline) != VK_SUCCESS)
+                return fail(ExitCode::ShaderOrInterfaceMismatch, "Failed to create DDGI update pipeline.");
+            compPipeInfo.stage.module = resolveModule;
+            if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &resolvePipeline) != VK_SUCCESS)
+                return fail(ExitCode::ShaderOrInterfaceMismatch, "Failed to create DDGI resolve pipeline.");
         }
     }
 
@@ -1802,6 +1868,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     const uint32_t totalFrames = fEnd - fStart + 1u;
     result.frameSummaries.reserve(totalFrames);
     result.timings.reserve(totalFrames);
+    ReplayLightingUniforms previousLighting{};
+    uint32_t previousSky = 0;
 
     for (uint32_t f = fStart; f <= fEnd; ++f) {
         const auto frIt = frameMap.find(f);
@@ -1814,6 +1882,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
 
         // Apply all events.jsonl entries for frame f in seq order BEFORE rendering.
         bool sectionTopologyChanged = false;
+        bool resetProbes = f == fStart || (frameRec.flags & rlscene_v1::kFrameFlagHistoryReset) != 0;
+        const size_t eventsBefore = eventCursor;
         while (eventCursor < scene.events.size() && scene.events[eventCursor].frame == f) {
             const auto &ev = scene.events[eventCursor++];
             if (ev.op == "section.remove" || ev.op == "section.patch") {
@@ -1983,7 +2053,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         ubo.params0 = glm::vec4(config.params.sunBias,
                                 config.params.ambientScale,
                                 effectiveExposure,
-                                0.0f);
+                                config.ddgi ? 1.0f : 0.0f);
         ubo.fogColorAndRain = glm::vec4(frameRec.fogColor[0],
                                         frameRec.fogColor[1],
                                         frameRec.fogColor[2],
@@ -2068,6 +2138,26 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             nextSelectedLightIds.insert(c.id);
             gpuLights.push_back(c.gpu);
         }
+        if (config.ddgi) {
+            // v1 has section/light events but no per-ray dependency lists.
+            // Conservatively invalidate the entire grid before exposing stale energy.
+            resetProbes |= eventCursor != eventsBefore || nextSelectedLightIds != prevFrameSelectedLightIds ||
+                           previousLighting.sunDirAndIrradiance != ubo.sunDirAndIrradiance ||
+                           previousLighting.fogColorAndRain != ubo.fogColorAndRain ||
+                           previousLighting.flags[2] != ubo.flags[2] || previousSky != frameRec.skyType;
+            previousLighting = ubo;
+            previousSky = frameRec.skyType;
+            grid->schedule(glm::dvec3(frameRec.cameraPos[0], frameRec.cameraPos[1], frameRec.cameraPos[2]),
+                           resetProbes, *gridUpload);
+            std::memcpy(gridFrame.allocInfo.pMappedData, gridUpload.get(), sizeof(DdgiGrid::Frame));
+            vmaFlushAllocation(allocator, gridFrame.allocation, 0, gridFrame.size);
+            auto *addresses = static_cast<VkDeviceAddress *>(sectionAddresses.allocInfo.pMappedData);
+            for (const auto *sec : activeNonEmpty) {
+                *addresses++ = sec->vertexBufAddr;
+                *addresses++ = sec->indexBufAddr;
+            }
+            vmaFlushAllocation(allocator, sectionAddresses.allocation, 0, sectionAddresses.size);
+        }
         prevFrameSelectedLightIds = std::move(nextSelectedLightIds);
 
         const uint32_t activeLocalCount = static_cast<uint32_t>(gpuLights.size());
@@ -2108,7 +2198,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             return fail(ExitCode::DeviceOrInternalError, "vkBeginCommandBuffer failed.");
         }
 
-        vkCmdResetQueryPool(commandBuffer, queryPool, 0, 8);
+        vkCmdResetQueryPool(commandBuffer, queryPool, 0, qpInfo.queryCount);
         vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
 
         // Pass 1: Build any newly created/patched section BLASes + camera-relative TLAS.
@@ -2318,6 +2408,27 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
 
         vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 4);
 
+        if (config.ddgi) {
+            VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            auto synchronize = [&] {
+                vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &ready, 0, nullptr, 0, nullptr);
+            };
+            synchronize();
+            VkDescriptorSet sets[] = {compDescSet, gbufDescSet};
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compPipeLayout, 0, 2, sets, 0, nullptr);
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, updatePipeline);
+            vkCmdDispatch(commandBuffer, DdgiGrid::budget, 1, 1);
+            synchronize();
+            vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 8);
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, resolvePipeline);
+            vkCmdDispatch(commandBuffer, (renderW + 7) / 8, (renderH + 7) / 8, 1);
+            synchronize();
+            vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 9);
+        }
+
         // Pass 3c: Compute Lighting + Hardware rayQueryEXT Sun & Local-Light Shadows + Visibility Cache.
         {
             VkBufferMemoryBarrier visCacheBarrier{};
@@ -2376,6 +2487,15 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             copyImgToStaging(albedoImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stagingAlbedo);
             copyImgToStaging(depthImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stagingDepthF32);
             copyImgToStaging(matIdImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stagingMatId);
+            if (config.ddgi) {
+                VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 1, &barrier, 0, nullptr, 0, nullptr);
+                VkBufferCopy copy{0, 0, indirect.size};
+                vkCmdCopyBuffer(commandBuffer, indirect.buffer, stagingIndirect.buffer, 1, &copy);
+            }
         }
 
         VkMemoryBarrier hostBarrier{};
@@ -2414,8 +2534,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         const auto cpuEnd = std::chrono::steady_clock::now();
         const double cpuMs = std::chrono::duration<double, std::milli>(cpuEnd - cpuStart).count();
 
-        uint64_t ts[8] = {};
-        if (vkGetQueryPoolResults(device, queryPool, 0, 8, sizeof(ts), ts, sizeof(uint64_t),
+        uint64_t ts[10] = {};
+        if (vkGetQueryPoolResults(device, queryPool, 0, qpInfo.queryCount, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
             return fail(ExitCode::DeviceOrInternalError, "vkGetQueryPoolResults failed.");
         }
@@ -2436,11 +2556,14 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         };
 
         double asMs = 0.0, gbufMs = 0.0, clusterMarkMs = 0.0, clusterMs = 0.0, rqMs = 0.0, copyMs = 0.0, totalMs = 0.0;
+        double updateMs = 0.0, resolveMs = 0.0;
         if (!recPass("as_build", ts[0], ts[1], asMs) ||
             !recPass("gbuffer_raster", ts[1], ts[2], gbufMs) ||
             !recPass("cluster_mark", ts[2], ts[3], clusterMarkMs) ||
             !recPass("light_cluster", ts[3], ts[4], clusterMs) ||
-            !recPass("sun_shadow_ray_query", ts[4], ts[5], rqMs) ||
+            (config.ddgi && (!recPass("ddgi_update", ts[4], ts[8], updateMs) ||
+                             !recPass("ddgi_resolve", ts[8], ts[9], resolveMs))) ||
+            !recPass("sun_shadow_ray_query", ts[config.ddgi ? 9 : 4], ts[5], rqMs) ||
             !recPass("readback_copy", ts[5], ts[6], copyMs) ||
             !recPass("frame_total", ts[0], ts[7], totalMs)) {
             return fail(ExitCode::DeviceOrInternalError, "Invalid GPU timestamp data at frame " + std::to_string(f));
@@ -2468,6 +2591,9 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         summary.gbufferMs = gbufMs;
         summary.clusterMarkMs = clusterMarkMs;
         summary.lightClusterMs = clusterMs;
+        summary.ddgiUpdateMs = updateMs;
+        summary.ddgiResolveMs = resolveMs;
+        summary.ddgiReset = config.ddgi && resetProbes;
         summary.sunRayQueryMs = rqMs;
         summary.readbackMs = copyMs;
         summary.totalGpuMs = totalMs;
@@ -2536,6 +2662,26 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             };
 
             std::string writeErr;
+            if (config.ddgi) {
+                std::vector<glm::vec4> linear(static_cast<size_t>(pixelCount));
+                readBuf(stagingIndirect, linear.data(), indirect.size);
+                std::vector<uint8_t> gi(static_cast<size_t>(rgbaBytes), 255);
+                std::vector<uint8_t> debug(gi.size(), 255);
+                auto unorm = [](float f) { return static_cast<uint8_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+                for (size_t i = 0; i < linear.size(); ++i) {
+                    const auto &v = linear[i];
+                    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) || !std::isfinite(v.w))
+                        return fail(ExitCode::DeviceOrInternalError, "Non-finite DDGI output at frame " + std::to_string(f));
+                    for (int c = 0; c < 3; ++c) gi[i * 4 + c] = unorm(v[c]);
+                    debug[i * 4] = (v.w == 0.0f && depthFloat32[i] > 0.0f) ? 255 : 0;
+                    debug[i * 4 + 1] = unorm(v.w);
+                    debug[i * 4 + 2] = unorm(-v.w);
+                }
+                if (!writePngRgba8((frameDir / "indirect.png").string(), renderW, renderH, gi.data(), writeErr) ||
+                    !writePngRgba8((frameDir / "probes.png").string(), renderW, renderH, debug.data(), writeErr) ||
+                    !writeBinaryFile(frameDir / "indirect.bin", linear.data(), indirect.size, writeErr))
+                    return fail(ExitCode::DeviceOrInternalError, "Failed to write DDGI dump: " + writeErr);
+            }
             if (!writePngRgba8((frameDir / "final.png").string(), renderW, renderH, finalRgba8.data(), writeErr) ||
                 !writePngRgba8((frameDir / "sun-visibility.png").string(), renderW, renderH, sunVisRgba8.data(), writeErr) ||
                 !writePngRgba8((frameDir / "albedo.png").string(), renderW, renderH, albedoRgba8.data(), writeErr) ||
@@ -2558,7 +2704,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     // Step 13: Copy last dumped frame files directly to `<out>/` root so `renderlab compare` works out of the box.
     if (result.hasLastDumpedFrame) {
         const fs::path lastDir = outPath / formatFrameDirName(result.lastDumpedFrame);
-        static constexpr const char *kRootFiles[] = {
+        std::vector<const char *> rootFiles = {
             "final.png",
             "sun-visibility.png",
             "albedo.png",
@@ -2567,7 +2713,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             "depth.bin",
             "material-id.bin",
         };
-        for (const char *name : kRootFiles) {
+        if (config.ddgi) rootFiles.insert(rootFiles.end(), {"indirect.png", "probes.png", "indirect.bin"});
+        for (const char *name : rootFiles) {
             fs::copy_file(lastDir / name, outPath / name, fs::copy_options::overwrite_existing, fsEc);
             if (fsEc) {
                 return fail(ExitCode::DeviceOrInternalError,
@@ -2588,7 +2735,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             << "active_local_lights,local_rays_dispatched,local_rays_lit,local_rays_occluded,"
             << "cluster_overflows,max_cluster_count,skipped_no_evidence,"
             << "vis_cache_hits,vis_cache_misses,vis_cache_writes,active_cluster_count,"
-            << "asBuildMs,gbufferMs,clusterMarkMs,lightClusterMs,sunRayQueryMs,totalGpuMs\n";
+            << "asBuildMs,gbufferMs,clusterMarkMs,lightClusterMs,sunRayQueryMs,totalGpuMs,ddgiUpdateMs,ddgiResolveMs,ddgiReset\n";
         csv << std::fixed << std::setprecision(4);
         for (const auto &s : result.frameSummaries) {
             csv << s.frameIndex << ","
@@ -2613,13 +2760,15 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                 << s.clusterMarkMs << ","
                 << s.lightClusterMs << ","
                 << s.sunRayQueryMs << ","
-                << s.totalGpuMs << "\n";
+                << s.totalGpuMs << "," << s.ddgiUpdateMs << "," << s.ddgiResolveMs << "," << s.ddgiReset << "\n";
         }
         std::string writeErr;
+        auto effective = toJson(result.effectiveParams);
+        effective["ddgi"] = config.ddgi;
         if (!writeTextFile(outPath / "frames.csv", csv.str(), writeErr) ||
             !writeTextFile(outPath / "gpu-timings.json", toReplayTimingsJson(result).dump(2) + "\n", writeErr) ||
             !writeTextFile(outPath / "ray-counts.json", toReplayRayCountsJson(result).dump(2) + "\n", writeErr) ||
-            !writeTextFile(outPath / "effective-config.json", toJson(result.effectiveParams).dump(2) + "\n", writeErr)) {
+            !writeTextFile(outPath / "effective-config.json", effective.dump(2) + "\n", writeErr)) {
             return fail(ExitCode::DeviceOrInternalError, writeErr);
         }
     }
@@ -2642,6 +2791,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
 }
 
 nlohmann::json toReplayTimingsJson(const ReplayResult &result) {
+    std::vector<double> updateSeries, resolveSeries;
     nlohmann::json frames = nlohmann::json::array();
     std::vector<double> asSeries, gbufSeries, clusterMarkSeries, clusterSeries, rqSeries, copySeries, totalSeries, cpuSeries;
     for (const auto &f : result.timings) {
@@ -2656,6 +2806,8 @@ nlohmann::json toReplayTimingsJson(const ReplayResult &result) {
             else if (p.name == "gbuffer_raster") gbufSeries.push_back(p.durationMs);
             else if (p.name == "cluster_mark") clusterMarkSeries.push_back(p.durationMs);
             else if (p.name == "light_cluster") clusterSeries.push_back(p.durationMs);
+            else if (p.name == "ddgi_update") updateSeries.push_back(p.durationMs);
+            else if (p.name == "ddgi_resolve") resolveSeries.push_back(p.durationMs);
             else if (p.name == "sun_shadow_ray_query") rqSeries.push_back(p.durationMs);
             else if (p.name == "readback_copy") copySeries.push_back(p.durationMs);
         }
@@ -2683,6 +2835,8 @@ nlohmann::json toReplayTimingsJson(const ReplayResult &result) {
             {"gbufferRasterMs", summarizePassSeries(gbufSeries)},
             {"clusterMarkMs", summarizePassSeries(clusterMarkSeries)},
             {"lightClusterMs", summarizePassSeries(clusterSeries)},
+            {"ddgiUpdateMs", summarizePassSeries(updateSeries)},
+            {"ddgiResolveMs", summarizePassSeries(resolveSeries)},
             {"sunShadowRayQueryMs", summarizePassSeries(rqSeries)},
             {"readbackCopyMs", summarizePassSeries(copySeries)},
             {"gpuTotalMs", summarizePassSeries(totalSeries)},
@@ -2776,7 +2930,8 @@ nlohmann::json toReplayRayCountsJson(const ReplayResult &result) {
 nlohmann::json toReplayRunJson(const ReplayResult &result) {
     nlohmann::json j{
         {"schema", "renderlab.result/1"},
-        {"milestone", "M1c"},
+        {"milestone", result.ddgi ? "M5" : "M1c"},
+        {"ddgi", result.ddgi},
         {"status", result.status},
         {"exitCode", static_cast<int>(result.exitCode)},
         {"requestedRenderer", result.requestedRenderer},
@@ -2800,6 +2955,8 @@ nlohmann::json toReplayRunJson(const ReplayResult &result) {
             {"m1c_sun_shadow_comp_sha256", result.sunShadowCompSha256},
             {"hybrid_cluster_mark_comp_sha256", result.clusterMarkCompSha256},
             {"hybrid_light_cluster_comp_sha256", result.lightClusterCompSha256},
+            {"ddgi_update_sha256", result.ddgiUpdateSha256},
+            {"ddgi_resolve_sha256", result.ddgiResolveSha256},
         }},
         {"rayCounts", toReplayRayCountsJson(result)},
         {"outputs", {

@@ -1,4 +1,5 @@
 #include "hybrid_core/compare.hpp"
+#include "hybrid_core/ddgi_grid.hpp"
 #include "hybrid_core/frame_contract.hpp"
 #include "hybrid_core/image_io.hpp"
 #include "hybrid_core/local_light_contract.hpp"
@@ -1463,6 +1464,162 @@ void testM4bSoftShadowCacheFixture() {
     fs::remove_all(tmpDir, ec);
 }
 
+void testDdgiGrid() {
+    using Grid = hybrid_core::DdgiGrid;
+    Grid grid;
+    Grid::Frame frame{};
+    const glm::dvec3 camera(-0.25, -0.25, -0.25);
+    auto checkCold = [&]() {
+        std::vector<bool> queued(2 * Grid::count), occupied(2 * Grid::count);
+        uint32_t nearCount = 0;
+        for (const auto logical : frame.work) {
+            CHECK(logical < queued.size());
+            if (logical >= queued.size()) continue;
+            CHECK(!queued[logical]);
+            queued[logical] = true;
+            if (logical < Grid::count) ++nearCount;
+        }
+        CHECK(nearCount == 1536u && Grid::budget - nearCount == 512u);
+        for (uint32_t i = 0; i < queued.size(); ++i) {
+            const auto entry = frame.lookup[i];
+            CHECK(entry.y == (queued[i] ? 1u : 0u));
+            CHECK((entry.x & 1u) == entry.y);
+            const uint32_t slot = entry.x / 2u;
+            CHECK(slot / Grid::count == i / Grid::count);
+            if (slot >= occupied.size()) continue;
+            CHECK(!occupied[slot]);
+            occupied[slot] = true;
+        }
+    };
+    grid.schedule(camera, false, frame);
+    checkCold();
+    CHECK(frame.origin[0] == glm::vec4(-12.25f, -6.25f, -12.25f, 1.0f));
+    CHECK(frame.origin[1] == glm::vec4(-51.25f, -27.25f, -51.25f, 4.0f));
+    // Floor(-0.25 / spacing) = -1 on both grids. Its physical address must
+    // wrap to the final cell, and its first update must target bank one.
+    const uint32_t center = Grid::width / 2 + Grid::width * (Grid::height / 2 + Grid::height * (Grid::depth / 2));
+    for (uint32_t level = 0; level < 2; ++level) {
+        const auto entry = frame.lookup[level * Grid::count + center];
+        CHECK(entry.x == 2u * ((level + 1u) * Grid::count - 1u) + 1u && entry.y == 1u);
+    }
+
+    // Fourteen frames fill both levels. Every rewrite switches banks exactly
+    // once, and a probe outside the work list retains its completed data.
+    for (int f = 1; f <= 14; ++f) {
+        const auto previous = frame;
+        grid.schedule(camera, false, frame);
+        std::vector<bool> queued(2 * Grid::count);
+        for (const auto logical : frame.work) queued.at(logical) = true;
+        for (uint32_t i = 0; i < queued.size(); ++i) {
+            const auto old = previous.lookup[i];
+            const auto current = frame.lookup[i];
+            CHECK(current.x == (old.x ^ uint32_t(queued[i])));
+            CHECK(current.y == old.y + uint32_t(queued[i]));
+            if (f == 14) CHECK(current.y > 0u);
+        }
+    }
+
+    // Cross zero on X. Overlapping cells retain their identity at a new logical
+    // index. The entering column shares storage with the outgoing column only.
+    const auto previous = frame;
+    const auto shifted = camera + glm::dvec3(0.5, 0.0, 0.0);
+    grid.schedule(shifted, false, frame);
+    for (uint32_t i = 0; i < 2 * Grid::count; ++i) {
+        const auto entry = frame.lookup[i];
+        if (i % Grid::width == Grid::width - 1) {
+            CHECK(entry.x / 2u == previous.lookup[i + 1 - Grid::width].x / 2u);
+            CHECK(entry.y == 1u);
+        } else {
+            const auto old = previous.lookup[i + 1];
+            CHECK(entry.x / 2u == old.x / 2u);
+            CHECK(entry.y == old.y || entry.y == old.y + 1u);
+        }
+    }
+    grid.schedule(shifted, true, frame);
+    checkCold();
+    grid.schedule(shifted, false, frame);
+    // A full mid-grid width aliases every physical slot, but no world cell.
+    grid.schedule(shifted + glm::dvec3(4 * Grid::width, 0, 0), false, frame);
+    checkCold();
+}
+
+void testM5DdgiFixture() {
+    namespace fs = std::filesystem;
+    using namespace hybrid_core::rlscene_v1;
+    const auto tmp = fs::temp_directory_path() / "radiante_m5_fixture_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    std::string err;
+    CHECK(!hybrid_core::generateM5DdgiFixture(tmp.string(), 15u, err));
+    CHECK(!hybrid_core::generateM5DdgiFixture(tmp.string(), 100001u, err));
+    CHECK_MSG(hybrid_core::generateM5DdgiFixture(tmp.string(), 256u, err), err);
+    hybrid_core::RlScene scene{};
+    CHECK_MSG(hybrid_core::loadRlScene(tmp.string(), scene, err), err);
+    CHECK(scene.initialLights.empty());
+    CHECK(scene.initialSections.size() == 2u);
+    CHECK(scene.frames.size() == 256u);
+    CHECK(scene.events.size() == 27u);
+    if (scene.initialSections.size() != 2u || scene.frames.size() != 256u || scene.events.size() != 27u) return;
+
+    auto checkMesh = [](const auto &mesh) {
+        auto vec = [](const float *p) { return glm::vec3(p[0], p[1], p[2]); };
+        for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+            const auto &a = mesh.vertices[mesh.indices[i]];
+            const auto &b = mesh.vertices[mesh.indices[i + 1]];
+            const auto &c = mesh.vertices[mesh.indices[i + 2]];
+            const auto face = glm::cross(vec(b.pos) - vec(a.pos), vec(c.pos) - vec(a.pos));
+            CHECK(glm::dot(face, vec(a.normal)) > 0.0f);
+            CHECK(a.materialId == 1u && a.emission == 0.0f);
+            CHECK((a.packedFlags & kVertexFlagUseColorLayer) != 0u);
+        }
+    };
+    for (const auto &s : scene.initialSections) checkMesh(s);
+    for (const auto &ev : scene.events) {
+        if (ev.op == "section.patch") checkMesh(ev);
+    }
+    auto checkColorSwap = [](const auto &red, const auto &blue, bool glass) {
+        CHECK(red.vertices.size() == blue.vertices.size() && red.indices == blue.indices);
+        if (red.vertices.size() != blue.vertices.size()) return;
+        for (size_t i = 0; i < red.vertices.size(); ++i) {
+            auto a = red.vertices[i];
+            const auto &b = blue.vertices[i];
+            CHECK(((a.packedFlags & kVertexFlagAlphaTranslucent) != 0u) == glass);
+            CHECK((a.colorRgba8 & 255u) > (b.colorRgba8 & 255u));
+            CHECK(((a.colorRgba8 >> 16) & 255u) < ((b.colorRgba8 >> 16) & 255u));
+            a.colorRgba8 = b.colorRgba8;
+            CHECK(std::memcmp(&a, &b, sizeof(a)) == 0);
+        }
+    };
+    const auto &events = scene.events;
+    checkColorSwap(scene.initialSections[1], events[0], false);
+    checkColorSwap(events[2], events[3], true);
+    CHECK(events[4].op == "section.remove" && events[4].sectionId == events[3].sectionId);
+    CHECK(events[5].frame == 96u && events[5].hasSunEnabled && !events[5].sunEnabled);
+    CHECK(events[6].frame == 112u && events[6].op == "section.patch" && events[6].alphaMode == kAlphaModeOpaque);
+    CHECK(events[7].frame == 128u && events[7].light.kind == kLightKindBlockPoint);
+    CHECK(events[8].frame == 176u && events[8].lightId == events[7].light.id);
+    CHECK(events[9].frame == 192u && events[9].light.kind == kLightKindHeldMain);
+    for (size_t i = 10; i <= 25; ++i) {
+        CHECK(events[i].frame == 208u + i - 10u && events[i].light.id == events[9].light.id);
+        CHECK(events[i].light.position[0] > events[i - 1].light.position[0]);
+    }
+    CHECK(events.back().frame == 240u && events.back().op == "light.remove" && events.back().lightId == events[9].light.id);
+    for (const auto &f : scene.frames) {
+        CHECK(f.exposure == 1.0f && f.width == 1280u && f.height == 720u);
+        CHECK(((f.flags & kFrameFlagSunEnabled) != 0u) == (f.frameIndex < 96u));
+    }
+    CHECK(scene.frames[144].cameraPos[0] == scene.frames[143].cameraPos[0] + 7.0);
+    CHECK(scene.frames[160].cameraPos[0] == scene.frames[143].cameraPos[0]);
+    CHECK(scene.frames[239].cameraPos[0] == scene.frames[223].cameraPos[0] - 2.25);
+
+    // Shortest supported sequence still contains every change with no duplicate frame/seq.
+    CHECK_MSG(hybrid_core::generateM5DdgiFixture(tmp.string(), 16u, err), err);
+    hybrid_core::RlValidationReport report{};
+    CHECK_MSG(hybrid_core::validateRlScene(tmp.string(), report, err), err);
+    CHECK(report.frameCount == 16u && report.eventCount == 12u);
+    fs::remove_all(tmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1481,6 +1638,8 @@ int main() {
     testLocalLightContract();
     testRlSceneLocalLightsAndLabelInvariance();
     testM4bSoftShadowCacheFixture();
+    testDdgiGrid();
+    testM5DdgiFixture();
 
     if (gFailures != 0) {
         std::cerr << "hybrid_core_tests: " << gFailures << " failure(s)\n";

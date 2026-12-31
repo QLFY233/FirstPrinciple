@@ -2274,6 +2274,164 @@ bool generateM4aLocalLightFixture(const std::string &outDir,
     return true;
 }
 
+bool generateM5DdgiFixture(const std::string &outDir, uint32_t numFrames, std::string &errorOut) {
+    using namespace rlscene_v1;
+    using Json = nlohmann::json;
+    if (outDir.empty() || numFrames < 16u || numFrames > 100000u) {
+        errorOut = "M5 fixture requires an output directory and 16..100000 frames.";
+        return false;
+    }
+
+    const fs::path root(outDir);
+    const std::array<double, 3> origin{2048.0, 64.0, -2048.0};
+    auto phase = [numFrames](uint32_t i) { return i * numFrames / 16u; };
+    Json buffers = Json::array();
+    auto writeBuffer = [&](const std::string &id, const std::string &path, const char *kind,
+                           const char *format, uint32_t stride, const std::vector<uint8_t> &bytes) {
+        std::string hash;
+        if (!writeBytesAndHash(root / path, bytes, hash, errorOut)) return false;
+        buffers.push_back({{"id", id}, {"path", path}, {"kind", kind}, {"format", format},
+                           {"endian", "little"}, {"offset", 0u}, {"stride", stride},
+                           {"count", bytes.size() / stride}, {"byteLength", bytes.size()}, {"sha256", hash}});
+        return true;
+    };
+
+    // All surfaces use the same material ID. Only tint, actual geometry and optical
+    // flags distinguish them. The white floor stays fixed through every patch.
+    const uint32_t white = packColorRgba8(0.8f, 0.8f, 0.8f);
+    RlSectionData shell, red, blue, neutral, redPane, bluePane, shutter;
+    auto box = [&](RlSectionData &s, glm::vec3 lo, glm::vec3 hi, uint32_t color, bool glass = false) {
+        s.alphaMode = glass ? kAlphaModeTranslucent : kAlphaModeOpaque;
+        const uint32_t flags = kVertexFlagUseColorLayer | (glass ? kVertexFlagAlphaTranslucent : 0u);
+        appendRlBox(s.vertices, s.indices, lo, hi, color, kInvalidTextureId, 1u, flags, 0.85f);
+    };
+    box(shell, {-4, -1, -5}, {11, 0, 5}, white);
+    box(shell, {-4, 4, -5}, {11, 5, 5}, white);
+    box(shell, {-4, 0, -5}, {11, 4, -4}, white);
+    box(shell, {-4, 0, 4}, {11, 4, 5}, white);
+    box(shell, {10, 0, -4}, {11, 4, 4}, white);
+    box(shell, {-4, 0, -4}, {-3, 1, 4}, white);
+    box(shell, {-4, 3.75f, -4}, {-3, 4, 4}, white);
+    box(shell, {-4, 1, -4}, {-3, 3.75f, -3}, white);
+    box(shell, {-4, 1, 3}, {-3, 3.75f, 4}, white);
+    box(red, {3, 0, -4}, {4, 4, 4}, packColorRgba8(0.95f, 0.03f, 0.03f));
+    box(blue, {3, 0, -4}, {4, 4, 4}, packColorRgba8(0.03f, 0.03f, 0.95f));
+    box(neutral, {3, 0, -4}, {4, 4, 4}, white);
+    box(redPane, {-3.55f, 1, -3}, {-3.45f, 3.75f, 3}, packColorRgba8(0.98f, 0.04f, 0.04f, 0.65f), true);
+    box(bluePane, {-3.55f, 1, -3}, {-3.45f, 3.75f, 3}, packColorRgba8(0.04f, 0.04f, 0.98f, 0.65f), true);
+    box(shutter, {-4, 1, -3}, {-3, 3.75f, 3}, white);
+
+    auto storeMesh = [&](RlSectionData &s, uint32_t id, uint32_t revision) {
+        s.id = "sec_" + std::to_string(id);
+        s.revision = revision;
+        const auto stem = s.id + "_r" + std::to_string(revision);
+        s.vertexBufferId = stem + "_v";
+        s.indexBufferId = stem + "_i";
+        return writeBuffer(s.vertexBufferId, "meshes/" + stem + ".vbuf", "vertex", "rl_scene_vertex_v1",
+                           kVertexStrideBytes, encodeVertices(s.vertices)) &&
+               writeBuffer(s.indexBufferId, "meshes/" + stem + ".ibuf", "index", "uint32",
+                           4u, encodeIndices(s.indices));
+    };
+    if (!storeMesh(shell, 0, 0) || !storeMesh(red, 1, 0) || !storeMesh(blue, 1, 1) ||
+        !storeMesh(neutral, 1, 2) || !storeMesh(redPane, 2, 0) || !storeMesh(bluePane, 2, 1) ||
+        !storeMesh(shutter, 3, 0)) return false;
+
+    auto section = [&](const RlSectionData &s) {
+        return Json{{"id", s.id}, {"revision", s.revision}, {"originBlocks", origin},
+                    {"vertexBuffer", s.vertexBufferId}, {"indexBuffer", s.indexBufferId},
+                    {"vertexCount", s.vertices.size()}, {"indexCount", s.indices.size()}, {"alphaMode", s.alphaMode}};
+    };
+    std::ostringstream events;
+    auto emit = [&](uint32_t frame, const char *op, Json body) {
+        body["frame"] = frame;
+        body["seq"] = 0u;
+        body["op"] = op;
+        events << body.dump() << "\n";
+    };
+
+    // Window lighting. Restore the unfiltered reference before switching off
+    // direct sunlight, then seal the aperture with diffuse sky still enabled.
+    emit(phase(1), "section.patch", section(blue));
+    emit(phase(2), "section.patch", section(neutral));
+    emit(phase(3), "section.patch", section(redPane));
+    emit(phase(4), "section.patch", section(bluePane));
+    emit(phase(5), "section.remove", {{"id", bluePane.id}});
+    emit(phase(6), "weather.set", {{"sunEnabled", false}});
+    emit(phase(7), "section.patch", section(shutter));
+
+    // A stationary light close to the divider remains on while the camera visits
+    // the other side. Keep the geometry and light unchanged across both cuts.
+    RlLocalLight lamp{};
+    lamp.id = 1u;
+    lamp.position = {origin[0] + 2.25, origin[1] + 2.0, origin[2] - 0.5};
+    lamp.color = {12.0f, 7.0f, 3.0f};
+    lamp.range = 12.0f;
+    lamp.radius = 0.15f;
+    emit(phase(8), "light.upsert", toRlLocalLightJson(lamp));
+    emit(phase(11), "light.remove", {{"id", lamp.id}});
+
+    // Move a held light across the view, then let only the camera move so that
+    // invalidation from a moving light cannot mask errors in probe scrolling.
+    lamp.id = 2u;
+    lamp.kind = kLightKindHeldMain;
+    lamp.flags = kLightFlagHeldPriority;
+    lamp.position = {origin[0] - 2.1, origin[1] + 1.5, origin[2] - 0.5};
+    emit(phase(12), "light.upsert", toRlLocalLightJson(lamp));
+    for (uint32_t f = phase(13); f < phase(14); ++f) {
+        const double t = double(f - phase(13) + 1u) / double(phase(14) - phase(13));
+        lamp.position[0] = origin[0] - 2.1 + 4.2 * t;
+        emit(f, "light.upsert", toRlLocalLightJson(lamp));
+    }
+    emit(phase(15), "light.remove", {{"id", lamp.id}});
+
+    const glm::mat4 view(1.0f); // -Z, with +Y up
+    glm::mat4 proj = glm::perspectiveRH_ZO(glm::radians(65.0f), 16.0f / 9.0f, 0.1f, 160.0f);
+    proj[1][1] *= -1.0f;
+    const auto sun = glm::normalize(glm::vec3(-1.0f, 0.22f, 0.0f));
+    std::vector<uint8_t> frames(static_cast<size_t>(numFrames) * kFrameRecordBytes);
+    for (uint32_t f = 0; f < numFrames; ++f) {
+        RlFrameRecord rec{};
+        rec.frameIndex = f;
+        rec.seed = 50501u + f;
+        rec.gameTime = float(f) / 60.0f;
+        rec.cameraPos[0] = origin[0] + (f >= phase(9) && f < phase(10) ? 7.0 : 0.0);
+        if (f >= phase(14)) {
+            const double t = double(std::min(f + 1u, phase(15)) - phase(14)) / double(phase(15) - phase(14));
+            rec.cameraPos[0] -= 2.25 * t;
+        }
+        rec.cameraPos[1] = origin[1] + 2.0;
+        rec.cameraPos[2] = origin[2] + 3.0;
+        std::memcpy(rec.cameraViewMat, &view[0][0], sizeof(rec.cameraViewMat));
+        std::memcpy(rec.cameraProjMat, &proj[0][0], sizeof(rec.cameraProjMat));
+        std::memcpy(rec.sunDirection, &sun[0], sizeof(rec.sunDirection));
+        rec.flags = f < phase(6) ? kFrameFlagSunEnabled : 0u;
+        encodeRlFrameRecord(rec, frames.data() + static_cast<size_t>(f) * kFrameRecordBytes);
+    }
+    if (!writeBuffer("cameras_frames", "cameras/frames.bin", "frame_records", "rl_frame_record_v1",
+                     kFrameRecordBytes, frames)) return false;
+
+    Json manifest{
+        {"schema", kSchema}, {"majorVersion", kMajorVersion}, {"id", "synth-" + std::to_string(numFrames) + "f"},
+        {"source", {{"kind", "procedural"}, {"generator", "renderlab"}, {"revision", 1u}}},
+        {"units", {{"blockMeters", 1.0}, {"up", "+Y"}, {"uvOrigin", "top-left"}}},
+        {"worldOriginBlocks", origin},
+        {"frame", {{"dt", 1.0 / 60.0}, {"seed", 50501u}, {"first", 0u}, {"last", numFrames - 1u}}},
+        {"camera", {{"framesBuffer", "cameras_frames"}}},
+        {"weather", {{"rain", 0.0}, {"sunEnabled", true}, {"skyType", 0u}}},
+        {"buffers", buffers}, {"textures", Json::array()}, {"events", "events.jsonl"},
+        {"sections", Json::array({section(shell), section(red)})},
+    };
+    auto writeText = [&](const char *name, const std::string &contents) {
+        std::ofstream file(root / name, std::ios::binary | std::ios::trunc);
+        file << contents;
+        file.close();
+        if (!file) errorOut = std::string("Failed to write ") + name;
+        return file.good();
+    };
+    errorOut.clear();
+    return writeText("events.jsonl", events.str()) && writeText("manifest.json", manifest.dump(2) + "\n");
+}
+
 nlohmann::json toJson(const RlValidationReport &report) {
     return nlohmann::json{
         {"schema", "renderlab.validate/1"},

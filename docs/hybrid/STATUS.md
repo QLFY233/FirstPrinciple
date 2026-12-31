@@ -7,7 +7,7 @@
 | 字段 | 当前值 |
 |---|---|
 | 当前里程碑 | `M0` ✅ · `M1a` ✅ · `M1b` ✅ · `M1c` ✅ · `M2` ✅ · `M3a–M3c` + 固定双层树冠 ✅ · `M3d` 原生通过（DLSS 待补）· `M4a` ✅ · **`M4b` ✅（M4 全部验收通过）** |
-| 当前任务 | [Hybrid DLSS RR](experiments/20261231-hybrid-dlss-rr.md) 可选接入已通过 CI，待 GPU 对照。原生画质基线仍为 [M4](experiments/20261231-M4-lighting-regression.md)。 |
+| 当前任务 | [Hybrid DLSS RR](experiments/20261231-hybrid-dlss-rr.md) [四档 GPU 对照已完成](experiments/20261231-hybrid-rr-gpu.md)，质量 RR 三机位平均 110–116 FPS，关 FG。原生画质基线仍为 [M4](experiments/20261231-M4-lighting-regression.md)。 |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
@@ -78,7 +78,7 @@
 
 ## 当前阻塞 / 未验证项（BLOCKED）
 
-- M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照。PT 的 RR 已在隔离实例出图，Hybrid RR 已接入，NGX 求值、切换、画质与性能待实测，XeSS 未验证。
+- M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照。PT 的 RR 已在隔离实例出图，Hybrid RR 已实测，运动拖影待连续帧验证，XeSS 未验证。
 - `voxy_mc_26_4`: Voxy 尚无 MC 26.4.1 发布版本，M7 前复查。
 
 ## 下一步 · M5（采光与间接光 DDGI）

@@ -63,7 +63,8 @@ $gpu
 "@
     '2026/12/31 00:00:00.150, Fixture RTX, 87, 70, 2400, 80, 2500' | Set-Content "$dir/Quality_1-gpu.csv"
     function Test-Sample([string]$Content,[string]$ExpectedError='') {
-        $Content | Set-Content "$dir/Quality_1-stdout.log"
+        $run = (Get-Content "$dir/plan.json" -Raw | ConvertFrom-Json).entries[0].run
+        $Content | Set-Content "$dir/$run-stdout.log"
         try { & "$PSScriptRoot/Measure-Perf.ps1" $dir | Out-Null }
         catch {
             if ($ExpectedError -and $_.Exception.Message -match $ExpectedError) { return }
@@ -88,12 +89,36 @@ $gpu
     Test-Sample ($log.Replace('minecraft:overworld','minecraft:the_nether')) 'Unexpected dim'
     Test-Sample ($log.Replace('truncated=false','truncated=true')) 'Truncated'
     Test-Sample ($log.Replace('DLSSModuleContext','FSRUpscalerModuleContext')) 'Unexpected GPU path'
+    Test-Sample ($log.Replace('3.000 samples','0.000 samples')) 'Unexpected GPU path'
+    Test-Sample ($log.Replace('creating super resolution','creating ray reconstruction')) 'Wrong final DLSS feature'
+    Test-Sample ("[DLSS Error] NGX_VULKAN_EVALUATE_DLSS_EXT`n" + $log) 'Invalid NGX result'
     Test-Sample ($log.Replace('fallback=none fg','fallback=unavailable fg')) 'Unexpected fallback'
     Test-Sample ($log.Replace('163.500','164.500')) 'Pose mismatch'
     Test-Sample ($log.Replace('built 1280x720','built 960x540')) 'Wrong internal size'
     Test-Sample ($log.Replace('frames=500','frames=499')) 'Interrupted recording'
     Add-Content -LiteralPath $csv -Value '500,10000000,1200000'
     Test-Sample $log 'Incomplete frame'
+    # Reuse the fixture at 720p input, with RR replacing SR and the Hybrid denoiser.
+    $plan = Get-Content "$dir/plan.json" -Raw | ConvertFrom-Json
+    $plan | Add-Member dlssdSha256 'fixture'
+    $plan.entries[0].mode='QualityRR'
+    $plan.entries[0].run='QualityRR_1'
+    $plan.entries[0].label='QualityRR_1_rain'
+    $plan | ConvertTo-Json -Depth 4 | Set-Content "$dir/plan.json"
+    Get-Content $csv -TotalCount 501 | Set-Content "$dir/QualityRR_1_rain.csv"
+    (Get-Content "$dir/Quality_1.yaml" -Raw).Replace('render_pipeline.false','render_pipeline.true') |
+        Set-Content "$dir/QualityRR_1.yaml"
+    @'
+  - name: render_pipeline.module.hybrid.attribute.soft_shadows
+    type: bool
+    value: render_pipeline.true
+'@ | Add-Content "$dir/QualityRR_1.yaml"
+    $rrLog = $log.Replace('Quality_1','QualityRR_1').Replace('rt_nrd_dlss','rt_dlss').Replace(
+        'super resolution','ray reconstruction').Replace('sun_shadow=ray_query)',
+        'sun_shadow=ray_query, soft_shadows=on, ray_reconstruction=on, debug_view=off)')
+    Test-Sample $rrLog
+    Test-Sample ($rrLog.Replace('ray_reconstruction=on','ray_reconstruction=off')) 'Wrong Hybrid shadow path'
+    Test-Sample ($rrLog.Replace('struct DLSS','hybrid:shadow_denoise=0.800 struct DLSS')) 'Unexpected GPU path'
     Write-Host 'PASS: statistics and rejected invalid recordings'
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force

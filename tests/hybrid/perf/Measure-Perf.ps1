@@ -38,10 +38,9 @@ function Get-FrameStats([string]$Path, [int]$Count) {
     }
 }
 
-function Confirm-State([string]$Line, $Scene, [bool]$Quality) {
+function Confirm-State([string]$Line, $Scene, [string]$Preset) {
     $state = @{}
     foreach ($m in [regex]::Matches($Line,' (\w+)=("[^"]*"|\S+)')) { $state[$m.Groups[1].Value]=$m.Groups[2].Value.Trim('"') }
-    $preset = if ($Quality) { 'rt_nrd_dlss' } else { 'rt_nrd' }
     $expected = @{
         renderer='hybrid'; requested_renderer='hybrid'; fallback='none'; fg='1x'; fg_active='false'; fg_backend='none'
         dim="minecraft:$($Scene.dimension)"; rd=12; effective_rd=12; fov=70; rt='true'; view='off'
@@ -81,7 +80,7 @@ function Get-WindowStats($Windows) {
     $stats
 }
 
-function Read-Profile([string]$Body, [bool]$Quality) {
+function Read-Profile([string]$Body, [bool]$Dlss, [bool]$RR, [bool]$CheckShadow) {
     # Discard the first window of each profiler because it can include warm-up frames.
     $gpu = @(foreach ($m in ([regex]::Matches($Body,'(?m)^\[gpu profile\] ([\d.]+) ms in all: (.+?) samples=(\d+)\r?$') | Select-Object -Skip 1)) {
         if ($m.Groups[3].Value -ne '60') { throw 'Unexpected GPU window length' }
@@ -89,7 +88,8 @@ function Read-Profile([string]$Body, [bool]$Quality) {
         foreach ($p in [regex]::Matches($m.Groups[2].Value,'(?:struct |class )?([\w:]+?)(?:ModuleContext)?=([\d.]+)')) {
             $w[$p.Groups[1].Value] = [double]$p.Groups[2].Value
         }
-        if (!$w.Contains('hybrid:gbuffer') -or !$w.Contains('hybrid:lighting') -or $w.Contains('DLSS') -ne $Quality -or
+        if (!$w.Contains('hybrid:gbuffer') -or !$w.Contains('hybrid:lighting') -or $w.Contains('DLSS') -ne $Dlss -or
+            ($Dlss -and $w.DLSS -le 0) -or ($CheckShadow -and $w.Contains('hybrid:shadow_denoise') -eq $RR) -or
             $w.Contains('FSRUpscaler') -or $w.Contains('XessSr') -or $w.Contains('Nrd')) { throw "Unexpected GPU path $m" }
         $w
     })
@@ -141,21 +141,36 @@ function Read-Sensors([string]$Path, [string]$Log, $StartMarker, $EndMarker, [st
 $records = @(foreach ($entry in $plan.entries) {
     $run = $entry.run
     $label = $entry.label
-    if ($run -cnotmatch '^(Quality|Native)_[1-9]$' -or $label -cne "$($entry.mode)_$($entry.round)_$($entry.scene)" -or
+    if ($run -cnotmatch '^(Quality|Native|DlaaSR|DlaaRR|QualityRR)_[1-9]$' -or $label -cne "$($entry.mode)_$($entry.round)_$($entry.scene)" -or
         $run -cne "$($entry.mode)_$($entry.round)" -or $entry.scene -cnotin $route.scenes.id) { throw 'Invalid plan entry' }
     $scene = $route.scenes | Where-Object id -eq $entry.scene
-    $quality = $entry.mode -eq 'Quality'
+    $quality = $entry.mode -like 'Quality*'
+    $dlss = $entry.mode -ne 'Native'
+    $rr = $entry.mode -like '*RR'
+    $preset = if ($rr) { 'rt_dlss' } elseif ($dlss) { 'rt_nrd_dlss' } else { 'rt_nrd' }
+    $expectedSize = if ($quality) { '1280x720' } else { '1920x1080' }
+    $checkShadow = $rr -or $entry.mode -eq 'DlaaSR' -or
+        ($plan.PSObject.Properties['checkShadow'] -and $plan.checkShadow) -or
+        ($plan.PSObject.Properties['dlssdSha256'] -and $plan.dlssdSha256)
     $log = Get-Content -LiteralPath "$dir/$run-stdout.log" -Raw
     $yaml = Get-Content -LiteralPath "$dir/$run.yaml" -Raw
     if ($log -notmatch '\[dev\] frame generation 0 ' -or $log -notmatch '\[dev\] vsync false' -or
         $log -notmatch '\[dev\] reflex mode 0' -or $log -notmatch '\[dev\] renderer requested=hybrid active=hybrid fallback=none' -or
         $log -match '\[dev\] frames \S+ frame generation|<--\[HERE\]|renderer strict check failed|\[dev\] frame generation [1-9]' -or
         $yaml -notmatch '(?m)^renderer: hybrid\r?$') { throw "Invalid session $run" }
-    if ($quality -and ($log -notmatch '\[DLSS\] creating super resolution at 1280x720 -> 1920x1080' -or
-        $yaml -notmatch 'value: render_pipeline.module.dlss.attribute.mode.quality' -or
-        $yaml -notmatch 'attribute.ray_reconstruction\s+type: bool\s+value: render_pipeline.false')) { throw "Expected DLSS SR Quality in $run" }
+    if ($dlss) {
+        $feature = if ($rr) { 'ray reconstruction' } else { 'super resolution' }
+        $modeName = if ($quality) { 'quality' } else { 'dlaa' }
+        $stderr = if (Test-Path -LiteralPath "$dir/$run-stderr.log") { Get-Content -LiteralPath "$dir/$run-stderr.log" -Raw }
+        if ("$log $stderr" -match '\[DLSS Error\]' -or
+            $yaml -notmatch "value: render_pipeline\.module\.dlss\.attribute\.mode\.$modeName\s" -or
+            $yaml -notmatch "attribute\.ray_reconstruction\s+type: bool\s+value: render_pipeline\.$rr\s") {
+            throw "Invalid NGX result or saved DLSS settings in $run"
+        }
+    }
     $settings=@{sun_shadow_mode='ray_query'; transparent_sun_shadows='render_pipeline.true'
         cave_ambient_brightness='1.0'; water_effect_strength='1.0'; debug_view='off'}
+    if ($checkShadow) { $settings.soft_shadows='render_pipeline.true' }
     foreach ($key in $settings.Keys) {
         $field = [regex]::Match($yaml,"(?m)module\.hybrid\.attribute\.$key\s+type: [^\r\n]+\s+value: '?([^'\s]+)'?\r?$")
         if (!$field.Success -or $field.Groups[1].Value -ne $settings[$key]) { throw "Unexpected Hybrid $key in $run" }
@@ -163,25 +178,35 @@ $records = @(foreach ($entry in $plan.entries) {
     $start = [regex]::Matches($log,"\[dev\] bench $label start [^\r\n]+")
     $stop = [regex]::Matches($log,"\[dev\] bench $label stop [^\r\n]+")
     if ($start.Count -ne 1 -or $stop.Count -ne 1 -or $start[0].Index -ge $stop[0].Index) { throw "Missing or duplicated markers for $label" }
-    $sizes = [regex]::Matches($log.Substring(0,$start[0].Index),'\[Hybrid\] built (\d+x\d+) \(jitter=(on|off),')
-    $expectedSize = if ($quality) { '1280x720' } else { '1920x1080' }
-    $jitter = if ($quality) { 'on' } else { 'off' }
+    $before = $log.Substring(0,$start[0].Index)
+    $sizes = [regex]::Matches($before,'\[Hybrid\] built (\d+x\d+) \(jitter=(on|off),[^\r\n]+')
+    $jitter = if ($dlss) { 'on' } else { 'off' }
     if (!$sizes.Count -or $sizes[-1].Groups[1].Value -ne $expectedSize -or $sizes[-1].Groups[2].Value -ne $jitter) {
         throw "Wrong internal size or jitter in $label"
     }
-    $from = Confirm-State $start[0].Value $scene $quality
-    $to = Confirm-State $stop[0].Value $scene $quality
+    if ($dlss) {
+        $creates = [regex]::Matches($before,'\[DLSS\] creating [^\r\n]+')
+        if (!$creates.Count -or $creates[-1].Value -ne "[DLSS] creating $feature at $expectedSize -> 1920x1080") {
+            throw "Wrong final DLSS feature in $label"
+        }
+    }
+    $flag = if ($rr) { 'on' } else { 'off' }
+    if ($checkShadow -and $sizes[-1].Value -notmatch "soft_shadows=on, ray_reconstruction=$flag,") {
+        throw "Wrong Hybrid shadow path in $label"
+    }
+    $from = Confirm-State $start[0].Value $scene $preset
+    $to = Confirm-State $stop[0].Value $scene $preset
     if (!$from.effective_fov -or $from.effective_fov -eq 'none' -or $from.effective_fov -ne $to.effective_fov) {
         throw "Missing or unstable projection FOV in $label"
     }
     if ($to.truncated -ne 'false' -or $to.dropped -ne '0') { throw "Truncated recording $label" }
     $body = $log.Substring($start[0].Index,$stop[0].Index-$start[0].Index)
-    if ($body -match 'script held|pipeline rebuilt|\[compile\] building|fallback=(?!none)' -or
+    if ($body -match 'script held|pipeline rebuilt|\[compile\] building|fallback=(?!none)|\[DLSS\] creating|\[Hybrid\] built' -or
         $body -notmatch "\[dev\] frames $($label): $($to.frames) frames, avg ([\d.]+) fps") { throw "Interrupted recording $label" }
     $loggedFps = [double]$Matches[1]
     $frames = Get-FrameStats "$dir/$label.csv" ([int]$to.frames)
     if ([math]::Abs($frames.fps-$loggedFps) -gt .06 -or $frames.seconds -lt $entry.seconds-0.5) { throw "Duration or FPS mismatch for $label" }
-    $profile = Read-Profile $body $quality
+    $profile = Read-Profile $body $dlss $rr $checkShadow
     $vram = @([regex]::Matches($log,"\[dev\] fps (?:begin|end)_$label \d+ presented 0 gpu .*? vram (\d+) MB") | ForEach-Object { [int]$_.Groups[1].Value })
     if ($vram.Count -ne 2) { throw "Missing endpoints or FG active in $label" }
     $device = [regex]::Match($log,'Using graphics device: ([^\r\n]+)').Groups[1].Value
@@ -204,6 +229,7 @@ $summary = @(foreach ($r in $records) {
 [ordered]@{
     schema='radiante.hybrid.perf/1'; sha=$build.GITHUB_SHA; runId=$build.GITHUB_RUN_ID
     jar=$build.jar_sha256; dll=$build.dll_sha256; dlss=$plan.dlssSha256; route=$plan.routeSha256
+    dlssd=$(if ($plan.PSObject.Properties['dlssdSha256']) { $plan.dlssdSha256 })
     seed=$route.seed; results=$records
 } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath "$dir/report.json"
 $summary | Export-Csv "$dir/summary.csv"

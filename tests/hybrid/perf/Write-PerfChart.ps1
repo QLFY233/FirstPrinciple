@@ -20,12 +20,15 @@ button[aria-pressed=true]{background:var(--secondary,#8882);font-weight:650;bord
 .key,footer{font-size:12px;color:var(--muted-foreground,GrayText)}.key{gap:15px;margin-bottom:6px}
 i{display:inline-block;height:9px;width:9px;margin-right:5px;border-radius:2px}
 .Native{background:var(--chart-1,#247dba)}.Quality{background:var(--chart-2,#009b81)}
+.DlaaSR{background:var(--chart-3,#008973)}.DlaaRR{background:var(--chart-4,#9355ba)}.QualityRR{background:var(--chart-5,#d98219)}
 .scene{display:grid;grid-template-columns:72px 1fr;align-items:center;border-top:1px solid var(--border,#8884);padding:6px 0}
 .row{display:flex;align-items:center;height:21px;font-size:12px;gap:6px}.bar{height:10px;border-radius:2px}
 footer{margin-top:8px}strong{font-size:14px}#note{margin-top:4px;font-size:12px}
 </style>
 <main><header><strong id="unit"></strong><nav aria-label="指标"></nav></header>
-<div class="key"><span><i class="Native"></i>原生 1080p</span><span><i class="Quality"></i>DLSS 质量</span><span>RD 12 · FG 关闭</span></div>
+<div class="key"><span><i class="Native"></i>原生 1080p</span><span><i class="Quality"></i>DLSS 质量 SR</span>
+<span><i class="DlaaSR"></i>DLAA SR</span><span><i class="DlaaRR"></i>DLAA RR</span>
+<span><i class="QualityRR"></i>DLSS 质量 RR</span><span>RD 12 · FG 关闭</span></div>
 <div id="rows"></div><div id="note"></div><footer id="foot"></footer></main>
 <script>
 const data=__DATA__;
@@ -44,7 +47,7 @@ function show(k){
   const max=Math.max(...data.map(r=>r[k]));
   for(const s of new Set(data.map(r=>r.scene))){
     const scene=el('div',rows,'','scene');el('span',scene,titles[s]||s);const bars=el('div',scene);
-    for(const mode of ['Native','Quality']){
+    for(const mode of ['Native','Quality','DlaaSR','DlaaRR','QualityRR']){
       const list=data.filter(r=>r.scene===s&&r.mode===mode);if(!list.length)continue;
       const v=median(list.map(r=>r[k])),row=el('div',bars,'','row');
       const bar=el('div',row,'','bar '+mode);bar.style.width='calc((100% - 56px) * '+(v/max)+')';

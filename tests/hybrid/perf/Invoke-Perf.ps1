@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$BuildInfo,
     [string]$McRoot = 'E:\FirstPrinciple_MC',
-    [ValidateSet('Native','Quality','Both')][string]$Mode = 'Both',
+    [ValidateSet('Native','Quality','Both','DlaaSR','DlaaRR','QualityRR','RRMatrix')][string]$Mode = 'Both',
     [ValidateRange(1,9)][int]$Rounds = 1,
     [ValidateRange(5,60)][int]$Seconds = 31,
     [string[]]$Scene = @()
@@ -35,9 +35,21 @@ if ($jar.Count -ne 1 -or $build.GITHUB_REPOSITORY -ne 'QLFY233/FirstPrinciple' -
     $build.GITHUB_SHA -notmatch '^[a-f0-9]{40}$' -or (Get-FileHash $jar[0].FullName).Hash -ne $build.jar_sha256) {
     throw 'Installed test JAR does not match the selected CI build'
 }
-$modes = if ($Mode -eq 'Both') { 'Native','Quality' } else { $Mode }
+$modes = switch ($Mode) {
+    Both { 'Native','Quality' }
+    RRMatrix { 'DlaaRR','DlaaSR','Native','QualityRR' }
+    default { @('Native','Quality','DlaaSR','DlaaRR','QualityRR') -eq $Mode }
+}
+$checkShadow = $Mode -in 'RRMatrix','DlaaRR','DlaaSR','QualityRR'
 $dlss = $null
-if ('Quality' -in $modes) {
+$dlssd = $null
+if ($modes -match 'RR$') {
+    $dlssd = (Get-FileHash -LiteralPath "$game/radiante/dlss/nvngx_dlssd.dll").Hash
+    if ($dlssd -ne 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee') {
+        throw 'Unexpected DLSS RR library'
+    }
+}
+if (@($modes) -ne 'Native') {
     $dlss = (Get-FileHash -LiteralPath "$game/radiante/dlss/nvngx_dlss.dll").Hash
     if ($dlss -ne 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e') {
         throw 'Expected the DLSS SR library pinned in UpscalerDownloads.java'
@@ -72,17 +84,20 @@ try {
         if ($i % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($variant in $order) {
             $run = "$($variant)_$i"
-            $preset = if ($variant -eq 'Quality') { 'rt_nrd_dlss' } else { 'rt_nrd' }
+            $preset = if ($variant -match 'RR$') { 'rt_dlss' } elseif ($variant -ne 'Native') { 'rt_nrd_dlss' } else { 'rt_nrd' }
             $steps = @('2:framegen=0','3:vsync=false','4:reflex=0','5:rd=12','6:fov=70','7:hud=false',
                 '8:cmd=/gamerule minecraft:advance_time false','9:cmd=/gamerule minecraft:advance_weather false',
                 '10:cmd=/time set 6000','11:cmd=/weather clear','12:cmd=/gamemode spectator @s','13:cmd=/seed',
                 '15:pipe=renderer:hybrid:strict',"35:pipe=preset:render_pipeline.preset.$preset")
-            if ($variant -eq 'Quality') {
-                $steps += '55:pipe=dlss:3','65:pipe=mattr:render_pipeline.module.dlss.name:render_pipeline.module.dlss.attribute.render_scale:0.0'
+            if ($variant -ne 'Native') {
+                $index = if ($variant -like 'Dlaa*') { 4 } else { 3 }
+                $steps += "55:pipe=dlss:$index",'65:pipe=mattr:render_pipeline.module.dlss.name:render_pipeline.module.dlss.attribute.render_scale:0.0'
             }
             $t = 75
-            foreach ($setting in 'sun_shadow_mode:ray_query','transparent_sun_shadows:render_pipeline.true',
-                    'cave_ambient_brightness:1.0','water_effect_strength:1.0','debug_view:off') {
+            $attributes = 'sun_shadow_mode:ray_query','transparent_sun_shadows:render_pipeline.true',
+                'cave_ambient_brightness:1.0','water_effect_strength:1.0','debug_view:off'
+            if ($checkShadow) { $attributes += 'soft_shadows:render_pipeline.true' }
+            foreach ($setting in $attributes) {
                 $steps += "$($t):pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute.$setting"
                 $t += 2
             }
@@ -132,11 +147,13 @@ try {
             }
             if (!(Test-Path -LiteralPath $marker)) { Set-Content -LiteralPath $marker -Value $route.seed }
             Copy-Item -LiteralPath "$game/radiante/pipeline.yaml" -Destination "$out/$run.yaml"
+            Copy-Item -LiteralPath "$game/radiante/options.properties" -Destination "$out/$run.properties"
             foreach ($s in $scenes) {
                 $label = "$($run)_$($s.id)"
                 Copy-Item -LiteralPath "$game/screenshots/$($tag)_$label.png" -Destination "$out/$label.png"
             }
-            [ordered]@{ schema=1; routeSha256=(Get-FileHash "$out/route.json").Hash; dlssSha256=$dlss; entries=$plan } |
+            [ordered]@{ schema=1; routeSha256=(Get-FileHash "$out/route.json").Hash; dlssSha256=$dlss
+                dlssdSha256=$dlssd; checkShadow=$checkShadow; entries=$plan } |
                 ConvertTo-Json -Depth 5 | Set-Content "$out/plan.json"
             & "$PSScriptRoot/Measure-Perf.ps1" -Directory $out
         }

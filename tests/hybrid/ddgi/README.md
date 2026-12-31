@@ -3,9 +3,11 @@
 仅使用已经按仓库、提交、Run ID 和逐文件 SHA-256 校验过的 Windows RenderLab 包。脚本要求 PowerShell 7.2+、Windows 和支持 Ray Query 的 Vulkan 设备，不使用 Java、游戏进程或个人存档。
 
 ```powershell
+$runId = '52989173600'
 $exe = (Get-ChildItem -Path "downloads/$runId" -Filter renderlab.exe -Recurse).FullName
 $out = "results/renderlab/m5-$(Get-Date -Format yyyyMMdd-HHmmss)"
 ./tests/hybrid/ddgi/Test-Ddgi.ps1 -RenderLab $exe -OutDir $out
+./tests/hybrid/ddgi/Test-Cave.ps1 -RenderLab $exe -OutDir "$out/cave"
 ```
 
 脚本要求新的输出目录，先生成并严格校验 256 帧的 `m5-ddgi` 夹具，再回放 27 个事件。通过 `replay --ddgi` 启用单跳漫反射，关闭时保留原来的常量环境光。保存的 `effective-config.json` 可直接传给下次 `replay --config`。场景和事件沿用 `.rlscene` v1，未新增场景分类。
@@ -27,4 +29,8 @@ $out = "results/renderlab/m5-$(Get-Date -Format yyyyMMdd-HHmmss)"
 - `probes.png` 以绿色显示近层、蓝色显示中层、红色显示无有效探针的表面、黑色显示天空。亮度反映插值权重。
 - `frames.csv` 和 `gpu-timings.json` 分开记录探针更新、查询与原有光照。冷启动和失效在 CSV 标为 `ddgiReset=1`。以首尾帧差或截图速度估算 GPU 开销会包含队列等待与磁盘写入。
 
-这是离线算法回归。密室和持灯序列覆盖 S02、S04 的部分机制，未覆盖完整洞口进出、游戏内动态对象、原版亮度辅助或多跳反馈。
+CSV 的 `probesTraced` 和 `probesDisabled` 每帧合计 2,048。`probesRelocated` 与 `probesReused` 是已追踪探针中成功重定位和复用旧样本的数量，失效帧复用数必须为零。每个导出帧的 `ray-counts.json` 另记 `ddgiPrimaryRays`，仅计入辐亮度采样，不含验遮挡、定位或穿透重启。
+
+## S04 洞口
+
+`Test-Cave.ps1` 独立生成 128 帧通道序列。它延长合成盒体，将相机朝向 +X 并从洞外移动到深处，全程关闭直射太阳。第 40 帧封口，第 48–79 帧持灯往返，第 80 帧灭灯，第 88 帧重新打开入口，第 96 帧起原路退回。脚本检查进出相同位置的深度哈希、天空梯度、持灯反弹和密闭时零残光。该测试不覆盖游戏内动态对象、原版亮度辅助或多跳反馈。

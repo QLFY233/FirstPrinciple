@@ -7,12 +7,12 @@
 | 字段 | 当前值 |
 |---|---|
 | 当前里程碑 | `M0` ✅ · `M1a` ✅ · `M1b` ✅ · `M1c` ✅ · `M2` ✅ · `M3a–M3c` + 固定双层树冠 ✅ · `M3d` 原生通过（DLSS 待补）· `M4a` ✅ · **`M4b` ✅（M4 全部验收通过）** |
-| 当前任务 | [M4 画质回归](experiments/20261231-M4-lighting-regression.md)已完成固定机位与整包性能对照 · 下一步 M5 |
+| 当前任务 | [Hybrid DLSS RR](experiments/20261231-hybrid-dlss-rr.md) 可选接入已通过 CI，待 GPU 对照。原生画质基线仍为 [M4](experiments/20261231-M4-lighting-regression.md)。 |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
 | 最后通过的轻量 RenderLab CI | Run [`52759166018`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52759166018) · SHA `2ebe3263a847f2ce4c9002c27f70419ae66241e4`（`2m 50s`，L0 + M4b 活跃簇/缓存/软影全绿） |
-| 最后通过的全量 Fabric CI | Run [`52906320201`](https://github.com/QLFY233/FirstPrinciple/actions/runs/52906320201) · SHA `5b7b53db300873f5460a4cda28ac32b6a02a1bd5`（原生与 Java 测试、Fabric 打包、JAR/DLL 校验通过） |
+| 最后通过的全量 Fabric CI | Run [52946121025](https://github.com/QLFY233/FirstPrinciple/actions/runs/52946121025) · SHA `2bbcea46e57ac9af0ece4e2eb6e54a1317e975f2`（Hybrid RR 原生构建、CPU 测试、Java 测试、Fabric 打包与本地验包通过） |
 | 可回退基线 | `99b024859cd89d732a60068bc3d3777fe82123f2`（M4b 活跃簇裁剪、可见性缓存、RT 软影与降噪通过） / `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
 | 最后更新日期 | `2026-12-31` |
@@ -78,7 +78,7 @@
 
 ## 当前阻塞 / 未验证项（BLOCKED）
 
-- M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照。PT 的 RR 已在隔离实例出图，Hybrid 缺少 RR 引导图，XeSS 未验证。
+- M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照。PT 的 RR 已在隔离实例出图，Hybrid RR 已接入，NGX 求值、切换、画质与性能待实测，XeSS 未验证。
 - `voxy_mc_26_4`: Voxy 尚无 MC 26.4.1 发布版本，M7 前复查。
 
 ## 下一步 · M5（采光与间接光 DDGI）

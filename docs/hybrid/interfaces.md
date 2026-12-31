@@ -9,10 +9,10 @@
 | C++ 模块类 | 模块名（YAML / `NAME`） | 输入图像数 | 输出图像数 | 备注 |
 |---|---|---:|---:|---|
 | `RayTracingModule` | `render_pipeline.module.ray_tracing.name` | 0 | 16 | 属性 `tracer` 区分 `pt` / `flux`（Flux 非独立 C++ 模块） |
-| `HybridModule`（M2 拟建） | `render_pipeline.module.hybrid.name` | 0 | 5 | 独立 `WorldModule`，借用 `WorldPrepare` / `Chunks` / `Textures` |
+| `HybridModule` | `render_pipeline.module.hybrid.name` | 0 | 8 | 独立 `WorldModule`，借用 `WorldPrepare` / `Chunks` / `Textures` |
 | `NrdModule` | `render_pipeline.module.nrd.name` | 15 | 1 | PT 降噪器；Flux / Hybrid 不经过 NRD |
 | `TemporalAccumulationModule` | `render_pipeline.module.temporal_accumulation.name` | 3 | 1 | `RT_NRD` 原生分辨率路径使用（PT） |
-| `DLSSModule` | `render_pipeline.module.dlss.name` | 8 | 4 | `ray_reconstruction=true` 为 RR，否则 SR（Hybrid 仅接 SR） |
+| `DLSSModule` | `render_pipeline.module.dlss.name` | 8 | 4 | `ray_reconstruction=true` 为 RR，否则 SR（Hybrid 支持两者） |
 | `FSRUpscalerModule` | `render_pipeline.module.fsr_upscaler.name` | 5 | 4 | 内置 FSR3 上采样 + 3 个引导图放大 |
 | `XessSrModule` | `render_pipeline.module.xess_sr.name` | 5 | 4 | XeSS SR + 3 个引导图放大 |
 | `ToneMappingModule` | `render_pipeline.module.tone_mapping.name` | 1 | 1 | 自动曝光、色调映射、Bloom（无 `shaderPack` 时安全退化） |
@@ -29,7 +29,7 @@
 | `first_hit_depth` | `R16_SFLOAT` | `DLSS/FSR/XeSS/PostRender.first_hit_depth`、`McDepthWriter`、`FG` | **正值 `+Z`** 首命中线性深度（不透明光栅主可见性与 `linear_depth` 一致）；天空哨兵 = `65504.0`；`PostRender` / `McDepthWriter` 用其写原版方块选框深度 |
 | `motion_vector` | `R16G16_SFLOAT` | `DLSS/FSR/XeSS/NRD/PostRender.motion_vector`、`FG` | **渲染分辨率像素单位**，`prevPixel - currPixel`：`prevClip = (lastWorldUBO.cameraProjMat * lastWorldUBO.cameraEffectedViewMat) * vec4(prevCamRelPos, 1.0)`（需注意 `toRendererView` 符号），`motion = prevPx - currPixelCenter`；FSR (`scale=1`) 与 DLSS (`InMVScale=1`) 统一消费，且 `InJitterOffset = -worldUBO.cameraJitter` |
 | `normal_roughness` | `R16G16B16A16_SFLOAT` | `DLSS/FSR/XeSS/NRD/PostRender.normal_roughness` | `xyz` = 单位世界/相机相对着色法线，`w` = 感知粗糙度 `[0..1]`；天空 = `vec4(0.0)` |
-| `diffuse_albedo_metallic` / `specular_albedo` / `specular_hit_depth` | `RGBA8` / `RGBA8` / `R16F` | 仅 `DLSS`（RR）/ `NRD` | Hybrid 仅使用 DLSS SR（`ray_reconstruction=false`），需在 `PipelineBuild.mayStayOpen()` 与 `DLSSModule` 1×1 占位分支放行 |
+| `diffuse_albedo_metallic` / `specular_albedo` / `specular_hit_depth` | `RGBA8` / `RGBA8` / `R16F` | 仅 `DLSS`（RR）/ `NRD` | Hybrid RR 同时连接槽 5–7，写入漫反射底色与金属度、方向镜面反射率和镜面命中距离。未追踪镜面射线时距离为 0。RR 跳过内部阴影降噪，其他预设使用 1×1 占位图 |
 
 ### 上游相机矩阵与帧缓冲 Y 轴关键约定（M1c & M2 实测核实）
 

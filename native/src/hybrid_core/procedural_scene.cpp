@@ -339,7 +339,8 @@ bool applySceneParamOverride(HybridSceneParams &params,
 
 bool loadSceneParamsJsonFile(const std::string &jsonPath,
                              HybridSceneParams &params,
-                             std::string &errorOut) {
+                             std::string &errorOut,
+                             bool *replayDdgi) {
     std::ifstream ifs(jsonPath, std::ios::binary);
     if (!ifs.is_open()) {
         errorOut = "Failed to open config JSON file: " + jsonPath;
@@ -358,6 +359,14 @@ bool loadSceneParamsJsonFile(const std::string &jsonPath,
     }
 
     for (auto it = j.begin(); it != j.end(); ++it) {
+        if (replayDdgi && it.key() == "ddgi") {
+            if (!it.value().is_boolean()) {
+                errorOut = "Replay config ddgi must be a boolean.";
+                return false;
+            }
+            *replayDdgi = it.value().get<bool>();
+            continue;
+        }
         std::string strVal;
         if (it.value().is_string()) {
             strVal = it.value().get<std::string>();

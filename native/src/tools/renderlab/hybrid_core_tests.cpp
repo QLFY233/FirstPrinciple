@@ -1617,6 +1617,18 @@ void testM5DdgiFixture() {
     hybrid_core::RlValidationReport report{};
     CHECK_MSG(hybrid_core::validateRlScene(tmp.string(), report, err), err);
     CHECK(report.frameCount == 16u && report.eventCount == 12u);
+    hybrid_core::HybridSceneParams params{};
+    bool ddgi = false;
+    const auto config = tmp / "effective-config.json";
+    auto values = hybrid_core::toJson(params);
+    values["ddgi"] = true;
+    std::ofstream(config) << values.dump();
+    CHECK_MSG(hybrid_core::loadSceneParamsJsonFile(config.string(), params, err, &ddgi), err);
+    CHECK(ddgi);
+    CHECK(!hybrid_core::loadSceneParamsJsonFile(config.string(), params, err));
+    values["ddgi"] = 3;
+    std::ofstream(config) << values.dump();
+    CHECK(!hybrid_core::loadSceneParamsJsonFile(config.string(), params, err, &ddgi));
     fs::remove_all(tmp, ec);
 }
 

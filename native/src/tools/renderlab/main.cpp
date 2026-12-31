@@ -874,10 +874,12 @@ int cmdReplay(int argc, char **argv) {
     }
 
     std::string cfgErr;
-    if (!configJsonPath.empty() && !hybrid_core::loadSceneParamsJsonFile(configJsonPath, cfg.params, cfgErr)) {
+    bool configDdgi = false;
+    if (!configJsonPath.empty() && !hybrid_core::loadSceneParamsJsonFile(configJsonPath, cfg.params, cfgErr, &configDdgi)) {
         std::cerr << "Config error: " << cfgErr << "\n";
         return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
     }
+    cfg.ddgi = cfg.ddgi || configDdgi;
     for (const auto &kv : setOverrides) {
         if (!hybrid_core::applySceneParamOverride(cfg.params, kv, cfgErr)) {
             std::cerr << "Config override error: " << cfgErr << "\n";
@@ -896,7 +898,7 @@ int cmdReplay(int argc, char **argv) {
     }
 
     const auto timingSummary = hybrid_core::toReplayTimingsJson(res)["summary"];
-    std::cout << "=== RenderLab Hybrid M1c Replay (" << res.sceneId << ") ===\n";
+    std::cout << "=== RenderLab Hybrid " << (res.ddgi ? "M5 DDGI" : "M1c") << " Replay (" << res.sceneId << ") ===\n";
     std::cout << "Device: " << res.selectedDevice.deviceName << " (API " << res.selectedDevice.apiVersion << ")\n";
     std::cout << "Resolution: " << res.width << "x" << res.height
               << " | Frames: [" << res.frameStart << ".." << res.frameEnd << "] (" << res.framesRendered << " rendered)\n";
@@ -904,6 +906,10 @@ int cmdReplay(int argc, char **argv) {
               << " | BLAS Builds: " << res.blasBuildsTotal
               << " | Dumped Frames: " << res.dumpedFrames.size() << "\n";
     std::cout << std::fixed << std::setprecision(4);
+    if (res.ddgi) {
+        std::cout << "DDGI P50 (ms): update=" << timingSummary["ddgiUpdateMs"]["p50Ms"].get<double>()
+                  << " resolve=" << timingSummary["ddgiResolveMs"]["p50Ms"].get<double>() << "\n";
+    }
     std::cout << "GPU P50 (ms): as_build=" << timingSummary["asBuildMs"]["p50Ms"].get<double>()
               << " gbuffer=" << timingSummary["gbufferRasterMs"]["p50Ms"].get<double>()
               << " cluster_mark=" << timingSummary["clusterMarkMs"]["p50Ms"].get<double>()

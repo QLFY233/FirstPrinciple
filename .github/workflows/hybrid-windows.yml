@@ -220,6 +220,10 @@ jobs:
           sccache --show-stats || true
           sccache --stop-server || true
 
+      - name: Compile upstream PT shader settings without launching the game
+        shell: pwsh
+        run: python native/src/tools/check_shaders.py
+
       - name: Run common tests and package Fabric
         shell: pwsh
         run: |

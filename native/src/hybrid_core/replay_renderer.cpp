@@ -2975,6 +2975,12 @@ nlohmann::json toReplayRunJson(const ReplayResult &result) {
             {"materialIdBin", "material-id.bin"},
         }},
     };
+    j["effectiveConfig"]["ddgi"] = result.ddgi;
+    if (result.ddgi) {
+        j["outputs"]["indirectPng"] = "indirect.png";
+        j["outputs"]["indirectBin"] = "indirect.bin";
+        j["outputs"]["probesPng"] = "probes.png";
+    }
     if (result.hasSelectedDevice) {
         j["device"] = toJson(result.selectedDevice);
     }

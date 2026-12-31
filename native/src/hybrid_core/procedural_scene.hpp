@@ -91,7 +91,8 @@ bool applySceneParamOverride(HybridSceneParams &params,
 // Loads HybridSceneParams overrides from a JSON object file.
 bool loadSceneParamsJsonFile(const std::string &jsonPath,
                              HybridSceneParams &params,
-                             std::string &errorOut);
+                             std::string &errorOut,
+                             bool *replayDdgi = nullptr);
 
 nlohmann::json toJson(const HybridSceneParams &params);
 

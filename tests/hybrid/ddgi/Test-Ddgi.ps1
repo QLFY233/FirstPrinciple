@@ -44,6 +44,7 @@ public sealed class DdgiMeasurement {
     public int Lit { get; set; }
     public int Near { get; set; }
     public int Mid { get; set; }
+    public int WallEdges { get; set; }
     public DdgiMeasurement(string path, int frame) {
         Frame = frame;
         byte[] bytes = File.ReadAllBytes(path);
@@ -60,6 +61,18 @@ public sealed class DdgiMeasurement {
             double peak = Math.Max(r, Math.Max(g,b));
             Peak = Math.Max(Peak, peak);
             if (peak > 0) Lit++;
+            // The center wall is flat, with uniform albedo and no occluders.
+            // Count large second differences on both axes of the linear layer.
+            if (x >= 404 && x < 876 && y >= 203 && y < 516) {
+                for (int step = 4; step <= 5120; step *= 1280) {
+                    for (int c = 0; c < 3; ++c) {
+                        if (Math.Abs(2*data[i+c] - data[i+c-step] - data[i+c+step]) > 0.005) {
+                            WallEdges++;
+                            break;
+                        }
+                    }
+                }
+            }
             // Equal areas of the same white floor, away from the glass and divider.
             if (y < 570 || y >= 650) continue;
             double luma = (0.2126*r + 0.7152*g + 0.0722*b) / (160*80);
@@ -83,7 +96,7 @@ $measurements = foreach ($f in $frames) {
     $m[$f]
 }
 $measurements | Export-Csv -LiteralPath "$root/measurements.csv"
-$measurements | Format-Table Frame,R,G,B,Left,Right,Peak,Lit,Near,Mid -AutoSize
+$measurements | Format-Table Frame,R,G,B,Left,Right,Peak,Lit,Near,Mid,WallEdges -AutoSize
 $errorsFound = [Collections.Generic.List[string]]::new()
 function Assert-Ddgi([bool]$Pass, [string]$Name) {
     if (!$Pass) { $errorsFound.Add($Name) }
@@ -93,6 +106,9 @@ foreach ($f in $frames) {
 }
 foreach ($f in 112,127,144,159,176,191,240,255) {
     Assert-Ddgi ($m[$f].Lit -eq 0) "Nonzero indirect light at $f"
+}
+foreach ($f in 0,15,31,47,63,79,95,111,143,207) {
+    Assert-Ddgi ($m[$f].WallEdges -lt 296) "More than 0.1% sharp transitions on the flat wall at $f"
 }
 foreach ($pair in @(@(0,16),@(15,31),@(48,64),@(63,79))) {
     $red = $m[$pair[0]]

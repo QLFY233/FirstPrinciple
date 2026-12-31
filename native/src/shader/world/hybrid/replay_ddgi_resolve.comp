@@ -1,10 +1,14 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_nonuniform_qualifier : require
 
 #include "world/hybrid/common/hybrid_local_light.glsl"
 #include "world/hybrid/common/replay_lighting_inputs.glsl"
 #include "world/hybrid/common/ddgi_grid.glsl"
+#include "world/hybrid/common/replay_ddgi_trace.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler2D uDepthTex;
@@ -49,11 +53,10 @@ vec2 sampleMoments(uint id, vec2 uv) {
 // visibility to the actual relocated center before admitting a contribution.
 bool visible(vec3 p, vec3 dir, float distanceToProbe) {
     if (distanceToProbe <= 0.002) return true;
-    rayQueryEXT q;
-    rayQueryInitializeEXT(q, uTopLevelAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                          0xff, p, 0.0001, dir, distanceToProbe - 0.001);
-    while (rayQueryProceedEXT(q)) {}
-    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+    // Share alpha rejection with the update pass. Keep panes as boundaries
+    // here: only the transport rays should apply their spectral transmission.
+    DdgiReplayHit hit;
+    return !ddgiFindSurface(p, dir, distanceToProbe - 0.001, false, hit);
 }
 
 vec4 resolveLevel(uint level, vec3 p, vec3 n) {

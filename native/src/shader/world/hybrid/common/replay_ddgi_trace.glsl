@@ -36,7 +36,7 @@ struct DdgiReplayHit {
 
 // Resolve a *committed* nearest triangle at a time. Ray query candidates are unordered:
 // multiplying every transparent candidate would also tint hits in front of a pane.
-bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, out DdgiReplayHit hit) {
+bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, bool allowTransmission, out DdgiReplayHit hit) {
     hit = DdgiReplayHit(maxT, vec3(0.0), vec3(0.0), vec3(1.0));
     float minT = 0.0001;
     for (uint layer = 0u; layer < 16u; ++layer) {
@@ -72,7 +72,7 @@ bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, out DdgiReplayHit hit) {
         float t = rayQueryGetIntersectionTEXT(rq, true);
         minT = t + 0.0001;
         if ((flags & DDGI_CUTOUT) != 0u && rgba.a < 0.5) continue;
-        if ((flags & DDGI_TRANSLUCENT) != 0u && rgba.a < 0.9) {
+        if (allowTransmission && (flags & DDGI_TRANSLUCENT) != 0u && rgba.a < 0.9) {
             // v1 stores linear vertex tint and sRGB textures (decoded by the sampler).
             // Each side of a closed pane applies half its optical depth.
             if (rgba.a >= 0.05) hit.transmission *= sqrt(clamp(rgba.rgb, 0.0, 1.0));
@@ -100,7 +100,7 @@ bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, out DdgiReplayHit hit) {
 
 bool ddgiClosest(vec3 origin, vec3 dir, float maxT, out float distanceHit, out vec3 outwardNormal) {
     DdgiReplayHit hit;
-    bool found = ddgiFindSurface(origin, dir, maxT, hit);
+    bool found = ddgiFindSurface(origin, dir, maxT, true, hit);
     distanceHit = hit.distanceHit;
     outwardNormal = hit.outwardNormal;
     return found;
@@ -108,7 +108,7 @@ bool ddgiClosest(vec3 origin, vec3 dir, float maxT, out float distanceHit, out v
 
 vec3 ddgiVisibility(vec3 origin, vec3 dir, float maxT) {
     DdgiReplayHit hit;
-    if (ddgiFindSurface(origin, dir, maxT, hit)) return vec3(0.0);
+    if (ddgiFindSurface(origin, dir, maxT, true, hit)) return vec3(0.0);
     return hit.transmission;
 }
 
@@ -170,7 +170,7 @@ vec3 ddgiLocalIrradiance(vec3 pos, vec3 normal) {
 // Incident radiance at the probe, before receiver albedo, exposure or tone mapping.
 vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit) {
     DdgiReplayHit hit;
-    bool found = ddgiFindSurface(origin, dir, DDGI_TRACE_RANGE, hit);
+    bool found = ddgiFindSurface(origin, dir, DDGI_TRACE_RANGE, true, hit);
     distanceHit = hit.distanceHit;
     float rain = clamp(ubo.fogColorAndRain.a, 0.0, 1.0);
     if (!found) {

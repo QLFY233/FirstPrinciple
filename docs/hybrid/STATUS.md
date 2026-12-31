@@ -11,8 +11,8 @@
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
-| 最后通过的轻量 RenderLab CI | Run [52989173600](https://github.com/QLFY233/FirstPrinciple/actions/runs/52989173600) · SHA `ac8609574caa526d9ee23e8d62cdb98eae2189d0`（CPU 测试、SPIR-V、可移植性、产物逐文件校验和离屏回归通过） |
-| 最后通过的全量 Fabric CI | Run [52989183711](https://github.com/QLFY233/FirstPrinciple/actions/runs/52989183711) · SHA `ac8609574caa526d9ee23e8d62cdb98eae2189d0`（原生构建、CPU 测试、PT 着色器矩阵、Java 测试、打包与本地验包通过，未部署） |
+| 最后通过的轻量 RenderLab CI | Run [53031443051](https://github.com/QLFY233/FirstPrinciple/actions/runs/53031443051) · SHA `2b2e004d965ceb88cca4484efdf30a88c9751658`（13 文件校验，双室、洞口、开窗移动灯和真实区块通过） |
+| 最后通过的全量 Fabric CI | Run [53030634024](https://github.com/QLFY233/FirstPrinciple/actions/runs/53030634024) · SHA `1e81ccca0f085d2fa804b7a997fe84a45a9014db`（原生构建、CPU 测试、PT 着色器矩阵、Java 测试、打包与本地验包通过） |
 | 可回退基线 | `99b024859cd89d732a60068bc3d3777fe82123f2`（M4b 活跃簇裁剪、可见性缓存、RT 软影与降噪通过） / `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
 | 最后更新日期 | `2027-01-01` |
@@ -77,6 +77,8 @@
 关 FG 原生 1080p、RD 12 的 15 秒单轮对照中，森林平均 197.18 → 188.74 FPS，下界 201.99 → 197.39 FPS。阴影降噪分别增加 0.240 和 0.216 ms。保留旧包作为性能对照，后续优化需复测静止颗粒与移动稳定性。
 
 ### M5 单跳 DDGI 离屏验收
+
+[游戏接入与移动灯实验](experiments/20270101-M5-ddgi-game.md)已记录旧版三个游戏机位的固定曝光基线。游戏和回放共用探针更新及查询，游戏开关默认关闭。
 
 [固定曝光回归](../../tests/hybrid/ddgi/README.md)在 256 帧双室和 128 帧洞口序列中通过，封窗、隔墙和熄灯检查均为零残光。180 帧真实区块回放仍有树冠缺样。1080p 关 FG 三轮探针更新与查询合计 P50 为 1.115–1.150 ms，最差一轮 P99 为 4.893 ms。运行时有其他 GPU 负载，预算尚未验收。[实验、哈希和已知问题](experiments/20261231-M5-ddgi-renderlab.md)。
 

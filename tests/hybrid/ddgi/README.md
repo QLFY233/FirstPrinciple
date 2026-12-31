@@ -3,11 +3,13 @@
 仅使用已经按仓库、提交、Run ID 和逐文件 SHA-256 校验过的 Windows RenderLab 包。脚本要求 PowerShell 7.2+、Windows 和支持 Ray Query 的 Vulkan 设备，不使用 Java、游戏进程或个人存档。
 
 ```powershell
-$runId = '52989173600'
+$runId = '53031443051'
 $exe = (Get-ChildItem -Path "downloads/$runId" -Filter renderlab.exe -Recurse).FullName
 $out = "results/renderlab/m5-$(Get-Date -Format yyyyMMdd-HHmmss)"
 ./tests/hybrid/ddgi/Test-Ddgi.ps1 -RenderLab $exe -OutDir $out
 ./tests/hybrid/ddgi/Test-Cave.ps1 -RenderLab $exe -OutDir "$out/cave"
+./tests/hybrid/ddgi/Test-MovingLight.ps1 -RenderLab $exe -OutDir "$out/mixed"
+./tests/hybrid/ddgi/Measure-Coverage.ps1 -Directory "$out/ddgi" | Format-Table
 ```
 
 脚本要求新的输出目录，先生成并严格校验 256 帧的 `m5-ddgi` 夹具，再回放 27 个事件。通过 `replay --ddgi` 启用单跳漫反射，关闭时保留原来的常量环境光。保存的 `effective-config.json` 可直接传给下次 `replay --config`。场景和事件沿用 `.rlscene` v1，未新增场景分类。
@@ -32,6 +34,12 @@ $out = "results/renderlab/m5-$(Get-Date -Format yyyyMMdd-HHmmss)"
 CSV 的 `probesTraced` 和 `probesDisabled` 每帧合计 2,048。`probesRelocated` 统计成功重定位的探针，`probesReused` 统计复用完整历史的探针。局部灯发生变化时，`ddgiReset=1`，完整历史复用数必须为零。仅当几何、天空或全局历史也失效时，`ddgiEnvironmentReset=1`，此时天空光和距离矩的复用数 `environmentReused` 也必须为零。连续移动手持灯时，脚本逐帧要求没有旧局部光贡献且仍有有效的环境历史。每个导出帧的 `ray-counts.json` 另记 `ddgiPrimaryRays`，仅计入辐亮度采样，不含验遮挡、定位或穿透重启。
 
 [游戏内固定曝光对照](GAME.md)使用独立客户端，记录稳定画面、调试图和换墙前后的像素差。
+
+## 开窗与移动灯
+
+`Test-MovingLight.ps1` 在开窗双室内保留一盏弱红灯，另一盏红灯移动后熄灭。对照组只把移动灯功率设为 0。逐像素核对两组的绿、蓝和置信度，要求移动期有红光增量，移除首帧及之后红色也完全一致。另一盏灯仍然活跃，可避免因所有灯都被关闭而掩盖旧样本。
+
+`Measure-Coverage.ps1` 读取回放的相机、反向深度和浮点层，输出 `coverage.csv`。非天空像素中没有置信度的点分为近层范围内、仅中层范围内、两层之外和边界不确定四组。边界预留 0.016 格覆盖法线偏移与浮点误差。范围统计不能证明具体射线的遮挡原因。
 
 ## S04 洞口
 

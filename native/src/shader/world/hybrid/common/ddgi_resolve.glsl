@@ -54,9 +54,18 @@ vec4 resolveLevel(uint level, vec3 p, vec3 n) {
     vec3 flux = vec3(0);
     float total = 0.0;
     vec2 uv = octUV(n);
-    for (int corner = 0; corner < 8; ++corner) {
+    // A thin cutout can hide every corner on the facing side of a coarse
+    // cell. Only when both grids would miss, test the nearest probe beyond
+    // each face with a wider tent. Never mix this ring with valid corners.
+    for (int corner = 0; corner < 14; ++corner) {
+        if (corner == 8 && (level == 0u || total > 1e-6)) break;
         ivec3 off = (ivec3(corner) >> ivec3(0, 1, 2)) & 1;
+        if (corner >= 8) {
+            off = ivec3(step(vec3(0.5), f));
+            off[(corner - 8) / 2] = (corner & 1) == 0 ? -1 : 2;
+        }
         ivec3 cell = base + off;
+        if (corner >= 8 && (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, ddgiSize)))) continue;
         uint i = level * ddgiCount + uint(cell.x + 24 * (cell.y + 12 * cell.z));
         uvec2 entry = grid.lookup[i];
         if (entry.y == 0u) continue;
@@ -67,6 +76,7 @@ vec4 resolveLevel(uint level, vec3 p, vec3 n) {
         float d = max(length(delta), 1e-5);
         vec3 dir = delta / d;
         vec3 tri = mix(1.0 - f, f, vec3(off));
+        if (corner >= 8) tri = 1.0 - 0.5 * abs(vec3(off) - f);
         float w = tri.x * tri.y * tri.z * max(dot(n, dir), 0.0);
         if (w <= 1e-6) continue;
         vec2 moments = sampleMoments(id, octUV(-dir));

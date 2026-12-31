@@ -587,6 +587,68 @@ class PresetAssemblyTest {
         assertTrue(has(Pipeline.RAY_TRACING_MODULE_NAME) && has(Pipeline.NRD_MODULE_NAME));
     }
 
+    private static final String HYBRID_DEBUG_VIEWS_BEFORE_DDGI =
+        "enum:off-albedo-normal-depth-sun_vis-motion-material_id-local_light-cluster_density";
+
+    @Test
+    void hybridDdgiIsOptInAndBothProbeViewsUpdateLiveAndSurvivePresetChanges() {
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_NRD_FSR.key);
+        Module module = Pipeline.getHybridModule();
+        AttributeConfig ddgi = Pipeline.findAttribute(module, Pipeline.HYBRID_DDGI_ATTR);
+        AttributeConfig debug = Pipeline.findAttribute(module, Pipeline.HYBRID_DEBUG_VIEW_ATTR);
+        assertNotNull(ddgi);
+        assertEquals("bool", ddgi.type);
+        assertEquals("render_pipeline.false", ddgi.value);
+        assertTrue(ddgi.runtime);
+        assertNotNull(debug);
+        assertEquals(HYBRID_DEBUG_VIEWS_BEFORE_DDGI + "-indirect-probes", debug.type);
+        assertEquals("off", debug.value);
+        assertTrue(debug.runtime);
+
+        Pipeline.INSTANCE.pendingRuntimeChanges.clear();
+        Pipeline.INSTANCE.structuralChange = false;
+        assertTrue(PipelineSettings.setModuleValue(
+            Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_DDGI_ATTR, "render_pipeline.true"));
+        assertFalse(PipelineSettings.setModuleValue(
+            Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_DDGI_ATTR, "render_pipeline.true"));
+        for (String view : List.of("indirect", "probes")) {
+            assertTrue(PipelineSettings.setModuleValue(
+                Pipeline.HYBRID_MODULE_NAME, Pipeline.HYBRID_DEBUG_VIEW_ATTR, view));
+            assertEquals(Map.of(Pipeline.HYBRID_DDGI_ATTR, "render_pipeline.true",
+                Pipeline.HYBRID_DEBUG_VIEW_ATTR, view), Pipeline.INSTANCE.pendingRuntimeChanges);
+            assertFalse(Pipeline.INSTANCE.structuralChange);
+        }
+
+        Pipeline.switchToPresetMode(Presets.RT_NRD.key);
+        assertEquals("render_pipeline.true", builtHybrid(Pipeline.HYBRID_DDGI_ATTR));
+        assertEquals("probes", builtHybrid(Pipeline.HYBRID_DEBUG_VIEW_ATTR));
+        for (String renderer : List.of(Pipeline.PATH_TRACER, Pipeline.FLUX)) {
+            Pipeline.switchRenderer(renderer, Presets.RT_NRD_FSR.key);
+            assertNull(Pipeline.getHybridModule());
+            assertNull(Pipeline.findAttribute(Pipeline.getRayTracingModule(), Pipeline.HYBRID_DDGI_ATTR));
+            assertNull(Pipeline.findAttribute(Pipeline.getRayTracingModule(), Pipeline.HYBRID_DEBUG_VIEW_ATTR));
+        }
+    }
+
+    @Test
+    void olderHybridPresetsKeepValidDebugSelectionsAndLeaveDdgiOff() {
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_NRD.key);
+        Pipeline.StoredAttribute debug = new Pipeline.StoredAttribute();
+        debug.name = Pipeline.HYBRID_DEBUG_VIEW_ATTR;
+        debug.type = HYBRID_DEBUG_VIEWS_BEFORE_DDGI;
+        debug.value = "local_light";
+        Pipeline.PresetStoredModule saved = new Pipeline.PresetStoredModule();
+        saved.entryName = Pipeline.HYBRID_MODULE_NAME;
+        saved.attributes = List.of(debug);
+        PipelineStore.applyPresetModuleOverrides(List.of(saved));
+        assertEquals("render_pipeline.false", builtHybrid(Pipeline.HYBRID_DDGI_ATTR));
+        assertEquals("local_light", builtHybrid(Pipeline.HYBRID_DEBUG_VIEW_ATTR));
+
+        debug.value = "probes"; // Not a choice in the saved enum.
+        PipelineStore.applyPresetModuleOverrides(List.of(saved));
+        assertEquals("local_light", builtHybrid(Pipeline.HYBRID_DEBUG_VIEW_ATTR));
+    }
+
     @Test
     void hybridQualityAndStyleAttributesAreRuntimeWithHighestQualityDefaults() {
         Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_NRD_FSR.key);

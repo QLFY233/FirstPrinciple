@@ -1,5 +1,6 @@
 #include "prism/render/modules/world/hybrid/hybrid_module.hpp"
 
+#include "prism/gpu/physical_device.hpp"
 #include "prism/render/buffers.hpp"
 #include "prism/render/chunks.hpp"
 #include "prism/render/entities.hpp"
@@ -33,6 +34,7 @@ constexpr std::string_view kSunShadowModeAttribute = "render_pipeline.module.hyb
 constexpr std::string_view kTransparentSunShadowsAttribute =
     "render_pipeline.module.hybrid.attribute.transparent_sun_shadows";
 constexpr std::string_view kSoftShadowsAttribute = "render_pipeline.module.hybrid.attribute.soft_shadows";
+constexpr std::string_view kDdgiAttribute = "render_pipeline.module.hybrid.attribute.ddgi";
 constexpr std::string_view kCaveAmbientBrightnessAttribute =
     "render_pipeline.module.hybrid.attribute.cave_ambient_brightness";
 constexpr std::string_view kWaterEffectStrengthAttribute =
@@ -51,6 +53,15 @@ constexpr float kHybridLocalLightGain = 7.5f;
 constexpr uint32_t kLightingFlagTransparentSunShadows = 1u << 0u;
 constexpr uint32_t kLightingFlagSoftShadows = 1u << 1u;
 constexpr uint32_t kLightingFlagRayReconstruction = 1u << 2u;
+constexpr uint32_t kLightingFlagDdgi = 1u << 3u;
+
+struct DdgiStats {
+    uint32_t traced = 0;
+    uint32_t relocated = 0;
+    uint32_t disabled = 0;
+    uint32_t reused = 0;
+};
+static_assert(sizeof(DdgiStats) == 16);
 
 float hybridLocalLumaCpu(const glm::vec3 &c) noexcept {
     return glm::dot(glm::max(c, glm::vec3(0.0f)), glm::vec3(0.2126f, 0.7152f, 0.0722f));
@@ -495,6 +506,14 @@ std::shared_ptr<gpu::DescriptorTable> makeLightingDescriptorTable(const std::sha
             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
         });
     }
+    for (uint32_t binding = 31; binding <= 35; ++binding) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = binding,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
 
     bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
     return builder.build(device);
@@ -556,6 +575,12 @@ std::shared_ptr<gpu::DescriptorTable> makeShadowAtrousDescriptorTable(const std:
             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
         });
     }
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 12,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
     bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
     builder.definePushConstant({
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -725,6 +750,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     hybrid_core::HybridSunShadowMode sunShadowMode = hybrid_core::HybridSunShadowMode::RayQuery;
     bool transparentSunShadows = true;
     bool softShadows = true;
+    bool ddgi = false;
     float caveAmbientBrightness = 1.0f;
     float waterEffectStrength = 1.0f;
     hybrid_core::HybridDebugView debugView = hybrid_core::HybridDebugView::Off;
@@ -741,6 +767,9 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     }
     if (const std::string *v = valueOf(kSoftShadowsAttribute)) {
         softShadows = (*v == kTrue);
+    }
+    if (const std::string *v = valueOf(kDdgiAttribute)) {
+        ddgi = (*v == kTrue);
     }
     if (const std::string *v = valueOf(kCaveAmbientBrightnessAttribute)) {
         parseClampedFloat(*v, kMinCaveAmbientBrightness, kMaxCaveAmbientBrightness, caveAmbientBrightness);
@@ -759,6 +788,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     sunShadowMode_.store(static_cast<uint32_t>(sunShadowMode), std::memory_order_relaxed);
     transparentSunShadows_.store(transparentSunShadows, std::memory_order_relaxed);
     softShadows_.store(softShadows, std::memory_order_relaxed);
+    ddgi_.store(ddgi, std::memory_order_relaxed);
     caveAmbientBrightness_.store(caveAmbientBrightness, std::memory_order_relaxed);
     waterEffectStrength_.store(waterEffectStrength, std::memory_order_relaxed);
     debugView_.store(static_cast<uint32_t>(debugView), std::memory_order_relaxed);
@@ -793,6 +823,11 @@ bool HybridModule::setRuntimeAttribute(const std::string &key, const std::string
     if (key == kSoftShadowsAttribute) {
         if (value != kTrue && value != kFalse) return false;
         softShadows_.store(value == kTrue, std::memory_order_relaxed);
+        return true;
+    }
+    if (key == kDdgiAttribute) {
+        if (value != kTrue && value != kFalse) return false;
+        ddgi_.store(value == kTrue, std::memory_order_relaxed);
         return true;
     }
     if (key == kCaveAmbientBrightnessAttribute) {
@@ -854,6 +889,14 @@ void HybridModule::build() {
     activeLocalLightsCpu_.clear();
     localLightStatsFrameCounter_ = 0u;
     lastReadbackStats_ = {};
+    ddgiWasActive_ = false;
+    ddgiWasRequested_ = false;
+    ddgiReadbacks_ = 0;
+    ddgiResets_ = 0;
+    ddgiAtlas_.reset();
+    ddgiIndirect_.reset();
+    ddgiUpload_.reset();
+    ddgiGrid_.reset();
     resetVisCachePending_ = true;
 
     worldPrepare_->build();
@@ -927,6 +970,12 @@ void HybridModule::preClose() {
     transparentPipeline_ = nullptr;
     clusterMarkPipeline_ = nullptr;
     lightClusterPipeline_ = nullptr;
+    ddgiUpdatePipeline_ = nullptr;
+    ddgiResolvePipeline_ = nullptr;
+    ddgiAtlas_.reset();
+    ddgiIndirect_.reset();
+    ddgiUpload_.reset();
+    ddgiGrid_.reset();
     lightingPipeline_ = nullptr;
     shadowTemporalPipeline_ = nullptr;
     shadowAtrousPipeline_ = nullptr;
@@ -1073,6 +1122,10 @@ void HybridModule::createFrameResources(Framework &framework) {
     constexpr VkImageUsageFlags kStorageSampledUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
     for (Frame &frame : frames_) {
+        frame.ddgiGridBuffer.reset();
+        frame.ddgiStatsBuffer.reset();
+        frame.ddgiStatsPending = false;
+        frame.ddgiReset = false;
         frame.albedoEmission = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
                                                              VK_FORMAT_R8G8B8A8_UNORM, kColorAttachmentUsage);
         frame.normalRoughness = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
@@ -1202,7 +1255,12 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindImage(frame.rawLocalDirect, VK_IMAGE_LAYOUT_GENERAL, 0, 27)
             ->bindImage(frame.outputs[DiffuseAlbedoMetallic], VK_IMAGE_LAYOUT_GENERAL, 0, 28)
             ->bindImage(frame.outputs[SpecularAlbedo], VK_IMAGE_LAYOUT_GENERAL, 0, 29)
-            ->bindImage(frame.outputs[SpecularHitDepth], VK_IMAGE_LAYOUT_GENERAL, 0, 30);
+            ->bindImage(frame.outputs[SpecularHitDepth], VK_IMAGE_LAYOUT_GENERAL, 0, 30)
+            ->bindBuffer(defaultDummySsbo_, 0, 31)
+            ->bindBuffer(defaultDummySsbo_, 0, 32)
+            ->bindBuffer(defaultDummySsbo_, 0, 33)
+            ->bindBuffer(defaultDummySsbo_, 0, 34)
+            ->bindBuffer(defaultTextureMappingBuffer_, 0, 35);
         frame.boundGeometryTables.fill(defaultDummySsbo_->vkBuffer());
 
         frame.shadowTemporalTable = makeShadowTemporalDescriptorTable(device);
@@ -1260,6 +1318,8 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindImage(frame.opaqueRadiance, VK_IMAGE_LAYOUT_GENERAL, 0, 7)
             ->bindImage(frame.opaqueRadiance, VK_IMAGE_LAYOUT_GENERAL, 0, 8)
             ->bindBuffer(frame.denoiseUbo, 0, 9);
+        frame.shadowAtrousStep0Table->bindBuffer(defaultDummySsbo_, 0, 12);
+        frame.shadowAtrousStep1Table->bindBuffer(defaultDummySsbo_, 0, 12);
         frame.boundAtrousFinalImage = frame.opaqueRadiance->vkImage();
 
         frame.transparentTable = makeTransparentDescriptorTable(device);
@@ -1281,6 +1341,53 @@ void HybridModule::createFrameResources(Framework &framework) {
     }
 }
 
+void HybridModule::ensureDdgiResources(Framework &framework, Frame &frame) {
+    if (frame.ddgiGridBuffer) return;
+    using Grid = hybrid_core::DdgiGrid;
+    auto device = framework.device();
+    auto vma = framework.vma();
+    constexpr auto storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (!ddgiAtlas_) {
+        constexpr size_t atlasBytes = 4ull * Grid::count * Grid::probeBytes;
+        const size_t indirectBytes = static_cast<size_t>(width_) * height_ * sizeof(glm::vec4);
+        if (std::max(atlasBytes, indirectBytes) > framework.physicalDevice()->properties().limits.maxStorageBufferRange) {
+            throw std::runtime_error("Hybrid DDGI exceeds the device storage buffer range");
+        }
+        ddgiGrid_ = std::make_unique<Grid>();
+        ddgiUpload_ = std::make_unique<Grid::Frame>();
+        ddgiIndirect_ = gpu::DeviceLocalBuffer::create(vma, device, false, indirectBytes, storage);
+        ddgiAtlas_ = gpu::DeviceLocalBuffer::create(vma, device, false, atlasBytes, storage);
+    }
+
+    frame.ddgiStatsBuffer = gpu::HostVisibleBuffer::create(vma, device, sizeof(DdgiStats), storage);
+    frame.ddgiGridBuffer = gpu::HostVisibleBuffer::create(vma, device, sizeof(Grid::Frame), storage);
+    frame.lightingTable->bindBuffer(frame.ddgiGridBuffer, 0, 31)
+        ->bindBuffer(ddgiAtlas_, 0, 32)
+        ->bindBuffer(ddgiIndirect_, 0, 33)
+        ->bindBuffer(frame.ddgiStatsBuffer, 0, 34);
+    frame.shadowAtrousStep0Table->bindBuffer(ddgiIndirect_, 0, 12);
+    frame.shadowAtrousStep1Table->bindBuffer(ddgiIndirect_, 0, 12);
+}
+
+void HybridModule::readDdgiStats(Frame &frame) {
+    if (!frame.ddgiStatsPending) return;
+    frame.ddgiStatsPending = false;
+    frame.ddgiStatsBuffer->downloadFromBuffer();
+    DdgiStats stats{};
+    std::memcpy(&stats, frame.ddgiStatsBuffer->mappedPtr(), sizeof(stats));
+    if (stats.traced + stats.disabled != hybrid_core::DdgiGrid::budget ||
+        stats.relocated > stats.traced || stats.reused > stats.traced || (frame.ddgiReset && stats.reused > 0)) {
+        throw std::runtime_error("Hybrid DDGI invalid GPU probe counters or stale history");
+    }
+    ++ddgiReadbacks_;
+    if (frame.ddgiReset) ++ddgiResets_;
+    if (ddgiReadbacks_ == 1 || ddgiReadbacks_ % 300u == 0u) {
+        radiante::out() << "[HybridDDGI] traced=" << stats.traced << " relocated=" << stats.relocated
+                        << " disabled=" << stats.disabled << " reused=" << stats.reused
+                        << " samples=" << ddgiReadbacks_ << " resets=" << ddgiResets_ << std::endl;
+    }
+}
+
 void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
     auto vertShader =
         gpu::Shader::create(device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_gbuffer_vert.spv").string());
@@ -1298,6 +1405,10 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_cluster_mark_comp.spv").string());
     auto lightClusterShader = gpu::Shader::create(
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_light_cluster_comp.spv").string());
+    auto ddgiUpdateShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_ddgi_update_comp.spv").string());
+    auto ddgiResolveShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_ddgi_resolve_comp.spv").string());
     auto compShader =
         gpu::Shader::create(device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_lighting_comp.spv").string());
     auto shadowTemporalShader = gpu::Shader::create(
@@ -1486,6 +1597,15 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
                                 .definePipelineLayout(frames_.front().clusterTable)
                                 .build(device);
 
+    ddgiUpdatePipeline_ = gpu::ComputePipelineBuilder{}
+                              .defineShader(ddgiUpdateShader)
+                              .definePipelineLayout(frames_.front().lightingTable)
+                              .build(device);
+    ddgiResolvePipeline_ = gpu::ComputePipelineBuilder{}
+                               .defineShader(ddgiResolveShader)
+                               .definePipelineLayout(frames_.front().lightingTable)
+                               .build(device);
+
     lightingPipeline_ = gpu::ComputePipelineBuilder{}
                             .defineShader(compShader)
                             .definePipelineLayout(frames_.front().lightingTable)
@@ -1614,6 +1734,7 @@ void HybridModule::render(HybridModuleContext &context) {
     Frame &frame = frames_[frameIndex];
 
     // Non-blocking async stats readback from the previous GPU execution of this exact frame slot (zero vkDeviceWaitIdle).
+    readDdgiStats(frame);
     if (frame.localStatsPendingReadback && frame.localStatsBuffer != nullptr) {
         frame.localStatsBuffer->downloadFromBuffer();
         if (const auto *statsPtr =
@@ -1784,6 +1905,7 @@ void HybridModule::render(HybridModuleContext &context) {
     const auto &activeTexMapBuf = (texMapBuf != nullptr) ? texMapBuf : defaultTextureMappingBuffer_;
     if (activeTexMapBuf != nullptr && frame.boundTextureMappingBuffer != activeTexMapBuf->vkBuffer()) {
         frame.gbufferTable->bindBuffer(activeTexMapBuf, 0, 3);
+        frame.lightingTable->bindBuffer(activeTexMapBuf, 0, 35);
         frame.boundTextureMappingBuffer = activeTexMapBuf->vkBuffer();
     }
 
@@ -1799,6 +1921,16 @@ void HybridModule::render(HybridModuleContext &context) {
     if (transparentSunShadows) lightingFlags |= kLightingFlagTransparentSunShadows;
     if (softShadows) lightingFlags |= kLightingFlagSoftShadows;
     if (frame.rayReconstruction) lightingFlags |= kLightingFlagRayReconstruction;
+    const bool ddgiRequested = ddgi_.load(std::memory_order_relaxed);
+    const bool runDdgi = ddgiRequested && hasGeometryTables;
+    if (runDdgi) lightingFlags |= kLightingFlagDdgi;
+    if (ddgiRequested != ddgiWasRequested_ || runDdgi != ddgiWasActive_) {
+        radiante::out() << "[HybridDDGI] enabled=" << (runDdgi ? 1 : 0)
+                        << " requested=" << (ddgiRequested ? 1 : 0)
+                        << " ready=" << (hasGeometryTables ? 1 : 0)
+                        << " size=" << width_ << "x" << height_ << std::endl;
+    }
+    ddgiWasRequested_ = ddgiRequested;
 
     HybridLightingUniforms lightingUniforms{};
     lightingUniforms.rasterViewProjInv = rasterViewProjInv;
@@ -2670,6 +2802,39 @@ void HybridModule::render(HybridModuleContext &context) {
             frame.boundGeometryTables[t] = geomTables[t]->vkBuffer();
         }
     }
+
+    if (runDdgi) {
+        ensureDdgiResources(*framework, frame);
+        const uint32_t mode = (lightingUniforms.sunShadowMode << 8u) |
+                              (lightingFlags & kLightingFlagTransparentSunShadows);
+        frame.ddgiReset = !ddgiWasActive_ || sceneInvalidated || primaryDirJumped ||
+                          localLightHistoryChanged || buffers->heldLightHistoryReset() ||
+                          ddgiPreviousFlags_ != mode || ddgiPreviousSky_ != skyUbo.skyType ||
+                          std::abs(ddgiPreviousRain_ - skyUbo.rainGradient) > 0.1f;
+        ddgiPreviousFlags_ = mode;
+        ddgiPreviousSky_ = skyUbo.skyType;
+        ddgiPreviousRain_ = skyUbo.rainGradient;
+        ddgiGrid_->schedule(cameraPos, frame.ddgiReset, *ddgiUpload_);
+        frame.ddgiGridBuffer->uploadToBuffer(ddgiUpload_.get());
+        DdgiStats zero{};
+        frame.ddgiStatsBuffer->uploadToBuffer(&zero);
+        frame.ddgiStatsPending = true;
+
+        // The atlas and indirect output are shared across submissions. Wait for
+        // previous compute readers, including the final denoising pass, before reuse.
+        cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                           kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        cmd->bindDescriptorTable(frame.lightingTable, VK_PIPELINE_BIND_POINT_COMPUTE)
+            ->bindComputePipeline(ddgiUpdatePipeline_);
+        vkCmdDispatch(vkCmd, hybrid_core::DdgiGrid::budget, 1u, 1u);
+        cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT);
+        GpuProfiler::mark(vkCmd, "hybrid:ddgi_update");
+        cmd->bindComputePipeline(ddgiResolvePipeline_);
+        vkCmdDispatch(vkCmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
+        cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT);
+        GpuProfiler::mark(vkCmd, "hybrid:ddgi_resolve");
+    }
+    ddgiWasActive_ = runDdgi;
 
     cmd->bindDescriptorTable(frame.lightingTable, VK_PIPELINE_BIND_POINT_COMPUTE)
         ->bindComputePipeline(lightingPipeline_);

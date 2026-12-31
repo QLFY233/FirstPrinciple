@@ -1,3 +1,20 @@
+#ifndef DDGI_GRID_BINDING
+#define DDGI_GRID_BINDING 17
+#define DDGI_ATLAS_BINDING 18
+#endif
+
+const float DDGI_TRACE_RANGE = 64.0;
+const uint DDGI_TRANSPORT = 0u;
+const uint DDGI_INTERPOLATION = 1u;
+const uint DDGI_OCCUPANCY = 2u;
+
+struct DdgiHit {
+    float distanceHit;
+    vec3 outwardNormal;
+    vec3 albedo;
+    vec3 transmission;
+};
+
 // See hybrid_core/ddgi_grid.hpp. The receiver reads only completed banks.
 const ivec3 ddgiSize = ivec3(24, 12, 24);
 const uint ddgiCount = 6912u;
@@ -7,12 +24,12 @@ struct DdgiProbe {
     uint moments[196]; // mean distance and mean squared distance
 };
 
-layout(std430, set = 0, binding = 17) readonly buffer DdgiFrame {
+layout(std430, set = 0, binding = DDGI_GRID_BINDING) readonly buffer DdgiFrame {
     vec4 origin[2];
     uvec2 lookup[13824];
     uint work[2048];
 } grid;
-layout(std430, set = 0, binding = 18) buffer DdgiAtlas {
+layout(std430, set = 0, binding = DDGI_ATLAS_BINDING) buffer DdgiAtlas {
     DdgiProbe probes[];
 };
 

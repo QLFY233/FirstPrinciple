@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/shared.hpp"
+#include "hybrid_core/ddgi_grid.hpp"
 #include "hybrid_core/frame_contract.hpp"
 #include "hybrid_core/local_light_contract.hpp"
 #include "prism/all_extern.hpp"
@@ -111,6 +112,10 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         std::shared_ptr<gpu::HostVisibleBuffer> clusterUboBuffer;
         std::shared_ptr<gpu::HostVisibleBuffer> localStatsBuffer;
         bool localStatsPendingReadback = false;
+        std::shared_ptr<gpu::HostVisibleBuffer> ddgiGridBuffer;
+        std::shared_ptr<gpu::HostVisibleBuffer> ddgiStatsBuffer;
+        bool ddgiStatsPending = false;
+        bool ddgiReset = false;
         std::shared_ptr<gpu::DescriptorTable> gbufferTable;
         std::shared_ptr<gpu::DescriptorTable> clusterMarkTable;
         std::shared_ptr<gpu::DescriptorTable> clusterTable;
@@ -167,6 +172,8 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
 
     void createRenderPass(const std::shared_ptr<gpu::Device> &device);
     void createFrameResources(Framework &framework);
+    void ensureDdgiResources(Framework &framework, Frame &frame);
+    void readDdgiStats(Frame &frame);
     void createPipelines(const std::shared_ptr<gpu::Device> &device);
     void render(HybridModuleContext &context);
 
@@ -177,6 +184,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::atomic<uint32_t> sunShadowMode_{static_cast<uint32_t>(hybrid_core::HybridSunShadowMode::RayQuery)};
     std::atomic<bool> transparentSunShadows_{true};
     std::atomic<bool> softShadows_{true};
+    std::atomic<bool> ddgi_{false};
     std::atomic<float> caveAmbientBrightness_{1.0f};
     std::atomic<float> waterEffectStrength_{1.0f};
     std::atomic<uint32_t> debugView_{static_cast<uint32_t>(hybrid_core::HybridDebugView::Off)};
@@ -216,6 +224,8 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::shared_ptr<gpu::GraphicsPipeline> transparentPipeline_;
     std::shared_ptr<gpu::ComputePipeline> clusterMarkPipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightClusterPipeline_;
+    std::shared_ptr<gpu::ComputePipeline> ddgiUpdatePipeline_;
+    std::shared_ptr<gpu::ComputePipeline> ddgiResolvePipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
     std::shared_ptr<gpu::ComputePipeline> shadowTemporalPipeline_;
     std::shared_ptr<gpu::ComputePipeline> shadowAtrousPipeline_;
@@ -241,6 +251,19 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::vector<hybrid_core::HybridLocalLight> activeLocalLightsCpu_;
     uint64_t localLightStatsFrameCounter_ = 0u;
     hybrid_core::HybridLocalLightStats lastReadbackStats_{};
+
+    // Ordered by the world compute queue. Each frame slot owns only its upload and readback buffers.
+    std::unique_ptr<hybrid_core::DdgiGrid> ddgiGrid_;
+    std::unique_ptr<hybrid_core::DdgiGrid::Frame> ddgiUpload_;
+    std::shared_ptr<gpu::DeviceLocalBuffer> ddgiAtlas_;
+    std::shared_ptr<gpu::DeviceLocalBuffer> ddgiIndirect_;
+    bool ddgiWasActive_ = false;
+    bool ddgiWasRequested_ = false;
+    uint32_t ddgiReadbacks_ = 0;
+    uint32_t ddgiResets_ = 0;
+    uint32_t ddgiPreviousSky_ = ~0u;
+    uint32_t ddgiPreviousFlags_ = 0;
+    float ddgiPreviousRain_ = 0.0f;
 
     std::vector<Frame> frames_;
     std::vector<std::shared_ptr<WorldModuleContext>> contexts_;

@@ -11,6 +11,7 @@ const uint HYBRID_SUN_SHADOW_SIMPLE = 2u;
 const uint HYBRID_LIGHTING_FLAG_TRANSPARENT_SUN_SHADOWS = 1u << 0u;
 const uint HYBRID_LIGHTING_FLAG_SOFT_SHADOWS = 1u << 1u;
 const uint HYBRID_LIGHTING_FLAG_RAY_RECONSTRUCTION = 1u << 2u;
+const uint HYBRID_LIGHTING_FLAG_DDGI = 1u << 3u;
 
 const uint HYBRID_DEBUG_OFF = 0u;
 const uint HYBRID_DEBUG_ALBEDO = 1u;
@@ -21,6 +22,8 @@ const uint HYBRID_DEBUG_MOTION = 5u;
 const uint HYBRID_DEBUG_MATERIAL_ID = 6u;
 const uint HYBRID_DEBUG_LOCAL_LIGHT = 7u;
 const uint HYBRID_DEBUG_CLUSTER_DENSITY = 8u;
+const uint HYBRID_DEBUG_INDIRECT = 9u;
+const uint HYBRID_DEBUG_PROBES = 10u;
 
 const float HYBRID_MAX_ENCODED_EMISSION = 16.0;
 const float HYBRID_INV_PI = 0.31830988618;
@@ -37,7 +40,8 @@ vec3 hybridSkyRadiance(vec3 viewDir,
                        vec4 horizonColor,
                        vec3 sunDir,
                        uint skyType,
-                       float rainGradient) {
+                       float rainGradient,
+                       bool includeSun) {
     float rain = clamp(rainGradient, 0.0, 1.0);
     if (skyType == 0u) {
         // Nether: warm ambient haze.
@@ -71,11 +75,22 @@ vec3 hybridSkyRadiance(vec3 viewDir,
 
     vec3 sky = mix(horizon, zenith, pow(upT, 0.55));
 
+    if (!includeSun) return hybridSanitizeRadiance(sky);
+
     // Subtle solar disc / aureole in clear overworld daylight.
     float sunCos = max(dot(normalize(viewDir), sunDir), 0.0);
     float sunGlow = (pow(sunCos, 64.0) * 0.45 + smoothstep(0.9992, 0.99985, sunCos) * 6.0) * dayFactor * (1.0 - rain);
     sky += vec3(1.0, 0.92, 0.78) * sunGlow;
     return hybridSanitizeRadiance(sky);
+}
+
+vec3 hybridSkyRadiance(vec3 viewDir,
+                       vec3 skyBaseColor,
+                       vec4 horizonColor,
+                       vec3 sunDir,
+                       uint skyType,
+                       float rainGradient) {
+    return hybridSkyRadiance(viewDir, skyBaseColor, horizonColor, sunDir, skyType, rainGradient, true);
 }
 
 // Evaluates linear HDR surface radiance (direct sun/moon Lambertian with RGB transmission + direct local lights +
@@ -95,7 +110,9 @@ vec3 hybridShadeSurface(vec3 albedo,
                         float moonBrightness,
                         float emissionBrightness,
                         float skyLight,
-                        float caveAmbientScale) {
+                        float caveAmbientScale,
+                        bool ddgiEnabled,
+                        vec4 indirectLight) {
     float rain = clamp(rainGradient, 0.0, 1.0);
     float rainAtten = 1.0 - 0.65 * rain;
     float sunScale = (sunBrightness > 0.0) ? sunBrightness : 1.0;
@@ -131,7 +148,7 @@ vec3 hybridShadeSurface(vec3 albedo,
             skyFill = mix(skyFill, skyBaseColor * mix(0.08, 0.42, dayFactor), 0.25);
         }
         vec3 openSkyAmbient = mix(groundFill, skyFill, N.y * 0.5 + 0.5);
-        vec3 sealedCaveFloor = vec3(0.0025, 0.0028, 0.0038) * clamp(caveAmbientScale, 0.0, 10.0);
+        vec3 sealedCaveFloor = vec3(0.0025, 0.0028, 0.0038) * (ddgiEnabled ? 0.0 : clamp(caveAmbientScale, 0.0, 10.0));
         ambient = albedo * mix(sealedCaveFloor, openSkyAmbient, skyFactor);
     } else if (skyType == 0u) {
         // Nether hemisphere ambient.
@@ -145,12 +162,40 @@ vec3 hybridShadeSurface(vec3 albedo,
         ambient = albedo * mix(botFill, topFill, N.y * 0.5 + 0.5);
     }
 
+    // Signed confidence selects one grid level. A valid black sample is still authoritative.
+    // Missing probes retain sky-light occlusion, without adding the stylized cave floor.
+    if (ddgiEnabled) {
+        if (indirectLight.w != 0.0) ambient = indirectLight.rgb;
+        else if (skyType != 1u) ambient *= skyFactor;
+    }
+
     float emitVal = max(emission, 0.0);
     // Glowing texels self-dominate instead of catching full sunlight/local light on top of their emission (pt_material).
     float litShare = mix(1.0, 0.25, clamp(emitVal, 0.0, 1.0));
     vec3 emissive = albedo * emitVal * 2.5 * emitScale;
     vec3 localTerm = max(directLocal, vec3(0.0));
     return hybridSanitizeRadiance((direct + localTerm + ambient) * litShare + emissive);
+}
+
+vec3 hybridShadeSurface(vec3 albedo,
+                        vec3 N,
+                        float emission,
+                        vec3 sunDir,
+                        vec3 sunVisibility,
+                        vec3 moonVisibility,
+                        vec3 directLocal,
+                        vec3 skyBaseColor,
+                        vec4 horizonColor,
+                        uint skyType,
+                        float rainGradient,
+                        float sunBrightness,
+                        float moonBrightness,
+                        float emissionBrightness,
+                        float skyLight,
+                        float caveAmbientScale) {
+    return hybridShadeSurface(albedo, N, emission, sunDir, sunVisibility, moonVisibility, directLocal, skyBaseColor,
+                              horizonColor, skyType, rainGradient, sunBrightness, moonBrightness, emissionBrightness,
+                              skyLight, caveAmbientScale, false, vec4(0.0));
 }
 
 vec3 hybridShadeSurface(vec3 albedo,

@@ -293,6 +293,10 @@ bool applySceneParamOverride(HybridSceneParams &params,
             errorOut = "Invalid value for debug.view: '" + val + "'.";
             return false;
         }
+        if (parsed == HybridDebugView::Indirect || parsed == HybridDebugView::Probes) {
+            errorOut = "Game-only debug.view '" + val + "'. Use replay --ddgi --dump-frames for indirect.bin.";
+            return false;
+        }
         params.debugView = val;
         return true;
     }

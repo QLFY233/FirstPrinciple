@@ -27,6 +27,8 @@ enum class HybridDebugView : uint32_t {
     MaterialId = 6u,
     LocalLight = 7u,
     ClusterDensity = 8u,
+    Indirect = 9u,
+    Probes = 10u,
 };
 
 inline bool parseHybridSunShadowMode(std::string_view text, HybridSunShadowMode &out) noexcept {
@@ -91,6 +93,10 @@ inline bool parseHybridDebugView(std::string_view text, HybridDebugView &out) no
         out = HybridDebugView::ClusterDensity;
         return true;
     }
+    if (text == "indirect" || text == "probes") {
+        out = text == "indirect" ? HybridDebugView::Indirect : HybridDebugView::Probes;
+        return true;
+    }
     return false;
 }
 
@@ -105,6 +111,8 @@ inline std::string_view hybridDebugViewName(HybridDebugView view) noexcept {
         case HybridDebugView::MaterialId: return "material_id";
         case HybridDebugView::LocalLight: return "local_light";
         case HybridDebugView::ClusterDensity: return "cluster_density";
+        case HybridDebugView::Indirect: return "indirect";
+        case HybridDebugView::Probes: return "probes";
     }
     return "off";
 }

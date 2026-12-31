@@ -468,7 +468,7 @@ abstract class SettingsRows extends SettingsUpscalerRows {
                 value -> stage("emissionBrightness", value)));
         if (hybrid() && Pipeline.getHybridModule() != null) {
             group("hybrid_style");
-            addRows(tunable(Tunable.HYBRID_CAVE_AMBIENT, false));
+            addRows(hybridDdgiOption(), tunable(Tunable.HYBRID_CAVE_AMBIENT, false));
         }
         group("light_sources");
         addAdvanced(
@@ -667,6 +667,24 @@ abstract class SettingsRows extends SettingsUpscalerRows {
     }
 
     /** Hybrid RT soft shadows and spatiotemporal denoising for sun, moon, and local lights. */
+    private OptionInstance<Boolean> hybridDdgiOption() {
+        String stored = PipelineSettings.getModuleValue(Pipeline.HYBRID_MODULE_NAME,
+            Pipeline.HYBRID_DDGI_ATTR);
+        if (stored == null) {
+            return null;
+        }
+        if (this.pendingHybridDdgi == null) {
+            this.pendingHybridDdgi = "render_pipeline.true".equals(stored);
+        }
+        return OptionInstance.createBoolean("options.radiante.hybrid_ddgi",
+            tooltip("options.radiante.hybrid_ddgi"),
+            this.pendingHybridDdgi,
+            value -> {
+                this.pendingHybridDdgi = value;
+                refreshQualityLater();
+            });
+    }
+
     private OptionInstance<Boolean> hybridSoftShadowsOption() {
         String stored = PipelineSettings.getModuleValue(Pipeline.HYBRID_MODULE_NAME,
             Pipeline.HYBRID_SOFT_SHADOWS_ATTR);

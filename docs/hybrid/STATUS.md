@@ -6,7 +6,7 @@
 
 | 字段 | 当前值 |
 |---|---|
-| 当前里程碑 | M0–M4 已通过（M3d 的 DLSS 对照待补）· **M5 单跳 DDGI 离屏回归通过，游戏内尚未接入** |
+| 当前里程碑 | M0–M4 已通过（M3d 的 DLSS 对照待补）· **M5 单跳 DDGI 离屏回归通过，游戏内接入中** |
 | 当前任务 | [M5 采光和间接光](experiments/20261231-M5-ddgi-renderlab.md)，双室、洞口、真实区块已离屏回放。游戏画质基线仍为 [M4](experiments/20261231-M4-lighting-regression.md)，[Hybrid RR 四档对照](experiments/20261231-hybrid-rr-gpu.md)已完成。 |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
@@ -82,13 +82,13 @@
 
 ## 当前阻塞 / 未验证项（BLOCKED）
 
-- 用户要求暂不启动游戏测试，直至明确允许。M5 的 L2/L3 实测、实机性能与旧游戏用例均暂停。可继续云构建和独立离屏验证。
+- 2027-01-01 已获游戏测试授权。M5 仅在隔离实例运行，L2/L3 画质和关 FG 实机性能待验收。
 - M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照。PT 的 RR 已在隔离实例出图，Hybrid RR 已实测，运动拖影待连续帧验证，XeSS 未验证。
 - `voxy_mc_26_4`: Voxy 尚无 MC 26.4.1 发布版本，M7 前复查。
 
 ## 下一步 · M5（采光与间接光 DDGI）
 
-优先解决移动灯连续全量失效和树冠缺样，在固定曝光下复测双室、洞口与真实快照。随后将探针更新和查询接入 `HybridModule`，按[渲染指南](guides/rendering-and-lod.md)独立验证多跳和受限暗部辅助。允许游戏测试后再跑 `d03`、`d03b`、`d04` 和主路线。
+将探针更新和查询接入 `HybridModule`，默认关闭。先在固定曝光下对照 `d03`、`d03b`、`d04`，再验证主路线。继续解决移动灯连续全量失效和树冠缺样，复测双室、洞口与真实快照，并按[渲染指南](guides/rendering-and-lod.md)独立验证多跳和受限暗部辅助。
 
 
 [通用渲染与天气设计决策](experiments/20261230-weather-rendering-principles.md)已将无场景标签的 RenderLab 验收纳入计划。[天气与体积云](guides/weather-and-clouds.md)覆盖原版天气约束、立体积雨云和分阶段优化。云与云影零硬件光追，雾仅近景精细光束可追加限额查询。均待实现，末地天空风格待定，云雾、晴雨和灯海增量尚未实测。

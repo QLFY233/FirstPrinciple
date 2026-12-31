@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Hybrid has an experimental **Indirect Light (DDGI)** switch under Lighting. It is off by default. Enabling it replaces ambient fill with a single bounce of diffuse lighting.
 - On Linux with an NVIDIA card the game no longer closes at start-up, right after `Enabling optional FeatureSet`. NVIDIA's DLSS library needs more stack than Java gives the game on Linux; it is now called with enough. Until you update, the Java argument `-Xss4M` does the same.
 
 ## [1.4.0] - 2026-12-27

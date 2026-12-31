@@ -44,6 +44,10 @@ layout(std140, set = 0, binding = 11) uniform SkyUniformBuffer {
     SkyUBO skyUBO;
 };
 
+layout(std430, set = 0, binding = 12) readonly buffer DdgiLighting {
+    vec4 indirect[];
+};
+
 layout(push_constant) uniform HybridAtrousPushConstants {
     uint stepSize;    // 1 on step 0, 2 on step 1
     uint isFinalPass; // 0 = write Pong sun/local, 1 = shade & write opaqueRadiance or outputs[Radiance]
@@ -194,10 +198,14 @@ void main() {
     if (denoiseUBO.debugView == HYBRID_DEBUG_OFF) {
         // Options.emissionBrightness defaults to 12 (sent as 0.12 in WorldUBO); normalize so default == 1.0x.
         float emitScale = (worldUBO.emissionBrightness > 0.0) ? (worldUBO.emissionBrightness / 0.12) : 1.0;
+        // GI is reconstructed independently. Never feed it through the direct-light history.
+        bool ddgiEnabled = (denoiseUBO.lightingFlags & HYBRID_LIGHTING_FLAG_DDGI) != 0u;
+        vec4 gi = vec4(0.0);
+        if (ddgiEnabled) gi = indirect[uint(px.y) * denoiseUBO.width + uint(px.x)];
         radiance = hybridShadeSurface(albedo, N_p, emission, sunDir, sunVisFinal, moonVisFinal, filteredLocal,
                                       skyUBO.baseColor, skyUBO.horizonColor, skyUBO.skyType, skyUBO.rainGradient,
                                       worldUBO.sunBrightness, worldUBO.moonBrightness, emitScale, skyLight,
-                                      denoiseUBO.styleParams.x);
+                                      denoiseUBO.styleParams.x, ddgiEnabled, gi);
     } else {
         radiance = hybridDebugVisualize(denoiseUBO.debugView, false, albedo, N_p, depth_p, filteredSun, vec2(0.0),
                                         matId_p, filteredLocal, vec3(0.0));

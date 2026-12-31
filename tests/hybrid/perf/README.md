@@ -13,6 +13,9 @@
 $info = (Get-ChildItem "downloads/$runId" -Recurse -Filter build-info.json -File).FullName
 ./tests/hybrid/perf/Invoke-Perf.ps1 -BuildInfo $info
 ./tests/hybrid/perf/Invoke-Perf.ps1 -BuildInfo $info -Mode Native -Scene forest,rain -Rounds 3
+# 同一构建、同一隔离实例，单独改变 DDGI
+./tests/hybrid/perf/Invoke-Perf.ps1 -BuildInfo $info -Mode Native -Scene forest,rain -Ddgi Off
+./tests/hybrid/perf/Invoke-Perf.ps1 -BuildInfo $info -Mode Native -Scene forest,rain -Ddgi On
 # Hybrid RR 版本，另需锁定的 nvngx_dlssd.dll
 ./tests/hybrid/perf/Invoke-Perf.ps1 -BuildInfo $info -McRoot (Resolve-Path results/m4fix).Path -Mode RRMatrix -Scene coast,forest,nether -Seconds 17
 ./tests/hybrid/perf/Test-Perf.ps1
@@ -21,6 +24,8 @@ $info = (Get-ChildItem "downloads/$runId" -Recurse -Filter build-info.json -File
 `-Mode Both` 默认每轮交替先后顺序，`-Mode Quality` 仅测 DLSS 质量 SR。默认每场景 31 秒，`-Seconds 5` 只用于快检。帧时缓冲上限 30,000 个间隔，超限拒收。设置在启动前备份，退出时还原。强制中断后可用结果目录的 `before-*` 文件核对。截图、存档、原始记录、启动参数均留在本机，禁止打包上传整个目录。
 
 `RRMatrix` 首轮依次测 `DlaaRR`、`DlaaSR`、`Native`、`QualityRR`，偶数轮逆序。各档也可单独指定。检查最后一次 NGX 创建、配置、内部尺寸、抖动、GPU 模块耗时与软影降噪路径。RR 保留软影采样，跳过 Hybrid 自带降噪。用 `<run>.yaml` 与 `<run>.properties` 核对保存值，FG 和 VSync 以运行日志为准。短测仅供选档，回归判断仍需多轮。
+
+`-Ddgi Default` 兼容旧构建，要求 DDGI 未运行。`On` 和 `Off` 会明确设置并核对保存值。开启后还须核对内部尺寸、启用状态和探针回读，预热后的每个 GPU 窗口都要同时有正值的 `hybrid:ddgi_update` 和 `hybrid:ddgi_resolve`。关闭时出现任一计时均拒收。
 
 ## 场景契约
 

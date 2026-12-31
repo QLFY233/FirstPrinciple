@@ -6,6 +6,7 @@ param(
     [ValidateSet('Native','Quality','Both','DlaaSR','DlaaRR','QualityRR','RRMatrix')][string]$Mode = 'Both',
     [ValidateRange(1,9)][int]$Rounds = 1,
     [ValidateRange(5,60)][int]$Seconds = 31,
+    [ValidateSet('Default','Off','On')][string]$Ddgi = 'Default',
     [string[]]$Scene = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -97,6 +98,9 @@ try {
             $attributes = 'sun_shadow_mode:ray_query','transparent_sun_shadows:render_pipeline.true',
                 'cave_ambient_brightness:1.0','water_effect_strength:1.0','debug_view:off'
             if ($checkShadow) { $attributes += 'soft_shadows:render_pipeline.true' }
+            if ($Ddgi -ne 'Default') {
+                $attributes += 'ddgi:render_pipeline.' + ($Ddgi -eq 'On').ToString().ToLowerInvariant()
+            }
             foreach ($setting in $attributes) {
                 $steps += "$($t):pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute.$setting"
                 $t += 2
@@ -153,7 +157,7 @@ try {
                 Copy-Item -LiteralPath "$game/screenshots/$($tag)_$label.png" -Destination "$out/$label.png"
             }
             [ordered]@{ schema=1; routeSha256=(Get-FileHash "$out/route.json").Hash; dlssSha256=$dlss
-                dlssdSha256=$dlssd; checkShadow=$checkShadow; entries=$plan } |
+                dlssdSha256=$dlssd; checkShadow=$checkShadow; ddgi=$Ddgi; entries=$plan } |
                 ConvertTo-Json -Depth 5 | Set-Content "$out/plan.json"
             & "$PSScriptRoot/Measure-Perf.ps1" -Directory $out
         }

@@ -306,7 +306,8 @@ final class PipelineStore {
                 if (!Objects.equals(attributeConfig.name, storedAttribute.name)) {
                     continue;
                 }
-                if (storedAttribute.type != null && !Objects.equals(attributeConfig.type, storedAttribute.type)) {
+                if (storedAttribute.type != null && !Objects.equals(attributeConfig.type, storedAttribute.type)
+                        && !isEarlierHybridDebugView(module, attributeConfig, storedAttribute)) {
                     continue;
                 }
 
@@ -314,6 +315,14 @@ final class PipelineStore {
                 break;
             }
         }
+    }
+
+    // The enum type includes every choice. Appending a new debug view keeps earlier selections valid.
+    private static boolean isEarlierHybridDebugView(Module module, AttributeConfig current, StoredAttribute saved) {
+        return Pipeline.HYBRID_MODULE_NAME.equals(module.name)
+            && Pipeline.HYBRID_DEBUG_VIEW_ATTR.equals(current.name)
+            && saved.type.startsWith("enum:") && current.type.startsWith(saved.type + "-")
+            && saved.value != null && List.of(saved.type.substring(5).split("-")).contains(saved.value);
     }
 
     static void savePipeline() {

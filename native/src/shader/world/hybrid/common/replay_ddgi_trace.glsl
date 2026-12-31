@@ -25,22 +25,10 @@ const uint DDGI_USE_COLOR = 1u;
 const uint DDGI_USE_TEXTURE = 2u;
 const uint DDGI_CUTOUT = 1u << 8u;
 const uint DDGI_TRANSLUCENT = 1u << 9u;
-const float DDGI_TRACE_RANGE = 64.0;
-const uint DDGI_TRANSPORT = 0u;
-const uint DDGI_INTERPOLATION = 1u;
-const uint DDGI_OCCUPANCY = 2u;
-
-struct DdgiReplayHit {
-    float distanceHit;
-    vec3 outwardNormal;
-    vec3 albedo;
-    vec3 transmission;
-};
-
 // Resolve a *committed* nearest triangle at a time. Ray query candidates are unordered:
 // multiplying every transparent candidate would also tint hits in front of a pane.
-bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiReplayHit hit) {
-    hit = DdgiReplayHit(maxT, vec3(0.0), vec3(0.0), vec3(1.0));
+bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiHit hit) {
+    hit = DdgiHit(maxT, vec3(0.0), vec3(0.0), vec3(1.0));
     float minT = 0.0001;
     for (uint layer = 0u; layer < 16u; ++layer) {
         if (minT >= maxT) return false;
@@ -104,78 +92,23 @@ bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiRepla
     return true;
 }
 
-bool ddgiClosest(vec3 origin, vec3 dir, float maxT, out float distanceHit, out vec3 outwardNormal) {
-    DdgiReplayHit hit;
-    bool found = ddgiFindSurface(origin, dir, maxT, DDGI_OCCUPANCY, hit);
-    distanceHit = hit.distanceHit;
-    outwardNormal = hit.outwardNormal;
-    return found;
+const uint DDGI_SHADOW = DDGI_TRANSPORT;
+#define DDGI_CLUSTER uCluster
+#define DDGI_CLUSTERS uClusters
+#define DDGI_LIGHTS uLocalLights
+
+mat4 ddgiViewProj() { return inverse(ubo.invViewProj); }
+
+void ddgiLightRay(HybridLocalLight light, vec3 dir, float d, out vec3 shadowDir, out float tMax) {
+    shadowDir = dir;
+    tMax = hybridLocalShadowTMax(d, light.colorRadius.w);
 }
 
-vec3 ddgiVisibility(vec3 origin, vec3 dir, float maxT) {
-    DdgiReplayHit hit;
-    if (ddgiFindSurface(origin, dir, maxT, DDGI_TRANSPORT, hit)) return vec3(0.0);
-    return hit.transmission;
-}
-
-// Screen-space clusters cover primary visibility only. A probe ray can hit an unmarked
-// depth slice or a surface behind the camera even when there are active lights nearby.
-bool ddgiLightCluster(vec3 pos, out HybridCluster cluster) {
-    vec4 clip = inverse(ubo.invViewProj) * vec4(pos, 1.0);
-    if (clip.w <= 0.0 || any(greaterThanEqual(abs(clip.xy), vec2(clip.w)))) return false;
-    float depth = -(uCluster.rasterView * vec4(pos, 1.0)).z;
-    if (depth < uCluster.zNear || depth > uCluster.zFar) return false;
-    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
-    uvec2 tile = uvec2(uv * vec2(uCluster.screenWidth, uCluster.screenHeight)) / HYBRID_CLUSTER_TILE_SIZE;
-    if (tile.x >= uCluster.gridX || tile.y >= uCluster.gridY || uCluster.gridZ == 0u) return false;
-    uint slice = hybridClusterSliceFromDepth(depth, uCluster.zNear, uCluster.logDepthScale,
-                                             uCluster.logDepthBias, uCluster.gridZ);
-    cluster = uClusters[(slice * uCluster.gridY + tile.y) * uCluster.gridX + tile.x];
-    return cluster.count > 0u && cluster.count <= HYBRID_CLUSTER_MAX_LIGHTS;
-}
-
-vec3 ddgiLocalIrradiance(vec3 pos, vec3 normal) {
-    uint count = min(uCluster.activeLightCount, HYBRID_MAX_ACTIVE_LIGHTS);
-    if (count == 0u || uCluster.maxLocalRaysPerPx == 0u) return vec3(0.0);
-
-    HybridCluster cluster;
-    bool clustered = count > HYBRID_CLUSTER_MAX_LIGHTS && ddgiLightCluster(pos, cluster);
-    uint candidates = clustered ? cluster.count : min(count, HYBRID_CLUSTER_MAX_LIGHTS);
-    // Outside a populated cluster, rotate through a bounded subset of the M4 active list.
-    uint first = count <= HYBRID_CLUSTER_MAX_LIGHTS ? 0u :
-        hybridHashU32(gl_GlobalInvocationID.x ^ (gl_GlobalInvocationID.y * 0x9e3779b9u) ^ uCluster.frameIndex) % count;
-    float bestScore = 0.0;
-    vec3 best = vec3(0.0);
-    vec3 bestDir = vec3(0.0);
-    float bestT = 0.0;
-    for (uint i = 0u; i < candidates; ++i) {
-        uint idx = clustered ? hybridUnpackClusterLightIndex(cluster.packedIdx, i) : (first + i) % count;
-        if (idx >= count) continue;
-        HybridLocalLight light = uLocalLights[idx];
-        vec3 delta = light.posRange.xyz - pos;
-        float d = length(delta);
-        if (d < 1e-4 || d >= light.posRange.w) continue;
-        vec3 dir = delta / d;
-        float cosine = dot(normal, dir);
-        if (cosine <= 0.0) continue;
-        float gain = cosine * hybridEvalLightEmitterDir(light, dir) * hybridLightRangeFade(d, light.posRange.w)
-                   * hybridEvalLightFalloff(hybridLightFalloffMode(light), d, light.colorRadius.w);
-        vec3 incident = max(light.colorRadius.rgb, vec3(0.0)) * gain;
-        float score = hybridLocalLuma(incident) * max(light.priorityBias, 1e-3);
-        if (score > bestScore) {
-            bestScore = score;
-            best = incident;
-            bestDir = dir;
-            bestT = hybridLocalShadowTMax(d, light.colorRadius.w);
-        }
-    }
-    if (bestScore <= 0.0) return vec3(0.0);
-    return best * ddgiVisibility(pos, bestDir, bestT);
-}
+#include "world/hybrid/common/ddgi_local_light.glsl"
 
 // Incident radiance at the probe, before receiver albedo, exposure or tone mapping.
 vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit) {
-    DdgiReplayHit hit;
+    DdgiHit hit;
     bool found = ddgiFindSurface(origin, dir, DDGI_TRACE_RANGE, DDGI_TRANSPORT, hit);
     distanceHit = hit.distanceHit;
     float rain = clamp(ubo.fogColorAndRain.a, 0.0, 1.0);

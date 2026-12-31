@@ -16,6 +16,10 @@
 | **ReSTIR Bounced Light** | On / Off | Off | ReSTIR GI: reuses the first bounce of light each pixel found across frames and neighbouring pixels. Less noise in rooms and caves lit only by bounced light; light that changes (a torch broken, a door opened) may take a moment to follow. Experimental: it can leave dark lines along corners and blotches while the camera moves. |
 | **Entity Light Reach** | 8 – 256 blocks | 64 | How far from you glowing dropped items, item frames and end crystals still light their surroundings. Lower is a little faster where there are many. |
 
+## Hybrid lighting
+
+**Indirect Light (DDGI)** is experimental and off by default. When enabled, light probes replace the hemispherical ambient fill with a single bounce of diffuse lighting. **Cave Ambient Brightness** applies only with DDGI off. Its setting is kept when you turn DDGI on.
+
 ## Changing a held light
 
 Changing the effective light in either hand clears denoiser and upscaler history once, including when the light is

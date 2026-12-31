@@ -16,6 +16,10 @@
 | **ReSTIR para Luz Rebotada** | Activado / Desactivado | Desactivado | ReSTIR GI: reutiliza el primer rebote de luz que encontró cada píxel entre fotogramas y píxeles vecinos. Menos ruido en cuartos y cuevas iluminados solo por luz rebotada; la luz que cambia (una antorcha rota, una puerta abierta) puede tardar un momento en seguirse. Experimental: puede dejar líneas oscuras en las esquinas y manchas al mover la cámara. |
 | **Alcance de Luz de Entidades** | 8 – 256 bloques | 64 | Hasta qué distancia de ti los objetos brillantes en el suelo, los marcos y los cristales del End siguen iluminando lo que los rodea. Más bajo es algo más rápido donde hay muchos. |
 
+## Iluminación de Hybrid
+
+**Luz Indirecta (DDGI)** es experimental y está desactivada por defecto. Al activarla, las sondas de luz sustituyen el relleno ambiental hemisférico por un rebote de luz difusa. **Brillo Ambiental en Cuevas** solo se aplica con DDGI desactivado. El ajuste se conserva al activar DDGI.
+
 ## Cambiar la luz en la mano
 
 Cambiar la luz efectiva de cualquiera de las manos borra una vez el historial del reductor de ruido y del escalador,

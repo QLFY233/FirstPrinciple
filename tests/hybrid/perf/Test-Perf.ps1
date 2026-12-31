@@ -119,6 +119,23 @@ $gpu
     Test-Sample $rrLog
     Test-Sample ($rrLog.Replace('ray_reconstruction=on','ray_reconstruction=off')) 'Wrong Hybrid shadow path'
     Test-Sample ($rrLog.Replace('struct DLSS','hybrid:shadow_denoise=0.800 struct DLSS')) 'Unexpected GPU path'
+    $giLog = $rrLog.Replace('struct DLSS','hybrid:ddgi_update=0.500 hybrid:ddgi_resolve=0.300 struct DLSS')
+    Test-Sample $giLog 'Unexpected DDGI GPU path'
+    $plan | Add-Member ddgi 'On'
+    $plan | ConvertTo-Json -Depth 4 | Set-Content "$dir/plan.json"
+    Test-Sample $giLog 'Unexpected Hybrid ddgi'
+    @'
+  - name: render_pipeline.module.hybrid.attribute.ddgi
+    type: bool
+    value: render_pipeline.true
+'@ | Add-Content "$dir/QualityRR_1.yaml"
+    Test-Sample $giLog 'Missing or unstable DDGI state'
+    $giLog = "[HybridDDGI] enabled=1 requested=1 ready=1 size=1280x720" + [Environment]::NewLine +
+        "[HybridDDGI] traced=1800 relocated=90 disabled=248 reused=10" + [Environment]::NewLine + $giLog
+    Test-Sample $giLog
+    Test-Sample ($giLog.Replace('hybrid:ddgi_update=0.500','')) 'Unexpected DDGI GPU path'
+    Test-Sample ($giLog.Replace('hybrid:ddgi_resolve=0.300','hybrid:ddgi_resolve=0.000')) 'Unexpected DDGI GPU path'
+    Test-Sample ($giLog.Replace('ready=1','ready=0')) 'Missing or unstable DDGI state'
     Write-Host 'PASS: statistics and rejected invalid recordings'
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force

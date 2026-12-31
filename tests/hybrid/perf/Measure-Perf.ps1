@@ -6,6 +6,9 @@ $dir = (Get-Item -LiteralPath $Directory).FullName
 $plan = Get-Content "$dir/plan.json" -Raw | ConvertFrom-Json
 $route = Get-Content "$dir/route.json" -Raw | ConvertFrom-Json
 $build = Get-Content "$dir/build-info.json" -Raw | ConvertFrom-Json
+$ddgiMode = if ($plan.PSObject.Properties['ddgi']) { $plan.ddgi } else { 'Default' }
+if ($ddgiMode -notin 'Default','Off','On') { throw 'Invalid DDGI mode' }
+$ddgiEnabled = $ddgiMode -eq 'On'
 if ($plan.schema -ne 1 -or $plan.routeSha256 -ne (Get-FileHash "$dir/route.json").Hash) { throw 'Unexpected plan or modified route' }
 
 function Get-FrameStats([string]$Path, [int]$Count) {
@@ -91,6 +94,11 @@ function Read-Profile([string]$Body, [bool]$Dlss, [bool]$RR, [bool]$CheckShadow)
         if (!$w.Contains('hybrid:gbuffer') -or !$w.Contains('hybrid:lighting') -or $w.Contains('DLSS') -ne $Dlss -or
             ($Dlss -and $w.DLSS -le 0) -or ($CheckShadow -and $w.Contains('hybrid:shadow_denoise') -eq $RR) -or
             $w.Contains('FSRUpscaler') -or $w.Contains('XessSr') -or $w.Contains('Nrd')) { throw "Unexpected GPU path $m" }
+        foreach ($pass in 'hybrid:ddgi_update','hybrid:ddgi_resolve') {
+            if ($w.Contains($pass) -ne $ddgiEnabled -or ($ddgiEnabled -and $w[$pass] -le 0)) {
+                throw "Unexpected DDGI GPU path $m"
+            }
+        }
         $w
     })
     if (!$gpu.Count) { throw 'Missing complete GPU profiling windows' }
@@ -171,6 +179,9 @@ $records = @(foreach ($entry in $plan.entries) {
     $settings=@{sun_shadow_mode='ray_query'; transparent_sun_shadows='render_pipeline.true'
         cave_ambient_brightness='1.0'; water_effect_strength='1.0'; debug_view='off'}
     if ($checkShadow) { $settings.soft_shadows='render_pipeline.true' }
+    if ($ddgiMode -ne 'Default' -or $yaml -match 'module\.hybrid\.attribute\.ddgi\s') {
+        $settings.ddgi = 'render_pipeline.' + $ddgiEnabled.ToString().ToLowerInvariant()
+    }
     foreach ($key in $settings.Keys) {
         $field = [regex]::Match($yaml,"(?m)module\.hybrid\.attribute\.$key\s+type: [^\r\n]+\s+value: '?([^'\s]+)'?\r?$")
         if (!$field.Success -or $field.Groups[1].Value -ne $settings[$key]) { throw "Unexpected Hybrid $key in $run" }
@@ -201,6 +212,13 @@ $records = @(foreach ($entry in $plan.entries) {
     }
     if ($to.truncated -ne 'false' -or $to.dropped -ne '0') { throw "Truncated recording $label" }
     $body = $log.Substring($start[0].Index,$stop[0].Index-$start[0].Index)
+    if ($ddgiEnabled) {
+        $ddgiStates = [regex]::Matches($before,'\[HybridDDGI\] enabled=[^\r\n]+')
+        if (!$ddgiStates.Count -or $ddgiStates[-1].Value -ne "[HybridDDGI] enabled=1 requested=1 ready=1 size=$expectedSize" -or
+            $body -match '\[HybridDDGI\] enabled=' -or $log -notmatch '\[HybridDDGI\] traced=[1-9]') {
+            throw "Missing or unstable DDGI state in $label"
+        }
+    }
     if ($body -match 'script held|pipeline rebuilt|\[compile\] building|fallback=(?!none)|\[DLSS\] creating|\[Hybrid\] built' -or
         $body -notmatch "\[dev\] frames $($label): $($to.frames) frames, avg ([\d.]+) fps") { throw "Interrupted recording $label" }
     $loggedFps = [double]$Matches[1]
@@ -230,7 +248,7 @@ $summary = @(foreach ($r in $records) {
     schema='radiante.hybrid.perf/1'; sha=$build.GITHUB_SHA; runId=$build.GITHUB_RUN_ID
     jar=$build.jar_sha256; dll=$build.dll_sha256; dlss=$plan.dlssSha256; route=$plan.routeSha256
     dlssd=$(if ($plan.PSObject.Properties['dlssdSha256']) { $plan.dlssdSha256 })
-    seed=$route.seed; results=$records
+    seed=$route.seed; ddgi=$ddgiMode; results=$records
 } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath "$dir/report.json"
 $summary | Export-Csv "$dir/summary.csv"
 $summary | Format-Table -AutoSize

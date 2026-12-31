@@ -11,6 +11,13 @@
 #include "world/hybrid/common/replay_ddgi_trace.glsl"
 
 layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 9) buffer DdgiStats {
+    uvec4 sunRayCounts;
+    uint traced;
+    uint relocated;
+    uint disabled;
+    uint reused;
+} stats;
 shared vec4 rayData[64];
 shared vec3 directions[64];
 shared vec4 relocation;
@@ -60,7 +67,15 @@ void main() {
         }
         barrier();
     }
-    if (lane == 0u) probes[dst].offsetValid = relocation;
+    if (lane == 0u) {
+        probes[dst].offsetValid = relocation;
+        if (relocation.w == 0.0) {
+            atomicAdd(stats.disabled, 1u);
+        } else {
+            atomicAdd(stats.traced, 1u);
+            if (any(notEqual(relocation.xyz, vec3(0)))) atomicAdd(stats.relocated, 1u);
+        }
+    }
     if (relocation.w == 0.0) return;
 
     // Fibonacci sphere. Rotate and stratify by the probe update count, not
@@ -77,6 +92,7 @@ void main() {
     barrier();
 
     bool history = entry.y > 1u && probes[src].offsetValid.w > 0.0;
+    if (lane == 0u && history) atomicAdd(stats.reused, 1u);
     float blend = 1.0 / float(min(entry.y, 8u));
     if (lane < 36u) {
         vec3 n = octDirection(lane, 6u);

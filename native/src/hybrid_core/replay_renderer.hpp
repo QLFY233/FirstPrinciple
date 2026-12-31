@@ -14,6 +14,13 @@
 
 namespace hybrid_core {
 
+struct ReplayProbeStats {
+    uint32_t traced = 0;
+    uint32_t relocated = 0;
+    uint32_t disabled = 0;
+    uint32_t reused = 0;
+};
+
 struct ReplayFrameSummary {
     uint32_t frameIndex = 0;
     uint32_t activeSections = 0;
@@ -27,6 +34,7 @@ struct ReplayFrameSummary {
     double ddgiUpdateMs = 0.0;
     double ddgiResolveMs = 0.0;
     bool ddgiReset = false;
+    ReplayProbeStats probeStats{};
     double sunRayQueryMs = 0.0;
     double readbackMs = 0.0;
     double totalGpuMs = 0.0;

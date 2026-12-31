@@ -87,10 +87,24 @@ public sealed class DdgiMeasurement {
 '@
 }
 $m = @{}
+Add-Type -AssemblyName System.Drawing
 $measurements = foreach ($f in $frames) {
     $folder = Join-Path $out ('frame_{0:d4}' -f $f)
     foreach ($file in 'probes.png','indirect.png','albedo.png') {
         if (!(Test-Path -LiteralPath "$folder/$file")) { throw "Missing $file at frame $f" }
+    }
+    if ($f -in 0,15,16,31,47,48,63,64,79,95,96,111) {
+        $image = [Drawing.Bitmap]::new("$folder/albedo.png")
+        try {
+            for ($y = 570; $y -lt 650; $y++) {
+                for ($x = 760; $x -lt 920; $x++) {
+                    $pixel = $image.GetPixel($x,$y)
+                    if ($pixel.R -ne 204 -or $pixel.G -ne 204 -or $pixel.B -ne 204) {
+                        throw "Receiver albedo changed at frame $f, pixel ($x,$y)"
+                    }
+                }
+            }
+        } finally { $image.Dispose() }
     }
     $m[$f] = [DdgiMeasurement]::new("$folder/indirect.bin", $f)
     $m[$f]
@@ -121,11 +135,33 @@ foreach ($f in 96,111,128,143,160,175,192,207,215,223,224,239) {
 Assert-Ddgi ($m[95].Right -gt $m[111].Right + 0.001) 'Sunlight through the opening'
 Assert-Ddgi ($m[207].Left -gt $m[207].Right -and $m[223].Right -gt $m[223].Left) 'Held light motion'
 $rows = Import-Csv -LiteralPath "$out/frames.csv"
+Assert-Ddgi (($rows | Measure-Object -Property probesRelocated -Sum).Sum -gt 0) 'No probes relocated'
+Assert-Ddgi (($rows | Measure-Object -Property probesDisabled -Sum).Sum -gt 0) 'No probes disabled in solid walls'
+Assert-Ddgi ([int]$rows[15].probesReused -gt 0) 'No temporal reuse in static scene'
+foreach ($row in $rows) {
+    Assert-Ddgi (([int]$row.probesTraced + [int]$row.probesDisabled) -eq 2048) "Wrong probe count at $($row.frameIndex)"
+    if ($row.ddgiReset -eq '1') {
+        Assert-Ddgi ([int]$row.probesReused -eq 0) "Stale samples at $($row.frameIndex)"
+    }
+}
 foreach ($f in 16,32,48,64,80,96,112,128,176,192,223,240) {
     Assert-Ddgi ($rows[$f].ddgiReset -eq '1') "Missing history reset at $f"
 }
 foreach ($f in 144,160,224,239) {
     Assert-Ddgi ($rows[$f].ddgiReset -eq '0') "Unexpected reset on camera motion at $f"
+}
+# Reuse the saved configuration without passing --ddgi. Only the manifest ID
+# differs. Preserve the original input and compare the entire floating layer.
+$renamed = Join-Path $root 'renamed'
+Copy-Item -LiteralPath $scene -Destination $renamed -Recurse
+$manifestPath = Join-Path $renamed 'manifest.json'
+$manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json -AsHashtable
+$manifest.id = 'label-invariance'
+$manifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $manifestPath -Encoding utf8NoBOM
+& $exe replay --scene $renamed --config "$out/effective-config.json" --frames 0:15 --out "$root/roundtrip"
+if ($LASTEXITCODE) { throw 'Replay of saved configuration failed.' }
+foreach ($file in 'indirect.bin','albedo.png','depth.bin','final.png') {
+    Assert-Ddgi ((Get-FileHash "$root/roundtrip/$file").Hash -eq (Get-FileHash "$out/frame_0015/$file").Hash) "Round trip mismatch in $file"
 }
 if ($errorsFound.Count) { throw ($errorsFound -join [Environment]::NewLine) }
 Write-Output 'PASS - M5 fixed-exposure DDGI regression'

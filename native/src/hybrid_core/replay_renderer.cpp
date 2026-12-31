@@ -41,6 +41,8 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr uint32_t kMaxSceneTextures = 64u;
+static_assert(sizeof(HybridRayCounts) == 16 && sizeof(ReplayProbeStats) == 16);
+constexpr VkDeviceSize kStatsBytes = sizeof(HybridRayCounts) + sizeof(ReplayProbeStats);
 
 struct ReplayGBufferPushConstants {
     glm::mat4 viewProj;
@@ -990,7 +992,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         !createGpuBuffer(allocator, scalar4Bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, stagingDepthF32) ||
         !createGpuBuffer(allocator, scalar4Bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, stagingMatId) ||
         !createGpuBuffer(allocator, sizeof(ReplayLightingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, false, uboBuf) ||
-        !createGpuBuffer(allocator, sizeof(HybridRayCounts), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, rayStatsBuf) ||
+        !createGpuBuffer(allocator, kStatsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, rayStatsBuf) ||
         !createGpuBuffer(allocator, localLightsBufBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false, localLightsBuf) ||
         !createGpuBuffer(allocator, clusterGridBufBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, false, clusterGridBuf) ||
         !createGpuBuffer(allocator, sizeof(HybridClusterUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, false, clusterUboBuf) ||
@@ -1327,7 +1329,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             {VK_NULL_HANDLE, normalPrevImg.view, VK_IMAGE_LAYOUT_GENERAL},
             {VK_NULL_HANDLE, depthPrevImg.view, VK_IMAGE_LAYOUT_GENERAL},
         };
-        VkDescriptorBufferInfo statsBufInfo{rayStatsBuf.buffer, 0, sizeof(HybridRayCounts)};
+        VkDescriptorBufferInfo statsBufInfo{rayStatsBuf.buffer, 0, kStatsBytes};
         VkDescriptorBufferInfo uboBufInfo{uboBuf.buffer, 0, sizeof(ReplayLightingUniforms)};
         VkDescriptorBufferInfo localLightsInfo{localLightsBuf.buffer, 0, localLightsBufBytes};
         VkDescriptorBufferInfo clusterGridInfo{clusterGridBuf.buffer, 0, clusterGridBufBytes};
@@ -2358,7 +2360,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 3);
 
         // Pass 3b: Reset ray & local-light counters, then run hybrid_light_cluster.comp.
-        vkCmdFillBuffer(commandBuffer, rayStatsBuf.buffer, 0, sizeof(HybridRayCounts), 0u);
+        vkCmdFillBuffer(commandBuffer, rayStatsBuf.buffer, 0, kStatsBytes, 0u);
         vkCmdFillBuffer(commandBuffer, localLightStatsBuf.buffer, 0, sizeof(HybridLocalLightStats), 0u);
         VkBufferMemoryBarrier statsResetBarriers[2]{};
         statsResetBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -2368,7 +2370,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         statsResetBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         statsResetBarriers[0].buffer = rayStatsBuf.buffer;
         statsResetBarriers[0].offset = 0;
-        statsResetBarriers[0].size = sizeof(HybridRayCounts);
+        statsResetBarriers[0].size = kStatsBytes;
         statsResetBarriers[1] = statsResetBarriers[0];
         statsResetBarriers[1].buffer = localLightStatsBuf.buffer;
         statsResetBarriers[1].size = sizeof(HybridLocalLightStats);
@@ -2572,7 +2574,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         result.timings.push_back(std::move(ft));
 
         HybridRayCounts frameRayCounts{};
-        vmaInvalidateAllocation(allocator, rayStatsBuf.allocation, 0, sizeof(HybridRayCounts));
+        vmaInvalidateAllocation(allocator, rayStatsBuf.allocation, 0, kStatsBytes);
         std::memcpy(&frameRayCounts, rayStatsBuf.allocInfo.pMappedData, sizeof(HybridRayCounts));
 
         HybridLocalLightStats frameLocalStats{};
@@ -2594,6 +2596,14 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         summary.ddgiUpdateMs = updateMs;
         summary.ddgiResolveMs = resolveMs;
         summary.ddgiReset = config.ddgi && resetProbes;
+        std::memcpy(&summary.probeStats, static_cast<const uint8_t *>(rayStatsBuf.allocInfo.pMappedData) +
+                    sizeof(HybridRayCounts), sizeof(ReplayProbeStats));
+        const auto &probes = summary.probeStats;
+        if (config.ddgi && (probes.traced + probes.disabled != DdgiGrid::budget ||
+                            probes.relocated > probes.traced || probes.reused > probes.traced ||
+                            (resetProbes && probes.reused != 0))) {
+            return fail(ExitCode::DeviceOrInternalError, "Invalid DDGI counters at frame " + std::to_string(f));
+        }
         summary.sunRayQueryMs = rqMs;
         summary.readbackMs = copyMs;
         summary.totalGpuMs = totalMs;
@@ -2647,6 +2657,11 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                 {"dispatchedRays", frameRayCounts.dispatchedRays},
                 {"occludedRays", frameRayCounts.occludedRays},
                 {"litRays", frameRayCounts.litRays},
+                {"ddgiProbesTraced", probes.traced},
+                {"ddgiProbesDisabled", probes.disabled},
+                {"ddgiProbesRelocated", probes.relocated},
+                {"ddgiProbesReused", probes.reused},
+                {"ddgiPrimaryRays", probes.traced * 64u},
                 {"occludedRatio", occRatio},
                 {"active_local_lights", frameLocalStats.activeLightCount},
                 {"local_rays_dispatched", frameLocalStats.localRaysDispatched},
@@ -2735,7 +2750,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             << "active_local_lights,local_rays_dispatched,local_rays_lit,local_rays_occluded,"
             << "cluster_overflows,max_cluster_count,skipped_no_evidence,"
             << "vis_cache_hits,vis_cache_misses,vis_cache_writes,active_cluster_count,"
-            << "asBuildMs,gbufferMs,clusterMarkMs,lightClusterMs,sunRayQueryMs,totalGpuMs,ddgiUpdateMs,ddgiResolveMs,ddgiReset\n";
+            << "asBuildMs,gbufferMs,clusterMarkMs,lightClusterMs,sunRayQueryMs,totalGpuMs,ddgiUpdateMs,ddgiResolveMs,ddgiReset,"
+            << "probesTraced,probesRelocated,probesDisabled,probesReused\n";
         csv << std::fixed << std::setprecision(4);
         for (const auto &s : result.frameSummaries) {
             csv << s.frameIndex << ","
@@ -2760,7 +2776,9 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                 << s.clusterMarkMs << ","
                 << s.lightClusterMs << ","
                 << s.sunRayQueryMs << ","
-                << s.totalGpuMs << "," << s.ddgiUpdateMs << "," << s.ddgiResolveMs << "," << s.ddgiReset << "\n";
+                << s.totalGpuMs << "," << s.ddgiUpdateMs << "," << s.ddgiResolveMs << "," << s.ddgiReset << ","
+                << s.probeStats.traced << "," << s.probeStats.relocated << "," << s.probeStats.disabled << ","
+                << s.probeStats.reused << "\n";
         }
         std::string writeErr;
         auto effective = toJson(result.effectiveParams);

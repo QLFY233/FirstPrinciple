@@ -26,6 +26,9 @@ const uint DDGI_USE_TEXTURE = 2u;
 const uint DDGI_CUTOUT = 1u << 8u;
 const uint DDGI_TRANSLUCENT = 1u << 9u;
 const float DDGI_TRACE_RANGE = 64.0;
+const uint DDGI_TRANSPORT = 0u;
+const uint DDGI_INTERPOLATION = 1u;
+const uint DDGI_OCCUPANCY = 2u;
 
 struct DdgiReplayHit {
     float distanceHit;
@@ -36,7 +39,7 @@ struct DdgiReplayHit {
 
 // Resolve a *committed* nearest triangle at a time. Ray query candidates are unordered:
 // multiplying every transparent candidate would also tint hits in front of a pane.
-bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, bool allowTransmission, out DdgiReplayHit hit) {
+bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiReplayHit hit) {
     hit = DdgiReplayHit(maxT, vec3(0.0), vec3(0.0), vec3(1.0));
     float minT = 0.0001;
     for (uint layer = 0u; layer < 16u; ++layer) {
@@ -52,11 +55,16 @@ bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, bool allowTransmission, 
         DdgiReplayVertices vb = DdgiReplayVertices(addr.xy);
         DdgiReplayIndices ib = DdgiReplayIndices(addr.zw);
         DdgiReplayVertex a = vb.vertices[ib.indices[base]];
+        uint flags = a.colorTextureMaterialFlags.w;
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        minT = t + 0.0001;
+        // A cutout may be a two-sided sheet. Its back face cannot prove
+        // containment. Transport and interpolation still test each texel.
+        if (mode == DDGI_OCCUPANCY && (flags & DDGI_CUTOUT) != 0u) continue;
         DdgiReplayVertex b = vb.vertices[ib.indices[base + 1u]];
         DdgiReplayVertex c = vb.vertices[ib.indices[base + 2u]];
         vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, true);
         vec3 w = vec3(1.0 - bc.x - bc.y, bc);
-        uint flags = a.colorTextureMaterialFlags.w;
         uint texId = a.colorTextureMaterialFlags.y;
         vec4 rgba = vec4(1.0);
         if ((flags & DDGI_USE_TEXTURE) != 0u && texId < 64u) {
@@ -69,10 +77,8 @@ bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, bool allowTransmission, 
                   + unpackUnorm4x8(c.colorTextureMaterialFlags.x) * w.z;
         }
 
-        float t = rayQueryGetIntersectionTEXT(rq, true);
-        minT = t + 0.0001;
         if ((flags & DDGI_CUTOUT) != 0u && rgba.a < 0.5) continue;
-        if (allowTransmission && (flags & DDGI_TRANSLUCENT) != 0u && rgba.a < 0.9) {
+        if (mode != DDGI_INTERPOLATION && (flags & DDGI_TRANSLUCENT) != 0u && rgba.a < 0.9) {
             // v1 stores linear vertex tint and sRGB textures (decoded by the sampler).
             // Each side of a closed pane applies half its optical depth.
             if (rgba.a >= 0.05) hit.transmission *= sqrt(clamp(rgba.rgb, 0.0, 1.0));
@@ -100,7 +106,7 @@ bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, bool allowTransmission, 
 
 bool ddgiClosest(vec3 origin, vec3 dir, float maxT, out float distanceHit, out vec3 outwardNormal) {
     DdgiReplayHit hit;
-    bool found = ddgiFindSurface(origin, dir, maxT, true, hit);
+    bool found = ddgiFindSurface(origin, dir, maxT, DDGI_OCCUPANCY, hit);
     distanceHit = hit.distanceHit;
     outwardNormal = hit.outwardNormal;
     return found;
@@ -108,7 +114,7 @@ bool ddgiClosest(vec3 origin, vec3 dir, float maxT, out float distanceHit, out v
 
 vec3 ddgiVisibility(vec3 origin, vec3 dir, float maxT) {
     DdgiReplayHit hit;
-    if (ddgiFindSurface(origin, dir, maxT, true, hit)) return vec3(0.0);
+    if (ddgiFindSurface(origin, dir, maxT, DDGI_TRANSPORT, hit)) return vec3(0.0);
     return hit.transmission;
 }
 
@@ -170,7 +176,7 @@ vec3 ddgiLocalIrradiance(vec3 pos, vec3 normal) {
 // Incident radiance at the probe, before receiver albedo, exposure or tone mapping.
 vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit) {
     DdgiReplayHit hit;
-    bool found = ddgiFindSurface(origin, dir, DDGI_TRACE_RANGE, true, hit);
+    bool found = ddgiFindSurface(origin, dir, DDGI_TRACE_RANGE, DDGI_TRANSPORT, hit);
     distanceHit = hit.distanceHit;
     float rain = clamp(ubo.fogColorAndRain.a, 0.0, 1.0);
     if (!found) {

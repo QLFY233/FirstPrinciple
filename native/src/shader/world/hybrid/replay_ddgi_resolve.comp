@@ -56,7 +56,7 @@ bool visible(vec3 p, vec3 dir, float distanceToProbe) {
     // Share alpha rejection with the update pass. Keep panes as boundaries
     // here: only the transport rays should apply their spectral transmission.
     DdgiReplayHit hit;
-    return !ddgiFindSurface(p, dir, distanceToProbe - 0.001, false, hit);
+    return !ddgiFindSurface(p, dir, distanceToProbe - 0.001, DDGI_INTERPOLATION, hit);
 }
 
 vec4 resolveLevel(uint level, vec3 p, vec3 n) {

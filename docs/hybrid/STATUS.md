@@ -7,7 +7,7 @@
 | 字段 | 当前值 |
 |---|---|
 | 当前里程碑 | `M0` ✅ · `M1a` ✅ · `M1b` ✅ · `M1c` ✅ · `M2` ✅ · `M3a–M3c` + 固定双层树冠 ✅ · `M3d` 原生通过（DLSS 待补）· `M4a` ✅ · **`M4b` ✅（M4 全部验收通过）** |
-| 当前任务 | [M4 画质回归](experiments/20261231-M4-lighting-regression.md) · 完成实机回归后进入 M5 |
+| 当前任务 | [M4 画质回归](experiments/20261231-M4-lighting-regression.md)已完成固定机位与整包性能对照 · 下一步 M5 |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
@@ -72,7 +72,9 @@
 
 ### M4 实机回归
 
-见[实验记录](experiments/20261231-M4-lighting-regression.md)。五个手部机位漏灯像素归零，三灯漏算归零，史莱姆透明、末地烛基座和草地纹理通过实机对照。静止半影帧间变化明显减少，固定颗粒仍可见。铁栏杆斜视和整包性能对照待收尾。
+见[实验记录](experiments/20261231-M4-lighting-regression.md)。五个手部机位漏灯像素归零，三灯漏算归零，史莱姆透明、末地烛基座和草地纹理通过实机对照。[铁栏杆斜视](experiments/20261231-Hybrid-iron-bars-contact.md)八帧接触面残留从 320 降到 0，悬空端盖保留。静止半影帧间变化明显减少，固定颗粒仍可见。
+
+关 FG 原生 1080p、RD 12 的 15 秒单轮对照中，森林平均 197.18 → 188.74 FPS，下界 201.99 → 197.39 FPS。阴影降噪分别增加 0.240 和 0.216 ms。保留旧包作为性能对照，后续优化需复测静止颗粒与移动稳定性。
 
 ## 当前阻塞 / 未验证项（BLOCKED）
 

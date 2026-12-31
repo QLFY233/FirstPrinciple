@@ -114,6 +114,13 @@ $measurements = foreach ($f in $frames) {
 }
 $measurements | Export-Csv -LiteralPath "$root/measurements.csv"
 $measurements | Format-Table -AutoSize
+$rows = Import-Csv -LiteralPath "$out/frames.csv"
+foreach ($f in 48..80) {
+    if ($rows[$f].ddgiEnvironmentReset -ne '0' -or [int]$rows[$f].environmentReused -le 0 -or
+        $rows[$f].ddgiReset -ne '1' -or [int]$rows[$f].probesReused -ne 0) {
+        throw "Unexpected static or moving light history at $f"
+    }
+}
 foreach ($f in 40,47,80,87) {
     if ($m[$f].Lit -ne 0 -or $m[$f].Covered -lt 800000) { throw "Residual light or missing samples at $f" }
 }

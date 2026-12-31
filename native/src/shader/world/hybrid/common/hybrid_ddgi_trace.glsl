@@ -135,7 +135,8 @@ void ddgiLightRay(HybridLocalLight light, vec3 dir, float d, out vec3 shadowDir,
 
 #include "world/hybrid/common/ddgi_local_light.glsl"
 
-vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit) {
+vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit, out vec3 localBounce) {
+    localBounce = vec3(0);
     DdgiHit hit;
     vec3 n;
     bool found = ddgiGameSurface(origin, dir, DDGI_TRACE_RANGE, DDGI_TRANSPORT, hit, n);
@@ -150,7 +151,7 @@ vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit) {
 
     vec3 geomN = dot(hit.outwardNormal, dir) > 0.0 ? -hit.outwardNormal : hit.outwardNormal;
     vec3 pos = origin + dir * hit.distanceHit + geomN * clamp(hybridUBO.jitterAndBias.z, 0.0001, 0.002);
-    vec3 local = hit.albedo * HYBRID_INV_PI * ddgiLocalIrradiance(pos, n);
+    localBounce = hit.transmission * hybridSanitizeRadiance(hit.albedo * HYBRID_INV_PI * ddgiLocalIrradiance(pos, n));
     bool moon = sunDir.y < -0.04;
     vec3 primary = moon ? -sunDir : sunDir;
     vec3 vis = vec3(0.0);
@@ -160,6 +161,6 @@ vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit) {
     // Emitters already contribute to direct light. Bounce only the reflected diffuse
     // term, excluding self-emission, hemisphere fill and further probe feedback.
     return hit.transmission * hybridShadeSurface(hit.albedo, n, 0.0, sunDir, moon ? vec3(0.0) : vis,
-        moon ? vis : vec3(0.0), local, skyUBO.baseColor, skyUBO.horizonColor, skyUBO.skyType, skyUBO.rainGradient,
+        moon ? vis : vec3(0.0), vec3(0.0), skyUBO.baseColor, skyUBO.horizonColor, skyUBO.skyType, skyUBO.rainGradient,
         worldUBO.sunBrightness, worldUBO.moonBrightness, 1.0, 0.0, 0.0, true, vec4(0.0, 0.0, 0.0, 1.0));
 }

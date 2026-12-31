@@ -150,6 +150,13 @@ foreach ($f in 16,32,48,64,80,96,112,128,176,192,223,240) {
 foreach ($f in 144,160,224,239) {
     Assert-Ddgi ($rows[$f].ddgiReset -eq '0') "Unexpected reset on camera motion at $f"
 }
+foreach ($f in 0,16,32,48,64,80,96,112) {
+    Assert-Ddgi ($rows[$f].ddgiEnvironmentReset -eq '1' -and [int]$rows[$f].environmentReused -eq 0) "Stale sky or geometry at $f"
+}
+foreach ($f in (@(128,176,192,240) + (208..223))) {
+    Assert-Ddgi ($rows[$f].ddgiEnvironmentReset -eq '0' -and [int]$rows[$f].environmentReused -gt 0) "Lost sky history at $f"
+    Assert-Ddgi ($rows[$f].ddgiReset -eq '1' -and [int]$rows[$f].probesReused -eq 0) "Stale light history at $f"
+}
 # Reuse the saved configuration without passing --ddgi. Only the manifest ID
 # differs. Preserve the original input and compare the entire floating layer.
 $renamed = Join-Path $root 'renamed'

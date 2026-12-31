@@ -1489,6 +1489,7 @@ void testDdgiGrid() {
         for (uint32_t i = 0; i < queued.size(); ++i) {
             const auto entry = frame.lookup[i];
             CHECK(entry.y == (queued[i] ? 1u : 0u));
+            CHECK(frame.localSamples[i] == entry.y);
             CHECK((entry.x & 1u) == entry.y);
             const uint32_t slot = entry.x / 2u;
             CHECK(slot / Grid::count == i / Grid::count);
@@ -1524,6 +1525,21 @@ void testDdgiGrid() {
             if (f == 14) CHECK(current.y > 0u);
         }
     }
+
+    // Repeated light edits must reject every old local sample even outside the
+    // update budget. Static history and the ping-pong address remain valid.
+    for (int f = 0; f < 3; ++f) {
+        grid.schedule(camera, false, frame, true);
+        std::vector<bool> queued(2 * Grid::count);
+        for (const auto logical : frame.work) queued.at(logical) = true;
+        for (uint32_t i = 0; i < queued.size(); ++i) {
+            CHECK(frame.localSamples[i] == uint32_t(queued[i]));
+            CHECK(frame.lookup[i].y > frame.localSamples[i]);
+            CHECK((frame.lookup[i].x & 1u) == (frame.lookup[i].y & 1u));
+        }
+    }
+    // Resume normal rotation before testing scroll priority.
+    for (int f = 0; f < 14; ++f) grid.schedule(camera, false, frame);
 
     // Cross zero on X. Overlapping cells retain their identity at a new logical
     // index. The entering column shares storage with the outgoing column only.

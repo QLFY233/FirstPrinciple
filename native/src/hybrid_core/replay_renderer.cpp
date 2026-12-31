@@ -41,7 +41,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr uint32_t kMaxSceneTextures = 64u;
-static_assert(sizeof(HybridRayCounts) == 16 && sizeof(ReplayProbeStats) == 16);
+static_assert(sizeof(HybridRayCounts) == 16 && sizeof(ReplayProbeStats) == 20);
 constexpr VkDeviceSize kStatsBytes = sizeof(HybridRayCounts) + sizeof(ReplayProbeStats);
 
 struct ReplayGBufferPushConstants {
@@ -1885,7 +1885,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         // Apply all events.jsonl entries for frame f in seq order BEFORE rendering.
         bool sectionTopologyChanged = false;
         bool resetProbes = f == fStart || (frameRec.flags & rlscene_v1::kFrameFlagHistoryReset) != 0;
-        const size_t eventsBefore = eventCursor;
+        bool localLightEvent = false;
         while (eventCursor < scene.events.size() && scene.events[eventCursor].frame == f) {
             const auto &ev = scene.events[eventCursor++];
             if (ev.op == "section.remove" || ev.op == "section.patch") {
@@ -1930,8 +1930,10 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                 }
                 if (ev.hasSkyType) weatherState.skyType = ev.skyType;
             } else if (ev.op == "light.upsert") {
+                localLightEvent = true;
                 applyLightUpsert(ev.light);
             } else if (ev.op == "light.remove") {
+                localLightEvent = true;
                 activeLights.erase(ev.lightId);
                 prevFrameSelectedLightIds.erase(ev.lightId);
                 lightEpochs.erase(ev.lightId);
@@ -2141,16 +2143,17 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             gpuLights.push_back(c.gpu);
         }
         if (config.ddgi) {
-            // v1 has section/light events but no per-ray dependency lists.
-            // Conservatively invalidate the entire grid before exposing stale energy.
-            resetProbes |= eventCursor != eventsBefore || nextSelectedLightIds != prevFrameSelectedLightIds ||
+            // A light edit cannot change occupancy, transport distances or sky visibility.
+            // Reject local history on every cell, including those outside this frame's work list.
+            localLightEvent |= nextSelectedLightIds != prevFrameSelectedLightIds;
+            resetProbes |= sectionTopologyChanged ||
                            previousLighting.sunDirAndIrradiance != ubo.sunDirAndIrradiance ||
                            previousLighting.fogColorAndRain != ubo.fogColorAndRain ||
                            previousLighting.flags[2] != ubo.flags[2] || previousSky != frameRec.skyType;
             previousLighting = ubo;
             previousSky = frameRec.skyType;
             grid->schedule(glm::dvec3(frameRec.cameraPos[0], frameRec.cameraPos[1], frameRec.cameraPos[2]),
-                           resetProbes, *gridUpload);
+                           resetProbes, *gridUpload, localLightEvent);
             std::memcpy(gridFrame.allocInfo.pMappedData, gridUpload.get(), sizeof(DdgiGrid::Frame));
             vmaFlushAllocation(allocator, gridFrame.allocation, 0, gridFrame.size);
             auto *addresses = static_cast<VkDeviceAddress *>(sectionAddresses.allocInfo.pMappedData);
@@ -2595,13 +2598,15 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         summary.lightClusterMs = clusterMs;
         summary.ddgiUpdateMs = updateMs;
         summary.ddgiResolveMs = resolveMs;
-        summary.ddgiReset = config.ddgi && resetProbes;
+        summary.ddgiReset = config.ddgi && (resetProbes || localLightEvent);
+        summary.ddgiEnvironmentReset = config.ddgi && resetProbes;
         std::memcpy(&summary.probeStats, static_cast<const uint8_t *>(rayStatsBuf.allocInfo.pMappedData) +
                     sizeof(HybridRayCounts), sizeof(ReplayProbeStats));
         const auto &probes = summary.probeStats;
         if (config.ddgi && (probes.traced + probes.disabled != DdgiGrid::budget ||
-                            probes.relocated > probes.traced || probes.reused > probes.traced ||
-                            (resetProbes && probes.reused != 0))) {
+                            probes.relocated > probes.traced || probes.environmentReused > probes.traced ||
+                            probes.reused > probes.environmentReused || (summary.ddgiReset && probes.reused != 0) ||
+                            (resetProbes && probes.environmentReused != 0))) {
             return fail(ExitCode::DeviceOrInternalError, "Invalid DDGI counters at frame " + std::to_string(f));
         }
         summary.sunRayQueryMs = rqMs;
@@ -2661,6 +2666,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                 {"ddgiProbesDisabled", probes.disabled},
                 {"ddgiProbesRelocated", probes.relocated},
                 {"ddgiProbesReused", probes.reused},
+                {"ddgiEnvironmentReused", probes.environmentReused},
                 {"ddgiPrimaryRays", probes.traced * 64u},
                 {"occludedRatio", occRatio},
                 {"active_local_lights", frameLocalStats.activeLightCount},
@@ -2751,7 +2757,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             << "cluster_overflows,max_cluster_count,skipped_no_evidence,"
             << "vis_cache_hits,vis_cache_misses,vis_cache_writes,active_cluster_count,"
             << "asBuildMs,gbufferMs,clusterMarkMs,lightClusterMs,sunRayQueryMs,totalGpuMs,ddgiUpdateMs,ddgiResolveMs,ddgiReset,"
-            << "probesTraced,probesRelocated,probesDisabled,probesReused\n";
+            << "probesTraced,probesRelocated,probesDisabled,probesReused,ddgiEnvironmentReset,environmentReused\n";
         csv << std::fixed << std::setprecision(4);
         for (const auto &s : result.frameSummaries) {
             csv << s.frameIndex << ","
@@ -2778,7 +2784,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                 << s.sunRayQueryMs << ","
                 << s.totalGpuMs << "," << s.ddgiUpdateMs << "," << s.ddgiResolveMs << "," << s.ddgiReset << ","
                 << s.probeStats.traced << "," << s.probeStats.relocated << "," << s.probeStats.disabled << ","
-                << s.probeStats.reused << "\n";
+                << s.probeStats.reused << "," << s.ddgiEnvironmentReset << "," << s.probeStats.environmentReused << "\n";
         }
         std::string writeErr;
         auto effective = toJson(result.effectiveParams);

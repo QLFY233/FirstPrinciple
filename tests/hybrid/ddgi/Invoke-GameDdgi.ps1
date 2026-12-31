@@ -1,0 +1,231 @@
+#Requires -Version 7.2
+# Run one native-resolution fixed-exposure sweep in a disposable test installation.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$BuildInfo,
+    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$ExpectedSha,
+    [ValidatePattern('^[0-9]+$')][string]$ExpectedRunId,
+    [ValidateSet('Baseline','Ddgi')][string]$Mode = 'Ddgi',
+    [string]$McRoot = 'E:\FirstPrinciple_MC'
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$version = '26.4.1-Fabric_0.20.1'
+$source = Join-Path $McRoot "versions/$version"
+$save = Join-Path $source 'saves/RadianteHybridBench'
+$launcher = Join-Path $McRoot 'launch-m0-test.ps1'
+$build = Get-Content -Raw -LiteralPath $BuildInfo | ConvertFrom-Json
+if ($build.GITHUB_REPOSITORY -cne 'QLFY233/FirstPrinciple' -or $build.GITHUB_SHA -cne $ExpectedSha -or
+    ($ExpectedRunId -and $build.GITHUB_RUN_ID -cne $ExpectedRunId) -or
+    $build.target -ne 'windows-x64-fabric' -or $build.minecraft_version -ne '26.4.1' -or
+    $build.artifact -notmatch '^radiante-fabric-[a-z0-9._+-]+\.jar$' -or $build.dll_sha256 -notmatch '^[a-f0-9]{64}$') {
+    throw 'Unexpected Fabric artifact metadata.'
+}
+$jar = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $BuildInfo).Path) $build.artifact
+if ((Get-FileHash -LiteralPath $jar).Hash -ne $build.jar_sha256) { throw 'Fabric JAR hash mismatch.' }
+$api = @(Get-ChildItem -LiteralPath "$source/mods" -Filter 'fabric-api-*.jar' -File)
+if ($api.Count -ne 1 -or !(Test-Path -LiteralPath $launcher) -or !(Test-Path -LiteralPath "$save/level.dat") -or
+    !(Test-Path -LiteralPath "$save/datapacks/hybrid_bench/data/bench/function/d04.mcfunction") -or
+    (Get-ChildItem -LiteralPath $save -Recurse -Attributes ReparsePoint)) {
+    throw 'Expected a local, self-contained RadianteHybridBench test world and offline test launcher.'
+}
+if ((Get-Process -Name java,javaw -ErrorAction SilentlyContinue) -or
+    $env:RADIANTE_GPU_EXACT -or $env:RADIANTE_FRAME_GENERATION) {
+    throw 'The offline launcher needs exclusive access without forced GPU/FG overrides.'
+}
+
+$tag = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+$world = "RadianteM5_" + [guid]::NewGuid().ToString('N').Substring(0,8)
+$out = [IO.Path]::GetFullPath("$PSScriptRoot/../../../results/ddgi/${Mode}_$tag")
+$root = Join-Path $out 'instance'
+$game = Join-Path $root "versions/$version"
+Write-Host "DDGI evidence $out"
+New-Item -ItemType Directory -Path $out | Out-Null
+New-Item -ItemType Directory -Path "$game/mods","$game/saves","$game/radiante" -Force | Out-Null
+Copy-Item -LiteralPath $BuildInfo -Destination "$out/build-info.json"
+# Even settings, caches, Java natives and save locks belong solely to this run.
+foreach ($dir in 'assets','libraries') {
+    Copy-Item -LiteralPath "$McRoot/$dir" -Destination "$root/$dir" -Recurse
+}
+Copy-Item -LiteralPath $save -Destination "$game/saves/$world" -Recurse
+# Give the copied level an equally long ASCII name so no NBT length changes.
+$level = "$game/saves/$world/level.dat"
+$sourceLevel = [IO.File]::OpenRead($level)
+$plain = [IO.MemoryStream]::new()
+try {
+    $gz = [IO.Compression.GZipStream]::new($sourceLevel,[IO.Compression.CompressionMode]::Decompress)
+    try { $gz.CopyTo($plain) } finally { $gz.Dispose() }
+    $data = $plain.ToArray()
+} finally { $sourceLevel.Dispose(); $plain.Dispose() }
+$needle = [string][char]8 + [char]0 + [char]9 + "LevelName" + [char]0 + [char]19 + "RadianteHybridBench"
+$nbt = [Text.Encoding]::Latin1.GetString($data)
+$index = $nbt.IndexOf($needle,[StringComparison]::Ordinal)
+if ($index -lt 0 -or $index -ne $nbt.LastIndexOf($needle,[StringComparison]::Ordinal) -or $world.Length -ne 19) {
+    throw "Unexpected bench LevelName tag."
+}
+[Text.Encoding]::ASCII.GetBytes($world).CopyTo($data, $index + $needle.Length - 19)
+$targetLevel = [IO.File]::Create($level)
+try {
+    $gz = [IO.Compression.GZipStream]::new($targetLevel,[IO.Compression.CompressionMode]::Compress)
+    try { $gz.Write($data,0,$data.Length) } finally { $gz.Dispose() }
+} finally { $targetLevel.Dispose() }
+foreach ($file in "$version.jar","$version.json",'radiante/options.properties') {
+    Copy-Item -LiteralPath "$source/$file" -Destination "$game/$file"
+}
+Copy-Item -LiteralPath $api[0].FullName,$jar -Destination "$game/mods"
+$settings = Get-Content -LiteralPath "$source/options.txt" -Raw
+$settings = $settings -replace '(?m)^fullscreen:true','fullscreen:false' -replace '(?m)^pauseOnLostFocus:true','pauseOnLostFocus:false'
+$settings = $settings -replace '(?m)^resourcePacks:.*','resourcePacks:[]'
+Set-Content -LiteralPath "$game/options.txt" -Value $settings -NoNewline -Encoding utf8NoBOM
+# Do not inherit a source instance's upscaler or cached module attributes.
+@'
+!!com.g2806.radiante.client.pipeline.Pipeline$PipelineConfigStorage
+mode: PRESET
+presetName: render_pipeline.preset.rt_nrd
+renderer: hybrid
+'@ | Set-Content -LiteralPath "$game/radiante/pipeline.yaml" -Encoding utf8NoBOM
+
+$steps = [Collections.Generic.List[string]]::new()
+$steps.AddRange([string[]]@(
+    '2:framegen=0','3:vsync=false','4:reflex=0','5:rd=12','6:fov=70','7:hud=false',
+    '8:cmd=/gamerule minecraft:advance_time false','9:cmd=/gamerule minecraft:advance_weather false',
+    '10:cmd=/weather clear','11:cmd=/gamemode spectator @s',
+    '15:pipe=renderer:hybrid:strict','35:pipe=preset:render_pipeline.preset.rt_nrd',
+    '55:pipe=mattr:render_pipeline.module.tone_mapping.name:render_pipeline.module.tone_mapping.attribute.enable_auto_exposure:render_pipeline.false',
+    '57:pipe=mattr:render_pipeline.module.tone_mapping.name:render_pipeline.module.tone_mapping.attribute.manual_exposure:1.0',
+    '59:pipe=mattr:render_pipeline.module.tone_mapping.name:render_pipeline.module.tone_mapping.attribute.exposure_bias:0.0',
+    '61:pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute.soft_shadows:render_pipeline.true',
+    '63:pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute.sun_shadow_mode:ray_query',
+    '65:pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute.debug_view:off'
+))
+$hybrid = 'pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute'
+if ($Mode -eq 'Ddgi') { $steps.Add("67:$hybrid.ddgi:render_pipeline.true") }
+$shots = [Collections.Generic.List[string]]::new()
+$t = 75
+function Add-DdgiStep([string]$Action, [int]$WaitTicks = 2) {
+    $steps.Add("$($script:t):$Action")
+    $script:t += $WaitTicks
+}
+function Add-DdgiCapture([string]$Label, [string[]]$Views = @()) {
+    Add-DdgiStep "frames=start:$Label" 10
+    Add-DdgiStep "shot=${Label}_final" 5
+    $shots.Add("${Label}_final")
+    if ($Mode -eq 'Ddgi') { $Views = @('indirect','probes') + $Views }
+    foreach ($v in $Views) {
+        Add-DdgiStep "$hybrid.debug_view:$v" 10
+        Add-DdgiStep "shot=${Label}_$v" 5
+        $shots.Add("${Label}_$v")
+    }
+    if ($Views.Count) { Add-DdgiStep "$hybrid.debug_view:off" 10 }
+    Add-DdgiStep 'frames=stop' 3
+}
+Add-DdgiStep 'cmd=/function bench:d03' 120
+Add-DdgiStep 'cmd=/function bench:switch/wall_1'
+Add-DdgiStep 'cmd=/function bench:switch/roof_shut'
+Add-DdgiStep 'cmd=/function bench:switch/light_off' 60
+Add-DdgiCapture 'd03_dark'
+Add-DdgiStep 'cmd=/function bench:switch/light_on' 60
+Add-DdgiCapture 'd03_lamp' @('local_light')
+Add-DdgiStep 'cmd=/function bench:switch/light_off' 60
+Add-DdgiCapture 'd03_extinguished'
+Add-DdgiStep 'cmd=/function bench:switch/roof_open' 60
+Add-DdgiCapture 'd03_open' @('sun_vis')
+Add-DdgiStep 'cmd=/function bench:switch/roof_shut' 60
+Add-DdgiCapture 'd03_shut'
+Add-DdgiStep 'cmd=/function bench:d03b' 80
+Add-DdgiCapture 'd03b_dark'
+Add-DdgiStep 'cmd=/function bench:switch/light_on' 60
+Add-DdgiCapture 'd03b_lamp' @('local_light')
+Add-DdgiStep 'cmd=/function bench:switch/light_off' 60
+Add-DdgiCapture 'd03b_extinguished'
+Add-DdgiStep 'cmd=/function bench:switch/light_on' 10
+Add-DdgiStep 'cmd=/function bench:d04' 120
+Add-DdgiStep 'cmd=/function bench:switch/color_off' 60
+Add-DdgiCapture 'd04_gray' @('albedo','depth')
+Add-DdgiStep 'cmd=/function bench:switch/color_on' 60
+Add-DdgiCapture 'd04_color' @('albedo','depth')
+Add-DdgiStep 'cmd=/function bench:switch/color_off' 60
+Add-DdgiCapture 'd04_gray_again' @('albedo')
+Add-DdgiStep 'cmd=/function bench:switch/color_on' 15
+Add-DdgiStep 'quit'
+$scriptText = $steps -join ';'
+$scriptText | Set-Content -LiteralPath "$out/steps.txt"
+$previous = @{}
+foreach ($key in 'RADIANTE_GPU_PROFILE','RADIANTE_DEV_PROFILE','RADIANTE_BENCH_DIR') {
+    $previous[$key] = [Environment]::GetEnvironmentVariable($key)
+}
+try {
+    $env:RADIANTE_GPU_PROFILE = '1'
+    $env:RADIANTE_DEV_PROFILE = '1'
+    $env:RADIANTE_BENCH_DIR = $out
+    if (Get-Process -Name java,javaw -ErrorAction SilentlyContinue) { throw 'An existing client may be active.' }
+    & pwsh -NoProfile -File $launcher -McRoot $root -VersionId $version -LogDir $out -RunTag ddgi `
+        -TimeoutSeconds 420 -Width 1920 -Height 1080 -PreScript "140:testworld=$world" -DevScript $scriptText |
+        Out-File -LiteralPath "$out/launcher.log"
+    if ($LASTEXITCODE) { throw "Client exited $LASTEXITCODE. See $out" }
+} finally {
+    foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key,$previous[$key]) }
+}
+$log = Get-Content -Raw -LiteralPath "$out/ddgi-stdout.log"
+$pipeline = Get-Content -Raw -LiteralPath "$game/radiante/pipeline.yaml"
+Copy-Item -LiteralPath "$game/radiante/pipeline.yaml" -Destination $out
+if (!$log.Contains("[dev] open test world $world") -or !$log.Contains("Saving chunks for level 'ServerLevel[$world]'") -or
+    !$log.Contains('[dev] frame generation 0 ') -or !$log.Contains('requested=hybrid active=hybrid fallback=none') -or
+    !$log.Contains('[Hybrid] built 1920x1080 (jitter=off, sun_shadow=ray_query') -or
+    $log -match 'renderer strict check failed|<--\[HERE\]|\[dev\] frame generation [1-9]|Failed to load function bench:|Unknown function .bench:' -or
+    (Get-FileHash -LiteralPath "$game/radiante/prismrt.dll").Hash -ne $build.dll_sha256 -or
+    (Get-FileHash -LiteralPath "$game/mods/$($build.artifact)").Hash -ne $build.jar_sha256) {
+    throw "World, game commands, native resolution or artifact verification failed. Check $out"
+}
+foreach ($entry in @('enable_auto_exposure:render_pipeline.false','manual_exposure:1.0','exposure_bias:0.0')) {
+    $key,$value = $entry.Split(':')
+    if ($pipeline -notmatch ("tone_mapping\.attribute\.$key\s+type: [^\r\n]+\s+value: '?" + [regex]::Escape($value) + "'?\s")) {
+        throw "Fixed exposure mismatch for $key"
+    }
+}
+if ($Mode -eq 'Ddgi' -and ($log -notmatch '\[HybridDDGI\] enabled=1' -or $log -notmatch '\[HybridDDGI\] traced=[1-9]' -or
+    $log -notmatch 'hybrid:ddgi_update=' -or $log -notmatch 'hybrid:ddgi_resolve=')) { throw 'Missing DDGI pipeline evidence.' }
+$active = $false
+$markers = @(foreach ($line in $log -split '\r?\n') {
+    if ($line -match '\[HybridDDGI\] enabled=([01])') { $active = $Matches[1] -eq '1' }
+    if ($line -match '\[dev\] bench d0[34]\w+ (start|stop) |\[dev\] screenshot d0[34]\w+\.png') {
+        if ($active -ne ($Mode -eq 'Ddgi')) { throw "Unexpected DDGI state at capture: $line" }
+        if ($line.Contains('[dev] bench ')) { $line }
+    }
+})
+if ($markers.Count -ne 22) { throw "Incomplete camera state evidence ($($markers.Count) markers)." }
+foreach ($step in $steps) {
+    if ($step -match '^\d+:pipe=(mattr:.+)$' -and !$log.Contains("[dev] pipeline $($Matches[1]) rebuilt ")) {
+        throw "Missing pipeline setting: $step"
+    }
+}
+foreach ($line in $markers) {
+    $state = @{}
+    foreach ($match in [regex]::Matches($line,' (\w+)=(\S+)')) { $state[$match.Groups[1].Value] = $match.Groups[2].Value }
+    $required = @{
+        renderer='hybrid'; requested_renderer='hybrid'; fallback='none'; fg='1x'; fg_active='false'; fg_backend='none'
+        rd='12'; effective_rd='12'; fov='70'; effective_fov='77.00'; rt='true'; preset='render_pipeline.preset.rt_nrd'; out='1920x1080'
+        view='off'; dim='minecraft:overworld'
+        win='1920x1080'; camera='FIRST_PERSON'; mode='SPECTATOR'; raining='false'; thundering='false'; hdr='false'
+    }
+    foreach ($key in $required.Keys) {
+        if ($state[$key] -ne $required[$key]) { throw "Unexpected $key in $line" }
+    }
+    if (!$line.Contains('upscaler="Native (Radiante Hybrid)"')) { throw "Upscaling detected: $line" }
+    if ($line -match 'bench (d0[34]\w+) stop ') {
+        if ([int]$state.frames -lt 1 -or $state.dropped -ne '0' -or $state.truncated -ne 'false' -or
+            !(Test-Path -LiteralPath "$out/$($Matches[1]).csv" -PathType Leaf)) { throw "Incomplete frame evidence: $line" }
+    }
+    $pose = if ($line -match 'bench d03b_') { 330.5,4.5,6,3000 }
+            elseif ($line -match 'bench d03_') { 320.5,4.5,6,3000 }
+            else { 480.5,7.5,3,6000 }
+    $xyz = [double[]]$state.xyz.Split(',')
+    if ([math]::Abs($xyz[0]-$pose[0]) -gt 0.02 -or [math]::Abs($xyz[1]-5.62) -gt 0.02 -or
+        [math]::Abs($xyz[2]-$pose[1]) -gt 0.02 -or [math]::Abs([math]::Abs([double]$state.yaw)-180) -gt 0.02 -or
+        [math]::Abs([double]$state.pitch-$pose[2]) -gt 0.02 -or [int]$state.daytime -ne $pose[3]) { throw "Pose mismatch in $line" }
+}
+foreach ($name in $shots) {
+    if (!$log.Contains("[dev] screenshot $name.png")) { throw "Missing screenshot marker for $name" }
+    Copy-Item -LiteralPath "$game/screenshots/$name.png" -Destination $out
+}
+Write-Host "Validated $Mode client and $($shots.Count) shots in $out"

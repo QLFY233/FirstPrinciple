@@ -21,6 +21,7 @@ const uint ddgiCount = 6912u;
 struct DdgiProbe {
     vec4 offsetValid;
     uvec2 diffuse[36]; // cosine-integrated irradiance / pi, packed half RGB
+    uvec2 localDiffuse[36]; // local emitters have a separate lifetime from sky and sun
     uint moments[196]; // mean distance and mean squared distance
 };
 
@@ -28,6 +29,7 @@ layout(std430, set = 0, binding = DDGI_GRID_BINDING) readonly buffer DdgiFrame {
     vec4 origin[2];
     uvec2 lookup[13824];
     uint work[2048];
+    uint localSamples[13824];
 } grid;
 layout(std430, set = 0, binding = DDGI_ATLAS_BINDING) buffer DdgiAtlas {
     DdgiProbe probes[];

@@ -5,14 +5,20 @@ int texelIndex(ivec2 p, int side) {
     return p.y * side + p.x;
 }
 
-vec3 sampleDiffuse(uint id, vec2 uv) {
+vec3 diffuseTexel(uint id, int index, bool hasLocal) {
+    vec3 flux = ddgiUnpack(probes[id].diffuse[index]);
+    if (hasLocal) flux += ddgiUnpack(probes[id].localDiffuse[index]);
+    return flux;
+}
+
+vec3 sampleDiffuse(uint id, vec2 uv, bool hasLocal) {
     vec2 p = uv * 6.0 - 0.5;
     ivec2 b = ivec2(floor(p));
     vec2 f = fract(p);
-    vec3 a = ddgiUnpack(probes[id].diffuse[texelIndex(b, 6)]);
-    vec3 c = ddgiUnpack(probes[id].diffuse[texelIndex(b + ivec2(1, 0), 6)]);
-    vec3 d = ddgiUnpack(probes[id].diffuse[texelIndex(b + ivec2(0, 1), 6)]);
-    vec3 e = ddgiUnpack(probes[id].diffuse[texelIndex(b + ivec2(1), 6)]);
+    vec3 a = diffuseTexel(id, texelIndex(b, 6), hasLocal);
+    vec3 c = diffuseTexel(id, texelIndex(b + ivec2(1, 0), 6), hasLocal);
+    vec3 d = diffuseTexel(id, texelIndex(b + ivec2(0, 1), 6), hasLocal);
+    vec3 e = diffuseTexel(id, texelIndex(b + ivec2(1), 6), hasLocal);
     return mix(mix(a, c, f.x), mix(d, e, f.x), f.y);
 }
 
@@ -69,7 +75,7 @@ vec4 resolveLevel(uint level, vec3 p, vec3 n) {
         float vis = variance / (variance + excess * excess);
         w *= vis * vis * vis;
         if (w < 1e-6 || !visible(p, dir, d)) continue;
-        flux += w * sampleDiffuse(id, uv);
+        flux += w * sampleDiffuse(id, uv, grid.localSamples[i] != 0u && DDGI_CLUSTER.activeLightCount != 0u);
         total += w;
     }
     if (total <= 1e-6) return vec4(0);

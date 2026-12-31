@@ -1,4 +1,5 @@
 shared vec4 rayData[64];
+shared vec3 localRadiance[64];
 shared vec3 directions[64];
 shared vec4 relocation;
 shared vec4 exits[6];
@@ -66,24 +67,36 @@ void main() {
     float r = sqrt(max(0.0, 1.0 - y * y));
     vec3 dir = vec3(r * cos(azimuth), y, r * sin(azimuth));
     float distanceHit;
-    vec3 radiance = ddgiTrace(center + relocation.xyz, dir, distanceHit);
+    vec3 radiance = ddgiTrace(center + relocation.xyz, dir, distanceHit, localRadiance[lane]);
     directions[lane] = dir;
     rayData[lane] = vec4(radiance, min(distanceHit, 3.0 * spacing));
     barrier();
 
     bool history = entry.y > 1u && probes[src].offsetValid.w > 0.0;
-    if (lane == 0u && history) atomicAdd(stats.reused, 1u);
+    uint localSamples = grid.localSamples[logical];
+    if (lane == 0u && history) {
+        atomicAdd(stats.environmentReused, 1u);
+        if (localSamples > 1u) atomicAdd(stats.reused, 1u);
+    }
     float blend = 1.0 / float(min(entry.y, 8u));
     if (lane < 36u) {
         vec3 n = octDirection(lane, 6u);
         vec3 flux = vec3(0);
+        vec3 localFlux = vec3(0);
         float total = 0.0;
         for (uint i = 0u; i < 64u; ++i) {
             float w = max(dot(n, directions[i]), 0.0);
             flux += w * rayData[i].rgb;
+            localFlux += w * localRadiance[i];
             total += w;
         }
         flux /= max(total, 1e-6);
+        localFlux /= max(total, 1e-6);
+        if (history && localSamples > 1u) {
+            localFlux = mix(ddgiUnpack(probes[src].localDiffuse[lane]), localFlux, 1.0 / float(min(localSamples, 8u)));
+        }
+        localFlux = clamp(localFlux, vec3(0), vec3(65504));
+        probes[dst].localDiffuse[lane] = uvec2(packHalf2x16(localFlux.rg), packHalf2x16(vec2(localFlux.b, 0)));
         if (history) flux = mix(ddgiUnpack(probes[src].diffuse[lane]), flux, blend);
         flux = clamp(flux, vec3(0), vec3(65504));
         probes[dst].diffuse[lane] = uvec2(packHalf2x16(flux.rg), packHalf2x16(vec2(flux.b, 0)));

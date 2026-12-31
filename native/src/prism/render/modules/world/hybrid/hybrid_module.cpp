@@ -60,8 +60,9 @@ struct DdgiStats {
     uint32_t relocated = 0;
     uint32_t disabled = 0;
     uint32_t reused = 0;
+    uint32_t environmentReused = 0;
 };
-static_assert(sizeof(DdgiStats) == 16);
+static_assert(sizeof(DdgiStats) == 20);
 
 float hybridLocalLumaCpu(const glm::vec3 &c) noexcept {
     return glm::dot(glm::max(c, glm::vec3(0.0f)), glm::vec3(0.2126f, 0.7152f, 0.0722f));
@@ -1126,6 +1127,7 @@ void HybridModule::createFrameResources(Framework &framework) {
         frame.ddgiStatsBuffer.reset();
         frame.ddgiStatsPending = false;
         frame.ddgiReset = false;
+        frame.ddgiLocalReset = false;
         frame.albedoEmission = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
                                                              VK_FORMAT_R8G8B8A8_UNORM, kColorAttachmentUsage);
         frame.normalRoughness = gpu::DeviceLocalImage::create(device, vma, false, width_, height_, 1,
@@ -1376,7 +1378,8 @@ void HybridModule::readDdgiStats(Frame &frame) {
     DdgiStats stats{};
     std::memcpy(&stats, frame.ddgiStatsBuffer->mappedPtr(), sizeof(stats));
     if (stats.traced + stats.disabled != hybrid_core::DdgiGrid::budget ||
-        stats.relocated > stats.traced || stats.reused > stats.traced || (frame.ddgiReset && stats.reused > 0)) {
+        stats.relocated > stats.traced || stats.environmentReused > stats.traced || stats.reused > stats.environmentReused ||
+        (frame.ddgiReset && stats.environmentReused > 0) || (frame.ddgiLocalReset && stats.reused > 0)) {
         throw std::runtime_error("Hybrid DDGI invalid GPU probe counters or stale history");
     }
     ++ddgiReadbacks_;
@@ -1384,6 +1387,7 @@ void HybridModule::readDdgiStats(Frame &frame) {
     if (ddgiReadbacks_ == 1 || ddgiReadbacks_ % 300u == 0u) {
         radiante::out() << "[HybridDDGI] traced=" << stats.traced << " relocated=" << stats.relocated
                         << " disabled=" << stats.disabled << " reused=" << stats.reused
+                        << " environmentReused=" << stats.environmentReused
                         << " samples=" << ddgiReadbacks_ << " resets=" << ddgiResets_ << std::endl;
     }
 }
@@ -2808,13 +2812,13 @@ void HybridModule::render(HybridModuleContext &context) {
         const uint32_t mode = (lightingUniforms.sunShadowMode << 8u) |
                               (lightingFlags & kLightingFlagTransparentSunShadows);
         frame.ddgiReset = !ddgiWasActive_ || sceneInvalidated || primaryDirJumped ||
-                          localLightHistoryChanged || buffers->heldLightHistoryReset() ||
                           ddgiPreviousFlags_ != mode || ddgiPreviousSky_ != skyUbo.skyType ||
                           std::abs(ddgiPreviousRain_ - skyUbo.rainGradient) > 0.1f;
+        frame.ddgiLocalReset = frame.ddgiReset || localLightHistoryChanged || buffers->heldLightHistoryReset();
         ddgiPreviousFlags_ = mode;
         ddgiPreviousSky_ = skyUbo.skyType;
         ddgiPreviousRain_ = skyUbo.rainGradient;
-        ddgiGrid_->schedule(cameraPos, frame.ddgiReset, *ddgiUpload_);
+        ddgiGrid_->schedule(cameraPos, frame.ddgiReset, *ddgiUpload_, frame.ddgiLocalReset);
         frame.ddgiGridBuffer->uploadToBuffer(ddgiUpload_.get());
         DdgiStats zero{};
         frame.ddgiStatsBuffer->uploadToBuffer(&zero);

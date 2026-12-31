@@ -116,6 +116,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         std::shared_ptr<gpu::HostVisibleBuffer> ddgiStatsBuffer;
         bool ddgiStatsPending = false;
         bool ddgiReset = false;
+        bool ddgiLocalReset = false;
         std::shared_ptr<gpu::DescriptorTable> gbufferTable;
         std::shared_ptr<gpu::DescriptorTable> clusterMarkTable;
         std::shared_ptr<gpu::DescriptorTable> clusterTable;

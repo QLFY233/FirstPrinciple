@@ -29,7 +29,9 @@ $out = "results/renderlab/m5-$(Get-Date -Format yyyyMMdd-HHmmss)"
 - `probes.png` 以绿色显示近层、蓝色显示中层、红色显示无有效探针的表面、黑色显示天空。亮度反映插值权重。
 - `frames.csv` 和 `gpu-timings.json` 分开记录探针更新、查询与原有光照。冷启动和失效在 CSV 标为 `ddgiReset=1`。以首尾帧差或截图速度估算 GPU 开销会包含队列等待与磁盘写入。
 
-CSV 的 `probesTraced` 和 `probesDisabled` 每帧合计 2,048。`probesRelocated` 与 `probesReused` 是已追踪探针中成功重定位和复用旧样本的数量，失效帧复用数必须为零。每个导出帧的 `ray-counts.json` 另记 `ddgiPrimaryRays`，仅计入辐亮度采样，不含验遮挡、定位或穿透重启。
+CSV 的 `probesTraced` 和 `probesDisabled` 每帧合计 2,048。`probesRelocated` 统计成功重定位的探针，`probesReused` 统计复用完整历史的探针。局部灯发生变化时，`ddgiReset=1`，完整历史复用数必须为零。仅当几何、天空或全局历史也失效时，`ddgiEnvironmentReset=1`，此时天空光和距离矩的复用数 `environmentReused` 也必须为零。连续移动手持灯时，脚本逐帧要求没有旧局部光贡献且仍有有效的环境历史。每个导出帧的 `ray-counts.json` 另记 `ddgiPrimaryRays`，仅计入辐亮度采样，不含验遮挡、定位或穿透重启。
+
+[游戏内固定曝光对照](GAME.md)使用独立客户端，记录稳定画面、调试图和换墙前后的像素差。
 
 ## S04 洞口
 

@@ -19,6 +19,7 @@ struct ReplayProbeStats {
     uint32_t relocated = 0;
     uint32_t disabled = 0;
     uint32_t reused = 0;
+    uint32_t environmentReused = 0;
 };
 
 struct ReplayFrameSummary {
@@ -34,6 +35,7 @@ struct ReplayFrameSummary {
     double ddgiUpdateMs = 0.0;
     double ddgiResolveMs = 0.0;
     bool ddgiReset = false;
+    bool ddgiEnvironmentReset = false;
     ReplayProbeStats probeStats{};
     double sunRayQueryMs = 0.0;
     double readbackMs = 0.0;

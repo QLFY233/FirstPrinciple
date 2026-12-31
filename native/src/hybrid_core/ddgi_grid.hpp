@@ -15,17 +15,18 @@ class DdgiGrid {
     static constexpr int width = 24, height = 12, depth = 24;
     static constexpr uint32_t count = width * height * depth;
     static constexpr uint32_t budget = 2048;
-    static constexpr uint32_t probeBytes = 16 + 36 * 8 + 196 * 4;
+    static constexpr uint32_t probeBytes = 16 + 2 * 36 * 8 + 196 * 4;
     struct Frame {
         glm::vec4 origin[2]; // position of first probe relative to camera, spacing
         glm::uvec2 lookup[2 * count]; // physical bank index, accumulated updates (0 invalid)
         uint32_t work[budget]; // logical index for each compute workgroup
+        uint32_t localSamples[2 * count]; // zero suppresses all old local-light energy at resolve
     };
-    static_assert(sizeof(Frame) == 32 + count * 16 + budget * 4);
+    static_assert(sizeof(Frame) == 32 + count * 24 + budget * 4);
 
     DdgiGrid() : slots(2 * count), candidates(count) {}
 
-    void schedule(glm::dvec3 camera, bool reset, Frame &out) {
+    void schedule(glm::dvec3 camera, bool reset, Frame &out, bool resetLocal = false) {
         ++tick;
         if (reset) std::fill(slots.begin(), slots.end(), Slot{});
         for (int level = 0; level < 2; ++level) {
@@ -43,10 +44,13 @@ class DdgiGrid {
                             width * (wrap(cell.y, height) + height * wrap(cell.z, depth));
                         auto &slot = slots[id];
                         if (slot.cell != cell) slot = Slot{cell};
+                        if (resetLocal) slot.localSamples = 0;
                         const uint32_t logical = level * count + i;
                         out.lookup[logical] = glm::uvec2(id * 2 + (slot.samples & 1u), slot.samples);
+                        out.localSamples[logical] = slot.localSamples;
                         const int dx = 2 * x + 1 - width, dy = 2 * y + 1 - height, dz = 2 * z + 1 - depth;
-                        candidates[i] = Candidate{slot.last, dx * dx + dy * dy + dz * dz, logical};
+                        // Prioritize expired lighting around the camera without evicting sky or depth.
+                        candidates[i] = Candidate{slot.localSamples ? slot.last : 0, dx * dx + dy * dy + dz * dz, logical};
                     }
                 }
             }
@@ -67,6 +71,7 @@ class DdgiGrid {
                 slot.last = tick;
                 entry.x ^= 1u;
                 entry.y = ++slot.samples;
+                out.localSamples[logical] = ++slot.localSamples;
             }
         }
     }
@@ -76,6 +81,7 @@ class DdgiGrid {
     struct Slot {
         glm::ivec3 cell{0};
         uint32_t samples = 0;
+        uint32_t localSamples = 0;
         uint64_t last = 0;
     };
     struct Candidate {

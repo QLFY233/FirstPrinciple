@@ -33,6 +33,7 @@ layout(std140, set = 0, binding = 7) uniform HybridLightingUBO {
     uint lightingFlags;
     vec4 styleParams;
 } hybridUBO;
+layout(set = 0, binding = 8, rgba8) uniform image2D uSpecularAlbedo;
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -53,6 +54,13 @@ void main() {
     vec2 uv = (vec2(px) + 0.5) / res;
     vec4 modData = texelFetch(uTransModulate, px, 0);
     vec2 refr = texelFetch(uTransRefract, px, 0).rg;
+
+    // The opaque motion cannot follow animated screen-space refraction. Ask RR to favour the current
+    // sample (RAY_HISTORY_FAVOUR_CURRENT), keeping the underlying material and motion for reprojection.
+    if ((hybridUBO.lightingFlags & HYBRID_LIGHTING_FLAG_RAY_RECONSTRUCTION) != 0u &&
+        acc.a > 0.0 && dot(refr, refr) > 1e-10) {
+        imageStore(uSpecularAlbedo, px, vec4(imageLoad(uSpecularAlbedo, px).rgb, 0.8));
+    }
 
     vec3 bg;
     if (acc.a > 0.0 && dot(refr, refr) > 1e-10) {

@@ -727,6 +727,7 @@
   "options.radiante.tunable.flux_cache_updates.tooltip": "Cuántos miles de caras de bloques recalculan su luz en cada fotograma. Más alto sigue antes a una puerta, una lámpara o el sol; más bajo es más rápido.",
   "options.radiante.flux_sharp_reflections": "Sombras Nítidas en Reflejos",
   "options.radiante.flux_sharp_reflections.tooltip": "Traza las sombras del sol en espejos y agua. Desactivado es más rápido, y las sombras de los reflejos se ven a bloques.",
+  "options.radiante.ray_reconstruction.hybrid.tooltip": "La reconstrucción de rayos de NVIDIA DLSS sustituye al filtro de sombras suaves de Hybrid. Al desactivarla se usa la superresolución de DLSS.",
   "options.radiante.ray_reconstruction.flux.tooltip": "El reductor de ruido con IA de DLSS para NVIDIA RTX, en lugar de la limpieza propia de Radiante Flux. Reflejos más finos, menos FPS. Siempre usa Luz a Resolución Completa.",
   "options.radiante.debug_logging.tooltip": "Escribe detalles extra del renderizador en el registro del juego para informes de errores. No cambia la imagen.",
   "options.radiante.category.debug": "Depuración",

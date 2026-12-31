@@ -164,12 +164,10 @@ final class PresetAssembly {
     }
 
     /**
-     * Any preset with Radiante Hybrid: rasterized primary visibility plus hardware ray-query lighting, feeding its five
-     * outputs directly to the optional upscaler (FSR, XeSS, or DLSS Super Resolution), tone mapping and post render
-     * without NRD or Ray Reconstruction.
+     * Hybrid supplies the common five images and, only for Ray Reconstruction, three material guides.
      */
     private static void assembleHybridInternal(Presets preset) {
-        if (preset == null || preset == Presets.RT_DLSSRR || preset == Presets.RT_GSR) {
+        if (preset == null || preset == Presets.RT_GSR) {
             throw new RuntimeException("Unsupported Hybrid preset: " + preset);
         }
         clear();
@@ -213,8 +211,13 @@ final class PresetAssembly {
         connect(hybridModule.getOutputImageConfig("normal_roughness"),
                 upscalerModule.getInputImageConfig("normal_roughness"));
         if (dlss) {
-            // Hybrid outputs shaded radiance without Ray Reconstruction guides, so DLSS runs in SR mode only.
-            setRayReconstructionOn(upscalerModule, false);
+            boolean rr = preset == Presets.RT_DLSSRR;
+            setRayReconstructionOn(upscalerModule, rr);
+            if (rr) {
+                for (String guide : RAY_RECONSTRUCTION_GUIDES) {
+                    connect(hybridModule.getOutputImageConfig(guide), upscalerModule.getInputImageConfig(guide));
+                }
+            }
         }
 
         finishWith(upscalerModule, dlss ? "processed" : "upscaled_radiance", "upscaled_", toneMappingModule,

@@ -434,7 +434,7 @@ class PresetAssemblyTest {
         assertEquals(Pipeline.HYBRID, Pipeline.activeRenderer());
         assertEquals("", Pipeline.fallbackReason());
 
-        assertFalse(Pipeline.isPresetAvailable(Presets.RT_DLSSRR.key), "Hybrid rejects DLSS Ray Reconstruction");
+        assertTrue(Pipeline.isPresetAvailable(Presets.RT_DLSSRR.key));
         assertFalse(Pipeline.isPresetAvailable(Presets.RT_GSR.key), "Hybrid rejects phone GSR");
 
         for (Presets preset : List.of(Presets.RT_NRD, Presets.RT_NRD_FSR, Presets.RT_NRD_XESS, Presets.RT_NRD_DLSS)) {
@@ -517,7 +517,54 @@ class PresetAssemblyTest {
     }
 
     @Test
+    void hybridRayReconstructionTracksTheGraphAcrossRebuilds() {
+        nrd = false;
+        Pipeline.switchRenderer(Pipeline.HYBRID, null);
+        assertEquals(Presets.RT_NRD_DLSS.key, Pipeline.INSTANCE.activePresetName);
+        assertEquals(List.of("radiance", "linear_depth", "first_hit_depth", "motion_vector", "normal_roughness",
+            "diffuse_albedo_metallic", "specular_albedo", "specular_hit_depth"),
+            Pipeline.getHybridModule().outputImageConfigs.stream().map(image -> image.name).toList());
+        for (boolean rr : new boolean[] {true, false, true}) {
+            Presets preset = rr ? Presets.RT_DLSSRR : Presets.RT_NRD_DLSS;
+            Pipeline.switchToPresetMode(preset.key);
+            assertEquals(rr, Pipeline.usesRayReconstruction());
+            assertEquals(rr ? "render_pipeline.true" : "render_pipeline.false", PipelineSettings.getModuleValue(
+                Pipeline.DLSS_MODULE_NAME, PipelineSettings.RAY_RECONSTRUCTION_ATTRIBUTE));
+            assertFalse(has(Pipeline.NRD_MODULE_NAME) || has(Pipeline.TEMPORAL_ACCUMULATION_MODULE_NAME));
+            assertEquals("render_pipeline.true", builtHybrid(Pipeline.HYBRID_USE_JITTER_ATTR));
+            assertEquals("render_pipeline.true", builtHybrid(Pipeline.HYBRID_SOFT_SHADOWS_ATTR));
+            PipelineBuild.connectFogTransmission();
+            PipelineBuild.Layout layout = PipelineBuild.layOut();
+            Module dlss = module(Pipeline.DLSS_MODULE_NAME);
+            for (ImageConfig input : dlss.inputImageConfigs) {
+                ImageConfig output = Pipeline.getHybridModule().getOutputImageConfig(input.name);
+                assertNotNull(output);
+                assertEquals(input.format, output.format);
+                assertEquals(rr || !PresetAssembly.RAY_RECONSTRUCTION_GUIDES.contains(input.name),
+                    layout.imageIds().get(input).equals(layout.imageIds().get(output)), input.name);
+            }
+        }
+        superResolution = false;
+        assertTrue(Pipeline.isHybridPresetAvailable(Presets.RT_DLSSRR.key));
+        assertFalse(Pipeline.isHybridPresetAvailable(Presets.RT_NRD_DLSS.key));
+        assertEquals(Presets.RT_NRD_FSR.key, Pipeline.processPresetName(null));
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_DLSSRR.key);
+        holdsTogether(Presets.RT_DLSSRR, false);
+
+        for (String renderer : List.of(Pipeline.FLUX, Pipeline.PATH_TRACER, Pipeline.HYBRID)) {
+            Pipeline.switchRenderer(renderer, Presets.RT_DLSSRR.key);
+            assertEquals(renderer, Pipeline.activeRenderer());
+            assertTrue(Pipeline.usesRayReconstruction());
+            assertEquals(renderer.equals(Pipeline.HYBRID), has(Pipeline.HYBRID_MODULE_NAME));
+            assertEquals(!renderer.equals(Pipeline.HYBRID), has(Pipeline.RAY_TRACING_MODULE_NAME));
+            numbersItsImages(renderer);
+        }
+    }
+
+    @Test
     void hybridFallbackWhenModuleUnavailableOrPresetUnsupported() {
+        rayReconstruction = false;
+        assertFalse(Pipeline.isHybridPresetAvailable(Presets.RT_DLSSRR.key));
         Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_DLSSRR.key);
         assertTrue(Pipeline.usesHybrid());
         assertEquals(Presets.RT_NRD_DLSS.key, Pipeline.INSTANCE.activePresetName,

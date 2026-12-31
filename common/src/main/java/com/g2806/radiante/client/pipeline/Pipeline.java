@@ -474,21 +474,28 @@ public class Pipeline {
     }
 
     /**
-     * Whether a preset can run here with Radiante Hybrid. Hybrid supports Native (RT_NRD), FSR, XeSS, and DLSS Super
-     * Resolution (RT_NRD_DLSS), never DLSS Ray Reconstruction (RT_DLSSRR) or phone GSR (RT_GSR).
+     * Whether a preset can run here with Radiante Hybrid. DLSS checks the two NGX features independently.
      */
     public static boolean isHybridPresetAvailable(String presetName) {
         if (host.phone() || !hybridAvailable()) {
             return false;
         }
         Presets preset = Presets.byKey(presetName);
-        if (preset == null || preset == Presets.RT_DLSSRR || preset == Presets.RT_GSR) {
+        if (preset == null || preset == Presets.RT_GSR) {
             return false;
         }
         String upscaler = PresetAssembly.upscalerOf(preset);
-        return areModulesAvailable(HYBRID_MODULE_NAME, TONE_MAPPING_MODULE_NAME, POST_RENDER_MODULE_NAME)
-            && (upscaler == null || isModuleAvailable(upscaler))
-            && (preset != Presets.RT_NRD_DLSS || host.dlssSuperResolution());
+        if (!areModulesAvailable(HYBRID_MODULE_NAME, TONE_MAPPING_MODULE_NAME, POST_RENDER_MODULE_NAME)
+                || (upscaler != null && !isModuleAvailable(upscaler))) {
+            return false;
+        }
+        try {
+            // Older PT renderers assumed RR when the capability query was missing. Hybrid needs a positive answer.
+            return (preset != Presets.RT_DLSSRR || host.rayReconstruction())
+                && (preset != Presets.RT_NRD_DLSS || host.dlssSuperResolution());
+        } catch (UnsatisfiedLinkError olderRenderer) {
+            return false;
+        }
     }
 
     /** Whether a preset can run here with that tracer. Those of Flux are the same without NRD: it cleans its own light. */
@@ -607,7 +614,7 @@ public class Pipeline {
         if (isPresetAvailable(Presets.RT_NRD_DLSS.key)) {
             return Presets.RT_NRD_DLSS.key;
         }
-        if (isPresetAvailable(Presets.RT_DLSSRR.key)) {
+        if (!usesHybrid() && isPresetAvailable(Presets.RT_DLSSRR.key)) {
             // The driver's DLSS: Ray Reconstruction is all it has.
             return Presets.RT_DLSSRR.key;
         }
@@ -901,7 +908,12 @@ public class Pipeline {
             return requestedPresetName;
         }
 
-        return getBestAvailablePresetName();
+        String fallback = getBestAvailablePresetName();
+        if (usesHybrid() && (Presets.RT_DLSSRR.key.equals(requestedPresetName)
+                || Presets.RT_NRD_DLSS.key.equals(requestedPresetName))) {
+            RadianteClient.LOGGER.warn("Hybrid preset {} unavailable, using {}", requestedPresetName, fallback);
+        }
+        return fallback;
     }
 
     /**

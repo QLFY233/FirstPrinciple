@@ -28,14 +28,14 @@ struct HybridModuleContext;
 // Windows Vulkan Hybrid world renderer: rasterizes solid and cutout Minecraft chunks directly from
 // Chunk1::geometryBuffer via zero-copy buffer device addresses into a compact G-buffer, then shades
 // the visible surface with hardware Ray Query sun shadows over WorldPrepare's TLAS and writes the
-// five upstream output images consumed by FSR3 / DLSS SR / XeSS / ToneMapping / PostRender.
+// five common outputs plus three optional DLSS Ray Reconstruction guides.
 class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     friend HybridModuleContext;
 
   public:
     constexpr static std::string_view NAME = "render_pipeline.module.hybrid.name";
     constexpr static uint32_t inputImageNum = 0;
-    constexpr static uint32_t outputImageNum = 5;
+    constexpr static uint32_t outputImageNum = 8;
 
     enum Output : uint32_t {
         Radiance = 0,        // VK_FORMAT_R16G16B16A16_SFLOAT
@@ -43,6 +43,9 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         FirstHitDepth = 2,   // VK_FORMAT_R16_SFLOAT
         MotionVector = 3,    // VK_FORMAT_R16G16_SFLOAT
         NormalRoughness = 4, // VK_FORMAT_R16G16B16A16_SFLOAT
+        DiffuseAlbedoMetallic = 5, // VK_FORMAT_R8G8B8A8_UNORM
+        SpecularAlbedo = 6,        // VK_FORMAT_R8G8B8A8_UNORM
+        SpecularHitDepth = 7,      // VK_FORMAT_R16_SFLOAT
     };
 
     HybridModule();
@@ -71,6 +74,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
   private:
     struct Frame {
         std::array<std::shared_ptr<gpu::DeviceLocalImage>, outputImageNum> outputs{};
+        bool rayReconstruction = false;
 
         // Internal G-buffer & forward transparent attachments.
         std::shared_ptr<gpu::DeviceLocalImage> albedoEmission;

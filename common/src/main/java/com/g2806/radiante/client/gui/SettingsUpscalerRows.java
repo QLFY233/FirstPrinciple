@@ -290,6 +290,11 @@ abstract class SettingsUpscalerRows extends SettingsChoices {
                     refreshQualityLater();
                 });
         }
+        if (hybrid()) {
+            return OptionInstance.createBoolean("options.radiante.ray_reconstruction",
+                tooltip("options.radiante.ray_reconstruction.hybrid"), this.pendingRayReconstruction,
+                value -> this.pendingRayReconstruction = value);
+        }
         // A shader pack with a denoiser of its own is cleaned by it only with this off: said here, where that is chosen.
         ShaderPackLibrary.Entry pack = ShaderPackLibrary.entry(PipelineShaderPack.shaderPackPath());
         OptionInstance.TooltipSupplier<Boolean> tooltip = pack == null || !pack.ownDenoiser()

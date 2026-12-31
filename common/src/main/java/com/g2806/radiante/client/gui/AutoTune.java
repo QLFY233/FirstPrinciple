@@ -241,7 +241,8 @@ public final class AutoTune {
             RadianteRenderer.gpuIdentity(),
             RadianteRenderer.isNvidiaGpu(),
             RadianteRenderer.isIntelGpu(),
-            Pipeline.isPresetAvailable(Presets.RT_DLSSRR.key),
+            // Hybrid RR is opt-in. Keep the existing recommendations until it has its own measurements.
+            !Pipeline.usesHybrid() && Pipeline.isPresetAvailable(Presets.RT_DLSSRR.key),
             Pipeline.isPresetAvailable(Presets.RT_NRD_DLSS.key),
             Pipeline.isPresetAvailable(Presets.RT_NRD_XESS.key),
             Pipeline.isPresetAvailable(Presets.RT_NRD_FSR.key),

@@ -50,6 +50,7 @@ constexpr float kHybridLocalLightGain = 7.5f;
 
 constexpr uint32_t kLightingFlagTransparentSunShadows = 1u << 0u;
 constexpr uint32_t kLightingFlagSoftShadows = 1u << 1u;
+constexpr uint32_t kLightingFlagRayReconstruction = 1u << 2u;
 
 float hybridLocalLumaCpu(const glm::vec3 &c) noexcept {
     return glm::dot(glm::max(c, glm::vec3(0.0f)), glm::vec3(0.2126f, 0.7152f, 0.0722f));
@@ -486,6 +487,14 @@ std::shared_ptr<gpu::DescriptorTable> makeLightingDescriptorTable(const std::sha
         .descriptorCount = 1,
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
     });
+    for (uint32_t binding = 28; binding <= 30; ++binding) {
+        bindings.defineDescriptorLayoutSetBinding({
+            .binding = binding,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        });
+    }
 
     bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
     return builder.build(device);
@@ -625,6 +634,12 @@ std::shared_ptr<gpu::DescriptorTable> makeCompositeDescriptorTable(const std::sh
             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
         });
     }
+    bindings.defineDescriptorLayoutSetBinding({
+        .binding = 8,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    });
     bindings.endDescriptorLayoutSetBinding().endDescriptorLayoutSet();
     return builder.build(device);
 }
@@ -676,10 +691,20 @@ bool HybridModule::setOrCreateOutputImages(std::vector<std::shared_ptr<gpu::Devi
     constexpr VkImageUsageFlags kOutputUsage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
+    // Consumers build first. Only DLSS RR connects these outputs and supplies all three at render size.
+    // Derive this from the graph on every rebuild so a saved runtime setting cannot bypass the shadow filter.
     Frame &frame = frames_[frameIndex];
+    frame.rayReconstruction = images[DiffuseAlbedoMetallic] != nullptr;
+    if ((images[SpecularAlbedo] != nullptr) != frame.rayReconstruction ||
+        (images[SpecularHitDepth] != nullptr) != frame.rayReconstruction) {
+        radiante::err() << "[Hybrid] incomplete DLSS Ray Reconstruction guides" << std::endl;
+        return false;
+    }
     for (uint32_t i = 0; i < outputImageNum; ++i) {
         if (images[i] == nullptr) {
-            images[i] = gpu::DeviceLocalImage::create(framework->device(), framework->vma(), false, width_, height_, 1,
+            const bool unusedGuide = i >= DiffuseAlbedoMetallic;
+            images[i] = gpu::DeviceLocalImage::create(framework->device(), framework->vma(), false,
+                                                      unusedGuide ? 1 : width_, unusedGuide ? 1 : height_, 1,
                                                       formats[i], kOutputUsage);
         }
         frame.outputs[i] = images[i];
@@ -855,6 +880,7 @@ void HybridModule::build() {
                     << ", transparent_sun_shadows="
                     << (transparentSunShadows_.load(std::memory_order_relaxed) ? "on" : "off") << ", soft_shadows="
                     << (softShadows_.load(std::memory_order_relaxed) ? "on" : "off")
+                    << ", ray_reconstruction=" << (frames_.front().rayReconstruction ? "on" : "off")
                     << ", cave_ambient=" << caveAmbientBrightness_.load(std::memory_order_relaxed)
                     << ", water_effects=" << waterEffectStrength_.load(std::memory_order_relaxed)
                     << ", debug_view="
@@ -1173,7 +1199,10 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindBuffer(frame.localStatsBuffer, 0, 24)
             ->bindBuffer(visCacheBuffer_, 0, 25)
             ->bindImage(frame.rawSunVis, VK_IMAGE_LAYOUT_GENERAL, 0, 26)
-            ->bindImage(frame.rawLocalDirect, VK_IMAGE_LAYOUT_GENERAL, 0, 27);
+            ->bindImage(frame.rawLocalDirect, VK_IMAGE_LAYOUT_GENERAL, 0, 27)
+            ->bindImage(frame.outputs[DiffuseAlbedoMetallic], VK_IMAGE_LAYOUT_GENERAL, 0, 28)
+            ->bindImage(frame.outputs[SpecularAlbedo], VK_IMAGE_LAYOUT_GENERAL, 0, 29)
+            ->bindImage(frame.outputs[SpecularHitDepth], VK_IMAGE_LAYOUT_GENERAL, 0, 30);
         frame.boundGeometryTables.fill(defaultDummySsbo_->vkBuffer());
 
         frame.shadowTemporalTable = makeShadowTemporalDescriptorTable(device);
@@ -1247,7 +1276,8 @@ void HybridModule::createFrameResources(Framework &framework) {
             ->bindSamplerImage(gbufferSampler_, frame.outputs[LinearDepth], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
                                4, 0)
             ->bindImage(frame.outputs[Radiance], VK_IMAGE_LAYOUT_GENERAL, 0, 5)
-            ->bindBuffer(frame.lightingUbo, 0, 7);
+            ->bindBuffer(frame.lightingUbo, 0, 7)
+            ->bindImage(frame.outputs[SpecularAlbedo], VK_IMAGE_LAYOUT_GENERAL, 0, 8);
     }
 }
 
@@ -1768,6 +1798,7 @@ void HybridModule::render(HybridModuleContext &context) {
     uint32_t lightingFlags = 0u;
     if (transparentSunShadows) lightingFlags |= kLightingFlagTransparentSunShadows;
     if (softShadows) lightingFlags |= kLightingFlagSoftShadows;
+    if (frame.rayReconstruction) lightingFlags |= kLightingFlagRayReconstruction;
 
     HybridLightingUniforms lightingUniforms{};
     lightingUniforms.rasterViewProjInv = rasterViewProjInv;
@@ -2588,12 +2619,11 @@ void HybridModule::render(HybridModuleContext &context) {
     }
 
     // 4. Shade G-buffer with Ray Query sun/moon shadows and clustered local shadows (with visibility cache).
-    // When soft_shadows is enabled for lighting/shadow views, writes raw shadow buffers and delegates final shading
-    // to the spatiotemporal shadow denoiser; otherwise bypasses denoiser with zero overhead.
+    // RR keeps the soft shadow samples but needs the shaded image before temporal or spatial filtering.
     const bool runTransparentPass =
         (lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::Off));
     const bool runDenoise =
-        softShadows &&
+        softShadows && !frame.rayReconstruction &&
         (lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::Off) ||
          lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::SunVis) ||
          lightingUniforms.debugView == static_cast<uint32_t>(hybrid_core::HybridDebugView::LocalLight));
@@ -2612,6 +2642,9 @@ void HybridModule::render(HybridModuleContext &context) {
         {frame.outputs[FirstHitDepth], gpu::ImageUsage::StorageWrite, kCompute, true},
         {frame.outputs[MotionVector], gpu::ImageUsage::StorageWrite, kCompute, true},
         {frame.outputs[NormalRoughness], gpu::ImageUsage::StorageWrite, kCompute, true},
+        {frame.outputs[DiffuseAlbedoMetallic], gpu::ImageUsage::StorageWrite, kCompute, true},
+        {frame.outputs[SpecularAlbedo], gpu::ImageUsage::StorageWrite, kCompute, true},
+        {frame.outputs[SpecularHitDepth], gpu::ImageUsage::StorageWrite, kCompute, true},
     });
 
     if (hasTlas) {
@@ -2835,6 +2868,7 @@ void HybridModule::render(HybridModuleContext &context) {
             {frame.transRefract, gpu::ImageUsage::Sampled, kCompute},
             {frame.outputs[LinearDepth], gpu::ImageUsage::Sampled, kCompute},
             {frame.outputs[Radiance], gpu::ImageUsage::StorageWrite, kCompute, true},
+            {frame.outputs[SpecularAlbedo], gpu::ImageUsage::Storage, kCompute},
         });
 
         frame.compositeTable->bindBuffer(skyUniformBuf, 0, 6);

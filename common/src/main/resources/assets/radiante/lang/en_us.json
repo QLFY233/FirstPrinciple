@@ -727,6 +727,7 @@
   "options.radiante.tunable.flux_cache_updates.tooltip": "How many thousand block faces have their light worked out again each frame. Higher follows a door, a lamp or the sun sooner; lower is faster.",
   "options.radiante.flux_sharp_reflections": "Sharp Shadows in Reflections",
   "options.radiante.flux_sharp_reflections.tooltip": "Traces the sun's shadows in mirrors and water. Off is faster, and shadows in reflections turn blocky.",
+  "options.radiante.ray_reconstruction.hybrid.tooltip": "NVIDIA DLSS Ray Reconstruction replaces Hybrid’s soft shadow filter. Turn it off to use DLSS Super Resolution.",
   "options.radiante.ray_reconstruction.flux.tooltip": "DLSS's AI denoiser for NVIDIA RTX, in place of Radiante Flux's own cleaning. Finer reflections, fewer FPS. It always uses Full-Resolution Light.",
   "options.radiante.debug_logging.tooltip": "Writes extra renderer details to the game log for bug reports. Does not change the picture.",
   "options.radiante.category.debug": "Debug",

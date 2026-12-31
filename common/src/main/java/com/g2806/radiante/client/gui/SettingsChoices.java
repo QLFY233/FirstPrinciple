@@ -321,7 +321,8 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
 
     /** What Ray Reconstruction starts as with the renderer chosen here (Pipeline.byDefault). */
     boolean rayReconstructionByDefault() {
-        return !hybrid() && Pipeline.byDefault(Presets.RT_DLSSRR, flux()) == Presets.RT_DLSSRR;
+        return hybrid() ? !presetAvailable(Presets.RT_NRD_DLSS) && presetAvailable(Presets.RT_DLSSRR)
+            : Pipeline.byDefault(Presets.RT_DLSSRR, flux()) == Presets.RT_DLSSRR;
     }
 
     /** Whether the pipeline chosen here has Ray Reconstruction clean the picture. */
@@ -606,7 +607,8 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         this.shownPreset = null;
         this.pendingPreset = result.preset() == Presets.RT_NRD_DLSS ? Presets.RT_DLSSRR : result.preset();
         // Measured with the tracer in use, which stays as chosen; one only picked so far has a start of its own.
-        this.pendingRayReconstruction = flux() == Pipeline.usesFlux() ? result.rayReconstruction()
+        this.pendingRayReconstruction = flux() == Pipeline.usesFlux() && hybrid() == Pipeline.usesHybrid()
+            ? result.rayReconstruction()
             : rayReconstructionByDefault();
         if (PipelineSettings.getShaderPackValue(RtAttributes.RAY_BOUNCES_ATTRIBUTE) != null) {
             this.pendingBounces = result.quality().bounces;

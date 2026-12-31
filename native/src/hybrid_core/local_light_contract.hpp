@@ -13,7 +13,8 @@ inline constexpr uint32_t kHybridClusterTileSize = 16u;
 inline constexpr uint32_t kHybridClusterGridZ = 24u;
 inline constexpr uint32_t kHybridClusterMaxLights = 8u;
 inline constexpr uint32_t kHybridMaxActiveLights = 1024u;
-inline constexpr uint32_t kHybridDefaultMaxLocalRaysPerPx = 2u;
+// Cover a held source and two placed lights without reusing half-cell visibility at their crossover.
+inline constexpr uint32_t kHybridDefaultMaxLocalRaysPerPx = 3u;
 inline constexpr float kHybridClusterZNear = 0.05f;
 inline constexpr float kHybridClusterZFar = 96.0f;
 
@@ -71,6 +72,9 @@ enum class HybridLightSourceTag : uint8_t {
     DroppedItemProxy = 2u,
     ArmedEntityHeld = 3u,
     SelfLitEntity = 4u,
+    EndRodX = 5u,
+    EndRodY = 6u,
+    EndRodZ = 7u,
 };
 
 inline uint32_t packHybridLightFlags(HybridLocalLightKind kind,

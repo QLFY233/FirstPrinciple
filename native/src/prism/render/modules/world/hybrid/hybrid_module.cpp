@@ -147,6 +147,7 @@ constexpr int kMaskHand = 8;
 constexpr int kMaskParticle = 32;
 
 // Matches hybrid_entity_gbuffer.{vert,frag} entity flags.
+constexpr uint32_t kEntityFlagSlimeShell = 1u << 4u;
 constexpr uint32_t kEntityFlagHand = 1u << 0u;
 constexpr uint32_t kEntityFlagHasPrevGeo = 1u << 1u;
 constexpr uint32_t kEntityFlagIsText = 1u << 2u;
@@ -284,6 +285,18 @@ std::shared_ptr<gpu::DescriptorTable> makeGBufferDescriptorTable(const std::shar
         .defineDescriptorLayoutSetBinding({
             .binding = 3,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 4,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        })
+        .defineDescriptorLayoutSetBinding({
+            .binding = 5,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             .descriptorCount = 1,
             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
         })
@@ -884,6 +897,7 @@ void HybridModule::preClose() {
     windyDoubleSidedGBufferPipeline_ = nullptr;
     entityGBufferPipeline_ = nullptr;
     handGBufferPipeline_ = nullptr;
+    transparentEntityPipeline_ = nullptr;
     transparentPipeline_ = nullptr;
     clusterMarkPipeline_ = nullptr;
     lightClusterPipeline_ = nullptr;
@@ -1514,6 +1528,34 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
             .definePipelineLayout(frames_.front().transparentTable)
             .build(device);
 
+    // Premultiplied over for entity layers. Preserve the water exit marker (accum.a >= 1.5),
+    // refractive depth and offset even with overlapping sprites.
+    auto entityAccum = accumBlend;
+    entityAccum.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    entityAccum.alphaBlendOp = VK_BLEND_OP_MAX;
+    auto entityModulate = modulateBlend;
+    entityModulate.colorWriteMask &= ~VK_COLOR_COMPONENT_A_BIT;
+    auto entityFrag = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_entity_transparent_frag.spv").string());
+    transparentEntityPipeline_ =
+        gpu::GraphicsPipelineBuilder{}
+            .defineRenderPass(transparentRenderPass_, 0)
+            .beginShaderStage()
+            .defineShaderStage(entityVertShader, VK_SHADER_STAGE_VERTEX_BIT)
+            .defineShaderStage(entityFrag, VK_SHADER_STAGE_FRAGMENT_BIT)
+            .endShaderStage()
+            .defineVertexInputState<void>()
+            .defineViewportScissorState(makeViewport(0.0f, 0.5f))
+            .defineRasterizationState(raster)
+            .defineDepthStencilState(reverseZReadOnlyDepth)
+            .beginColorBlendAttachmentState()
+            .defineColorBlendAttachmentState(entityAccum)
+            .defineColorBlendAttachmentState(entityModulate)
+            .defineColorBlendAttachmentState(noWriteBlend)
+            .endColorBlendAttachmentState()
+            .definePipelineLayout(frames_.front().gbufferTable)
+            .build(device);
+
     transparentCompositePipeline_ = gpu::ComputePipelineBuilder{}
                                         .defineShader(transCompShader)
                                         .definePipelineLayout(frames_.front().compositeTable)
@@ -1530,7 +1572,8 @@ void HybridModule::render(HybridModuleContext &context) {
         context.worldPrepareContext == nullptr || gbufferPipeline_ == nullptr ||
         doubleSidedGBufferPipeline_ == nullptr || windyGBufferPipeline_ == nullptr ||
         windyDoubleSidedGBufferPipeline_ == nullptr || entityGBufferPipeline_ == nullptr ||
-        handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr || clusterMarkPipeline_ == nullptr ||
+        handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr || transparentEntityPipeline_ == nullptr ||
+        clusterMarkPipeline_ == nullptr ||
         lightClusterPipeline_ == nullptr || lightingPipeline_ == nullptr || shadowTemporalPipeline_ == nullptr ||
         shadowAtrousPipeline_ == nullptr || transparentCompositePipeline_ == nullptr) {
         return;
@@ -1705,6 +1748,7 @@ void HybridModule::render(HybridModuleContext &context) {
                                        hasPrevCamera_ ? prevWindWeather_ : worldUbo.windWeather,
                                        windHistoryInvalid ? 1.0f : 0.0f);
     frame.gbufferFrameUbo->uploadToBuffer(&frameUniforms);
+    frame.gbufferTable->bindBuffer(worldUniformBuf, 0, 4)->bindBuffer(skyUniformBuf, 0, 5);
 
     const auto texMapBuf = buffers->textureMappingBuffer();
     const auto &activeTexMapBuf = (texMapBuf != nullptr) ? texMapBuf : defaultTextureMappingBuffer_;
@@ -1752,6 +1796,7 @@ void HybridModule::render(HybridModuleContext &context) {
     // 2b. Gather world entities, block entities, dropped items, sign text, and first-person hands into the draw SSBO.
     entityDrawsCpu_.clear();
     worldEntityCmds_.clear();
+    transparentEntityCmds_.clear();
     handEntityCmds_.clear();
     {
         const auto &entityDraws = context.worldPrepareContext->entityDraws();
@@ -1801,8 +1846,10 @@ void HybridModule::render(HybridModuleContext &context) {
                     groupName = (*groupNames)[j];
                 }
                 const bool isText = groupName.rfind("text", 0) == 0;
-                // Under PARTICLE_MASK, rasterize sign text / name tags in T13; skip generic particles until M6.
-                if (!isHand && !isWorldEntity && !(isPlayerBody && !isFirstPerson) && !isText) {
+                // Other particle-mask groups include outlines, block breaking and name tag plates.
+                const bool particle = isParticleMask && groupName == "hybrid_particle";
+                const bool slimeShell = isWorldEntity && groupName == "hybrid_slime_shell";
+                if (!isHand && !isWorldEntity && !(isPlayerBody && !isFirstPerson) && !isText && !particle) {
                     continue;
                 }
 
@@ -1815,6 +1862,7 @@ void HybridModule::render(HybridModuleContext &context) {
                 const bool zOffsetForward = isText || (groupName == "entity_solid_z_offset_forward");
 
                 uint32_t eFlags = 0u;
+                if (slimeShell) eFlags |= kEntityFlagSlimeShell;
                 if (isHand) eFlags |= kEntityFlagHand;
                 if (hasPrevGeo) eFlags |= kEntityFlagHasPrevGeo;
                 if (isText) eFlags |= kEntityFlagIsText;
@@ -1839,6 +1887,8 @@ void HybridModule::render(HybridModuleContext &context) {
 
                 if (isHand) {
                     handEntityCmds_.push_back(EntityDrawCmd{drawIndex, indexCount});
+                } else if (particle || slimeShell) {
+                    transparentEntityCmds_.push_back(EntityDrawCmd{drawIndex, indexCount});
                 } else {
                     worldEntityCmds_.push_back(EntityDrawCmd{drawIndex, indexCount});
                 }
@@ -2763,6 +2813,15 @@ void HybridModule::render(HybridModuleContext &context) {
                     .sectionOffsetCamRel = draw.sectionOffsetCamRel,
                 };
                 vkCmdPushConstants(vkCmd, transLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+                vkCmdDraw(vkCmd, draw.indexCount, 1u, 0u, 0u);
+            }
+        }
+        if (!transparentEntityCmds_.empty()) {
+            cmd->bindGraphicsPipeline(transparentEntityPipeline_)
+                ->bindDescriptorTable(frame.gbufferTable, VK_PIPELINE_BIND_POINT_GRAPHICS);
+            for (const EntityDrawCmd &draw : transparentEntityCmds_) {
+                const HybridDrawPushConstants pc{.sectionSlot = draw.drawIndex};
+                vkCmdPushConstants(vkCmd, gbufferLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
                 vkCmdDraw(vkCmd, draw.indexCount, 1u, 0u, 0u);
             }
         }

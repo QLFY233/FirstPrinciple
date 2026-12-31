@@ -343,6 +343,18 @@ bool hybridUnpackVisCacheValue(uint packedVal, uint keyTag, uint versionEpoch, o
     return true;
 }
 
+// A 4x4 stratified pattern per light, scrambled per tile. Changing the frame or the light's
+// position in a candidate list must not move a stationary penumbra. Both dimensions cover
+// all four strata in each aligned 2x2 quad, with independent offsets within the strata.
+vec2 hybridStableShadowSample(uvec2 px, uint lightSeed) {
+    uint tile = hybridHashU32((px.x >> 2u) ^ ((px.y >> 2u) * 0x9E3779B1u) ^ lightSeed);
+    uvec2 stratum = ((px & 1u) << 1u) | (((px >> 1u) ^ px.yx) & 1u);
+    stratum ^= uvec2(tile, tile >> 2u) & 3u;
+    uint h = hybridHashU32(tile ^ ((px.x & 3u) + 4u * (px.y & 3u)));
+    vec2 jitter = (vec2(uvec2(h, h >> 16u) & 65535u) + 0.5) / 65536.0;
+    return (vec2(stratum) + jitter) * 0.25;
+}
+
 // High-frequency screen-space spatiotemporal blue-noise-like 2D sample (IGN + R2 plastic constant).
 vec2 hybridShadowNoise2D(uvec2 px, uint frameIndex, uint salt) {
     uint f = (frameIndex + salt * 17u) & 63u;

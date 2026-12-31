@@ -533,7 +533,8 @@ void main() {
             }
 
             // World-space local-light visibility cache probe & RT ray budget allocation (streaming, zero vec3 arrays).
-            bool visCacheEnabled = (uClusterUBO.visCacheMask != 0u) && (maxLocalRays > 0u);
+            bool visCacheEnabled = (uClusterUBO.visCacheMask != 0u) && (maxLocalRays > 0u) &&
+                                   (candCount > maxLocalRays);
             uint clusterFrameIdx = uClusterUBO.frameIndex;
             uint sceneVer = uClusterUBO.sceneVersion;
             uint maxCacheAge = max(uClusterUBO.visCacheMaxAge, 1u);
@@ -554,7 +555,10 @@ void main() {
                 traceLightIdx[traceCount++] = candLightIdx[0];
 
                 uint maxProbeCount = min(candCount, 6u);
-                float minProbeScore = 0.025 * candScore[0];
+                // A held source gets a 10000x scheduling priority. It must never raise the
+                // radiometric threshold for other lights or starve the visibility cache.
+                float minProbeScore = 0.025 * candScore[0] /
+                                      max(uLocalLights.lights[candLightIdx[0]].priorityBias, 1.0);
                 uint rotCand = (maxProbeCount > 1u)
                                    ? (1u + ((clusterFrameIdx + uint(px.x) + uint(px.y)) % (maxProbeCount - 1u)))
                                    : 0u;
@@ -670,8 +674,6 @@ void main() {
             bool simpleShadow = (hybridUBO.sunShadowMode == HYBRID_SUN_SHADOW_SIMPLE);
             bool coloredTransparentShadows =
                 (hybridUBO.lightingFlags & HYBRID_LIGHTING_FLAG_TRANSPARENT_SUN_SHADOWS) != 0u;
-            uint rngFrame = uint(hybridUBO.cameraCellOrigin.w);
-
             // Hardware Ray Query Sun/Moon visibility with cone-jittered soft shadows & RGB stained-glass transmission.
             if (needPrimaryRay) {
                 vec3 rayDir = primaryDir;
@@ -680,7 +682,7 @@ void main() {
                                           ? HYBRID_MOON_HALF_ANGLE_RAD
                                           : ((hybridUBO.cameraCellFrac.w > 0.0) ? hybridUBO.cameraCellFrac.w
                                                                                 : HYBRID_SUN_HALF_ANGLE_RAD);
-                    vec2 uPrimary = hybridShadowNoise2D(uvec2(px), rngFrame, 0u);
+                    vec2 uPrimary = hybridStableShadowSample(uvec2(px), 0u);
                     vec3 jitteredDir = hybridSampleConeDirection(primaryDir, halfAngle, uPrimary);
                     if (dot(jitteredDir, N) > 0.005) {
                         rayDir = jitteredDir;
@@ -758,6 +760,7 @@ void main() {
                     }
 
                     vec3 centerDir = toLightCenter / centerDist;
+                    uint lightSeed = light.stableIdLo ^ light.stableIdHi;
                     vec3 targetPos = light.posRange.xyz;
                     vec3 lightDir;
                     float tMax;
@@ -789,7 +792,7 @@ void main() {
                         vec3 faceCenter = light.posRange.xyz + faceAxis * 0.52;
                         targetPos = faceCenter;
                         if (softShadows) {
-                            vec2 uLocal = hybridShadowNoise2D(uvec2(px), rngFrame, 1u + w);
+                            vec2 uLocal = hybridStableShadowSample(uvec2(px), lightSeed);
                             vec2 jitterUV = (uLocal * 2.0 - 1.0) * 0.38;
                             vec3 jitteredTarget = faceCenter + faceU * jitterUV.x + faceV * jitterUV.y;
                             vec3 toJittered = jitteredTarget - shadowOrigin;
@@ -802,10 +805,25 @@ void main() {
                         float lightDist = length(toLight);
                         lightDir = toLight / max(lightDist, 1e-5);
                         tMax = (centerDist < 0.55) ? 0.0002 : max(lightDist - 0.015, 0.0002);
+                    } else if (hybridLightKind(light) == HYBRID_LIGHT_KIND_BLOCK_POINT &&
+                               hybridLightFalloffMode(light) == HYBRID_LIGHT_FALLOFF_FLAME && light.dirShape.w > 0.0) {
+                        // End rod: sample inside the 2/16-wide luminous shaft, then end the ray
+                        // at its near surface. The wider base and external blockers still cast.
+                        if (softShadows) {
+                            vec2 uLocal = hybridStableShadowSample(uvec2(px), lightSeed);
+                            targetPos += hybridSampleDiskOffset(centerDir, min(0.055, centerDist * 0.25), uLocal);
+                        }
+                        vec3 toLight = targetPos - shadowOrigin;
+                        float lightDist = length(toLight);
+                        lightDir = toLight / max(lightDist, 1e-5);
+                        vec3 halfSize = mix(vec3(0.0625), vec3(light.dirShape.w), abs(light.dirShape.xyz));
+                        vec3 offset = targetPos - light.posRange.xyz;
+                        vec3 exitT = (halfSize + sign(lightDir) * offset) / max(abs(lightDir), vec3(1e-6));
+                        tMax = max(lightDist - min(exitT.x, min(exitT.y, exitT.z)) - 0.002, 0.0002);
                     } else {
                         if (softShadows) {
                             float diskRadius = min(clamp(light.colorRadius.w * 0.55, 0.015, 0.25), centerDist * 0.25);
-                            vec2 uLocal = hybridShadowNoise2D(uvec2(px), rngFrame, 1u + w);
+                            vec2 uLocal = hybridStableShadowSample(uvec2(px), lightSeed);
                             vec3 jitteredTarget =
                                 light.posRange.xyz + hybridSampleDiskOffset(centerDir, diskRadius, uLocal);
                             vec3 toJittered = jitteredTarget - shadowOrigin;
@@ -883,8 +901,9 @@ void main() {
 
             if (runDenoise) {
                 imageStore(uOutRawSunVis, px, vec4(clamp(primaryVis, vec3(0.0), vec3(1.0)), hitDistNorm));
+                vec3 lighting = directLocal / hybridLocalModulation(albedo, metallic);
                 imageStore(uOutRawLocalDirect, px,
-                           vec4(hybridSanitizeRadiance(directLocal), (candCount > 0u) ? 1.0 : 0.0));
+                           vec4(hybridSanitizeRadiance(lighting), (candCount > 0u) ? 1.0 : 0.0));
             } else {
                 vec3 sunVisFinal = isMoon ? vec3(0.0) : primaryVis;
                 float skyFactor = pow(clamp(skyLight, 0.0, 1.0), 1.6);

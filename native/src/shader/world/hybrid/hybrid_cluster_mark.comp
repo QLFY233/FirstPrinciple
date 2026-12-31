@@ -51,26 +51,17 @@ void main() {
         if (matId != 0u && depth > 0.0) {
             bool partitioned = (clusterUBO.flags & HYBRID_CLUSTER_FLAG_DEPTH_PARTITIONED) != 0u;
             bool isHand = partitioned && ((matWord & (1u << 17u)) != 0u);
-            if (isHand) {
-                // First-person hand uses HUD FOV in the upper reverse-Z half-range; conservatively mark near slices 0..5.
-                atomicOr(sTileMask, 0x3Fu);
-            } else {
-                float ndcZ = partitioned ? clamp(depth * 2.0, 0.0, 1.0) : clamp(depth, 0.0, 1.0);
-                vec2 uv = (vec2(px) + 0.5) /
-                          vec2(float(max(clusterUBO.screenWidth, 1u)), float(max(clusterUBO.screenHeight, 1u)));
-                vec2 ndcXY = uv * 2.0 - 1.0;
-                vec4 viewH = clusterUBO.invUnjitteredProj * vec4(ndcXY, ndcZ, 1.0);
-                float invW = (abs(viewH.w) > 1e-6) ? (1.0 / viewH.w) : 1.0;
-                float linearDepth = max(-(viewH.z * invW), 0.01);
-                uint sliceZ = hybridClusterSliceFromDepth(
-                    linearDepth,
-                    clusterUBO.zNear,
-                    clusterUBO.logDepthScale,
-                    clusterUBO.logDepthBias,
-                    max(clusterUBO.gridZ, 1u)
-                );
-                atomicOr(sTileMask, 1u << min(sliceZ, 31u));
-            }
+            // applyHandFovScale changes X/Y only. Undo the hand viewport before reconstructing
+            // view depth, just like the lighting pass. A fixed near mask missed distant knuckles.
+            float ndcZ = partitioned ? depth * 2.0 - (isHand ? 1.0 : 0.0) : depth;
+            vec2 uv = (vec2(px) + 0.5) / vec2(clusterUBO.screenWidth, clusterUBO.screenHeight);
+            vec4 viewH = clusterUBO.invUnjitteredProj * vec4(uv * 2.0 - 1.0, clamp(ndcZ, 0.0, 1.0), 1.0);
+            float invW = (abs(viewH.w) > 1e-6) ? (1.0 / viewH.w) : 1.0;
+            float linearDepth = max(-(viewH.z * invW), 0.01);
+            uint sliceZ = hybridClusterSliceFromDepth(linearDepth, clusterUBO.zNear, clusterUBO.logDepthScale,
+                                                       clusterUBO.logDepthBias, max(clusterUBO.gridZ, 1u));
+            uint bit = 1u << min(sliceZ, 31u);
+            atomicOr(sTileMask, isHand ? (bit | (bit >> 1u) | (bit << 1u)) : bit);
         }
     }
 

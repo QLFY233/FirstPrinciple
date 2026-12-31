@@ -608,6 +608,12 @@ public final class ChunkManager {
                 return;
             }
             Direction dir = quad.direction();
+            // Vanilla bars have two opposite quads per cap, inset by only 0.001/16. Half positions can
+            // round both onto the supporting block. Test the plane, not the winding, before layer lifting.
+            if (dir.getAxis().isVertical() && ((scratch.hideBarBottom && liesOnBlockBoundary(quad, Direction.DOWN))
+                || (scratch.hideBarTop && liesOnBlockBoundary(quad, Direction.UP)))) {
+                return;
+            }
             int dirBit = 1 << dir.ordinal();
             boolean onBoundary = false;
             if (((scratch.adjacentCullMask | scratch.doubleSidedLeafMask) & dirBit) != 0
@@ -663,6 +669,13 @@ public final class ChunkManager {
                 scratch.panelQuads.add(quad);
             }
         };
+        // Vanilla's smooth lighter supplies corner light coordinates AND baked AO. Keep the coordinates
+        // for Hybrid sky visibility, restoring flat face brightness before the usual optional unshading.
+        // Fabric's per-vertex model colours must never pass through this adapter.
+        BlockQuadOutput smoothOutput = (x, y, z, quad, instance) -> {
+            instance.setBrightness((short) net.minecraft.util.ARGB.as8BitChannel(VersionCompat.faceShade(cardinal, quad)));
+            quadOutput.put(x, y, z, quad, instance);
+        };
         // Lava's surface glows evenly at a level 15 glow, except where blocks cast their glow as Bedrock RTX does:
         // there only its emission map lights it (Java's texture, each texel by its yellow: EmissionTiles). The even
         // glow on top washed it out into a flat orange.
@@ -703,6 +716,9 @@ public final class ChunkManager {
             scratch.blockIsPane = scratch.blockIsGlass && isGlassPane(blockState);
             scratch.adjacentCullMask = 0;
             scratch.doubleSidedLeafMask = 0;
+            boolean ironBars = hybridCull && blockState.is(Blocks.IRON_BARS);
+            scratch.hideBarBottom = ironBars && region.getBlockState(pos.below()).isSolidRender();
+            scratch.hideBarTop = ironBars && region.getBlockState(pos.above()).isSolidRender();
             if (hybridCull) {
                 if (scratch.blockIsLeaves) {
                     int neighborMask = 0;
@@ -809,8 +825,10 @@ public final class ChunkManager {
                 // renderer would only see the quads it keeps for the item, or none.
                 if (!com.g2806.radiante.platform.RadiantePlatform.INSTANCE.tesselateModdedBlock(quadOutput, sx, sy,
                         sz, region, pos, blockState, model, blockState.getSeed(pos))) {
-                    blockRenderer.tesselateBlock(quadOutput, sx, sy, sz, region, pos, blockState, model,
-                        blockState.getSeed(pos));
+                    boolean smoothSky = hybridCull && blockState.isSolidRender();
+                    ModelBlockRenderer renderer = smoothSky ? scratch.smoothBlockRenderer(minecraft) : blockRenderer;
+                    renderer.tesselateBlock(smoothSky ? smoothOutput : quadOutput, sx, sy, sz, region, pos, blockState,
+                        model, blockState.getSeed(pos));
                 }
                 if (pointLights && BedrockPointLights.hasLight(blockState.getBlock())) {
                     BedrockPointLights.emit(blockState, sx, sy, sz, scratch.pointLightWriter(atlasId));
@@ -1130,6 +1148,7 @@ public final class ChunkManager {
         /** The markers of Bedrock's point lights (BedrockPointLights), apart from any surface. */
         private PBRVertexWriter pointLightWriter;
         private ModelBlockRenderer blockRenderer;
+        private ModelBlockRenderer smoothBlockRenderer;
         private FluidRenderer fluidRenderer;
         private Object fluidModels;
         private PBRVertexWriter current;
@@ -1220,6 +1239,8 @@ public final class ChunkManager {
         private boolean paneCapUp;
         private boolean paneCapDown;
         private int adjacentCullMask;
+        private boolean hideBarBottom;
+        private boolean hideBarTop;
         private int doubleSidedLeafMask;
         private Direction fluidPrevDir;
         private float fluidPrevX;
@@ -1302,6 +1323,13 @@ public final class ChunkManager {
                 this.blockRenderer = new ModelBlockRenderer(false, true, minecraft.getBlockColors());
             }
             return this.blockRenderer;
+        }
+
+        ModelBlockRenderer smoothBlockRenderer(Minecraft minecraft) {
+            if (this.smoothBlockRenderer == null) {
+                this.smoothBlockRenderer = new ModelBlockRenderer(true, true, minecraft.getBlockColors());
+            }
+            return this.smoothBlockRenderer;
         }
 
         FluidRenderer fluidRenderer(Minecraft minecraft) {

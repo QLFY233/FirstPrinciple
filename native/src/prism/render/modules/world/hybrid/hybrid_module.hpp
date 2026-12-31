@@ -208,6 +208,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::shared_ptr<gpu::GraphicsPipeline> windyDoubleSidedGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> entityGBufferPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> handGBufferPipeline_;
+    std::shared_ptr<gpu::GraphicsPipeline> transparentEntityPipeline_;
     std::shared_ptr<gpu::GraphicsPipeline> transparentPipeline_;
     std::shared_ptr<gpu::ComputePipeline> clusterMarkPipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightClusterPipeline_;
@@ -221,6 +222,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::vector<WindyChunkDrawCmd> windyDoubleSidedChunkCmds_;
     std::vector<WindyChunkDrawCmd> transparentChunkCmds_;
     std::vector<EntityDrawRecord> entityDrawsCpu_;
+    std::vector<EntityDrawCmd> transparentEntityCmds_;
     std::vector<EntityDrawCmd> worldEntityCmds_;
     std::vector<EntityDrawCmd> handEntityCmds_;
 

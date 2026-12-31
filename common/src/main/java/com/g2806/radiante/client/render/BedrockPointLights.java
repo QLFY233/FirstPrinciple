@@ -79,7 +79,12 @@ final class BedrockPointLights {
             } else if (block == Blocks.BEACON) {
                 writer.pointLight(x + 0.5f, y + 0.5f, z + 0.5f, rgb[0], rgb[1], rgb[2], CAST_STRENGTH, LANTERN_RADIUS);
             } else if (block == Blocks.END_ROD) {
-                writer.pointLight(x + 0.5f, y + 0.5f, z + 0.5f, rgb[0], rgb[1], rgb[2], CAST_STRENGTH, RADIUS);
+                int tag = switch (state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.FACING).getAxis()) {
+                    case X -> PBRVertexWriter.POINT_LIGHT_TAG_ROD_X;
+                    case Y -> PBRVertexWriter.POINT_LIGHT_TAG_ROD_Y;
+                    case Z -> PBRVertexWriter.POINT_LIGHT_TAG_ROD_Z;
+                };
+                writer.pointLight(x + 0.5f, y + 0.5f, z + 0.5f, rgb[0], rgb[1], rgb[2], CAST_STRENGTH, RADIUS, tag);
             } else {
                 writer.pointLight(x + 0.5f, y + 0.561f, z + 0.5f, rgb[0], rgb[1], rgb[2], CAST_STRENGTH, RADIUS);
             }

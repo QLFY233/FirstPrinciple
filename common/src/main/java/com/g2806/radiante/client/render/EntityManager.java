@@ -430,8 +430,11 @@ public final class EntityManager {
             return;
         }
 
+        // Keep the slime's translucent shell separate from the solid model, including rigid parts.
+        boolean hybridSlime = state.entityType == net.minecraft.world.entity.EntityTypes.SLIME
+            && com.g2806.radiante.client.pipeline.Pipeline.usesHybrid();
         COLLECTOR.reset();
-        if (!still) {
+        if (!still && !hybridSlime) {
             COLLECTOR.rigidInstancing(true);
         }
         COLLECTOR.fromCamera(state.x - cameraState.pos.x(), state.y - cameraState.pos.y(),
@@ -533,7 +536,7 @@ public final class EntityManager {
 
         int before = PENDING.size();
         DevProfiler.kind(state);
-        addPending(historyId(state), state.x, state.y, state.z, RAY_TRACING_WORLD, still);
+        addPending(COLLECTOR, historyId(state), state.x, state.y, state.z, RAY_TRACING_WORLD, still, hybridSlime);
         DevProfiler.kind(null);
         if (still) {
             BlockEntityCache.collectedEntity(historyId(state), PENDING.subList(before, PENDING.size()),
@@ -615,6 +618,7 @@ public final class EntityManager {
         levelRenderState.particlesRenderState.submit(COLLECTOR, cameraState);
 
         List<PendingLayer> layers = new ArrayList<>();
+        boolean hybrid = com.g2806.radiante.client.pipeline.Pipeline.usesHybrid();
         List<PendingLayer> shadowLayers = new ArrayList<>();
         // The sprites of the water drops rain throws up when it lands (and every other splash of water): where they
         // lie in the particle atlas this frame, a resource pack may have moved them.
@@ -668,14 +672,16 @@ public final class EntityManager {
                 int glowing = writer.bringGlowingQuadsFirst(PARTICLE_GLOW, (x, y, z) -> level == null
                     || level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK,
                         BlockPos.containing(eye.x() + x, eye.y() + y, eye.z() + z)) < 15);
-                if (glowing > 0) {
-                    layers.add(new PendingLayer(NativeGeometry.GEOMETRY_TYPE_WORLD_TRANSPARENT, textureId, glowing,
-                        copyVertices(writer, 0, glowing), "Entity"));
+                // The writer already tagged glowing vertices. Hybrid draws the entire batch without casting.
+                int visibleOnly = HybridEntityLayers.nonCastingVertices(hybrid, writer.vertexCount(), glowing);
+                if (visibleOnly > 0) {
+                    layers.add(new PendingLayer(NativeGeometry.GEOMETRY_TYPE_WORLD_TRANSPARENT, textureId, visibleOnly,
+                        copyVertices(writer, 0, visibleOnly), hybrid ? HybridEntityLayers.PARTICLE : "Entity"));
                 }
-                if (glowing < writer.vertexCount()) {
+                int casting = writer.vertexCount() - visibleOnly;
+                if (casting > 0) {
                     shadowLayers.add(new PendingLayer(NativeGeometry.GEOMETRY_TYPE_WORLD_TRANSPARENT, textureId,
-                        writer.vertexCount() - glowing, copyVertices(writer, glowing, writer.vertexCount() - glowing),
-                        "Entity"));
+                        casting, copyVertices(writer, visibleOnly, casting), "Entity"));
                 }
             }
         }
@@ -914,6 +920,11 @@ public final class EntityManager {
 
     static void addPending(EntityCollector collector, int id, double x, double y, double z,
         int rayTracingFlag, boolean cacheable) {
+        addPending(collector, id, x, y, z, rayTracingFlag, cacheable, false);
+    }
+
+    private static void addPending(EntityCollector collector, int id, double x, double y, double z,
+        int rayTracingFlag, boolean cacheable, boolean hybridSlime) {
         // An entity whose origin is not a real point in the world - a block-attached one that lost its support
         // block reports exactly that - would place its whole model outside anything the tracer can build.
         if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
@@ -943,7 +954,8 @@ public final class EntityManager {
                     info.groupName(), info.geometryType(), info.textureId(), writer.vertexCount());
             }
             PendingLayer layer = new PendingLayer(info.geometryType(), info.textureId(), writer.vertexCount(),
-                copyVertices(writer), info.groupName());
+                copyVertices(writer), hybridSlime ? HybridEntityLayers.slimeGroup(info.groupName(), info.alphaMode())
+                    : info.groupName());
             profiledVertices += writer.vertexCount();
             // Text casts no shadow, as in vanilla: the letters of a sign stand a hair off its board, and their
             // shadow on it read as a second, darker line of text behind the first.

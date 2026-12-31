@@ -110,18 +110,13 @@ void main() {
     float sunSpatialGain = (pc.stepSize > 1u) ? contactScale : mix(0.45, 1.0, contactScale);
 
     float centerLocalLuma = dot(centerLocal, vec3(0.2126, 0.7152, 0.0722));
-    float sigmaSun = mix(0.65, 0.35, clamp((sunHistLen - 1.0) / 8.0, 0.0, 1.0));
-
-    // Alternating 5-tap sparse A-Trous: Step 0 uses a 5-tap cross ((0,0),(+-1,0),(0,+-1)), Step 1 uses a 5-tap
-    // diagonal X ((0,0),(+-2,+-2)) to cover full 5x5 support cleanly with nearly half the texture bandwidth.
-    const ivec2 kCrossOffsets[4] = ivec2[4](
-        ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1)
-    );
-    const ivec2 kDiagOffsets[4] = ivec2[4](
+    // A stable 1-spp pattern needs all four quadrants. The former sparse cross/X left gaps,
+    // and penalizing individual binary samples as outliers locked in the dither.
+    const ivec2 offsets[8] = ivec2[8](
+        ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
         ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1)
     );
-    const float kCenterWeight = 0.4;
-    const float kNeighborWeight = 0.15;
+    const float kCenterWeight = 0.25;
 
     vec3 sumSun = centerSun * kCenterWeight;
     float wSumSun = kCenterWeight;
@@ -132,9 +127,8 @@ void main() {
     float maxAbsDz = max(0.12, depth_p * 0.03);
     float zScale = max(depth_p * 0.015 + 0.03, 1e-4);
 
-    for (int i = 0; i < 4; ++i) {
-        ivec2 dir = (pc.isFinalPass == 0u) ? kCrossOffsets[i] : kDiagOffsets[i];
-        ivec2 q = px + dir * stepPx;
+    for (int i = 0; i < 8; ++i) {
+        ivec2 q = px + offsets[i] * stepPx;
         if (q.x < 0 || q.x >= w || q.y < 0 || q.y >= h) {
             continue;
         }
@@ -156,19 +150,19 @@ void main() {
         float wN = pow(max(ndot, 0.0), 32.0);
         float dz = absDz / zScale;
         float wZ = exp(-dz * dz);
-        float wBase = kNeighborWeight * wN * wZ;
+        float wBase = ((i < 4) ? 0.125 : 0.0625) * wN * wZ;
 
         vec3 sun_q = clamp(texelFetch(uInSun, q, 0).rgb, vec3(0.0), vec3(1.0));
         float sunDiff = length(sun_q - centerSun);
-        float wSunColor = exp(-sunDiff / max(sigmaSun, 0.25));
+        float wSunColor = (pc.isFinalPass == 0u) ? 1.0 : exp(-sunDiff);
         float wSun = wBase * wSunColor * sunSpatialGain;
         sumSun += sun_q * wSun;
         wSumSun += wSun;
 
         vec3 local_q = hybridSanitizeRadiance(texelFetch(uInLocal, q, 0).rgb);
         float localLuma_q = dot(local_q, vec3(0.2126, 0.7152, 0.0722));
-        float sigmaLocal = max(0.35 * max(centerLocalLuma, localLuma_q) + 0.08, 0.08);
-        float wLocalColor = exp(-abs(localLuma_q - centerLocalLuma) / sigmaLocal);
+        float sigmaLocal = max(centerLocalLuma, localLuma_q) + 0.08;
+        float wLocalColor = (pc.isFinalPass == 0u) ? 1.0 : exp(-abs(localLuma_q - centerLocalLuma) / sigmaLocal);
         float wLocal = wBase * wLocalColor;
         sumLocal += local_q * wLocal;
         wSumLocal += wLocal;
@@ -185,6 +179,7 @@ void main() {
 
     vec4 albedoEmission = texelFetch(uAlbedoEmission, px, 0);
     vec3 albedo = albedoEmission.rgb;
+    filteredLocal *= hybridLocalModulation(albedo, hybridUnpackMetallic(matWord_p));
     float emission = hybridDecodeEmission(albedoEmission.a);
     float skyLight = hybridUnpackSkyLight(matWord_p);
 

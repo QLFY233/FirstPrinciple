@@ -73,6 +73,12 @@ float hybridUnpackMetallic(uint matWord) {
     return float((matWord >> HYBRID_MAT_METALLIC_SHIFT) & 0xFFu) / 255.0;
 }
 
+// Filter incident lighting on diffuse surfaces. A small neutral pedestal bounds amplification
+// in dark channels with dielectric highlights. Leave metallic radiance in its original units.
+vec3 hybridLocalModulation(vec3 albedo, float metallic) {
+    return mix(albedo + vec3(0.01), vec3(1.0), metallic);
+}
+
 float hybridUnpackSkyLight(uint matWord) {
     return float((matWord >> HYBRID_MAT_SKYLIGHT_SHIFT) & 0x3Fu) / 63.0;
 }

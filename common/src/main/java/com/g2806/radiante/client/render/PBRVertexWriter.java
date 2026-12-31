@@ -67,6 +67,10 @@ public final class PBRVertexWriter implements VertexConsumer, AutoCloseable {
     public static final int POINT_LIGHT_TAG_DROPPED_ITEM_PROXY = 2;
     public static final int POINT_LIGHT_TAG_ARMED_ENTITY_HELD = 3;
     public static final int POINT_LIGHT_TAG_SELF_LIT_ENTITY = 4;
+    // 5..7 are end rods oriented along X/Y/Z. Direction sign does not change the shaft.
+    public static final int POINT_LIGHT_TAG_ROD_X = 5;
+    public static final int POINT_LIGHT_TAG_ROD_Y = 6;
+    public static final int POINT_LIGHT_TAG_ROD_Z = 7;
 
     private static final int OFF_POS = 0;
     private static final int OFF_USE_NORM = 12;

@@ -334,7 +334,13 @@ void reduceHybridChunkLights(const std::vector<LightInfo> &lights,
                 glm::vec3 dir(0.0f);
                 float shapeParam = 0.0f;
                 auto falloff = hybrid_core::HybridLocalLightFalloff::Flame;
-                if (isBeam) {
+                const auto rodX = static_cast<uint8_t>(hybrid_core::HybridLightSourceTag::EndRodX);
+                const auto rodZ = static_cast<uint8_t>(hybrid_core::HybridLightSourceTag::EndRodZ);
+                if (light.hybridSourceTag >= rodX && light.hybridSourceTag <= rodZ) {
+                    // Omni emitter. The axis and half-length only define the shadow endpoint.
+                    dir[light.hybridSourceTag - rodX] = 1.0f;
+                    shapeParam = 0.5f;
+                } else if (isBeam) {
                     const glm::vec3 delta = light.p1 - light.p0;
                     const float len = glm::length(delta);
                     if (len > 1e-4f) {
@@ -367,16 +373,17 @@ void reduceHybridChunkLights(const std::vector<LightInfo> &lights,
 
         // Emissive block face triangle (kind == 0.0f or 1.0f).
         const glm::vec3 centroid = (light.p0 + light.p1 + light.p2) / 3.0f;
-        if (anyPointLight) {
-            const uint32_t block = blockBitOf(centroid);
-            if ((pointLightBlocks[block >> 6u] >> (block & 63u)) & 1ull) continue;
-        }
-
         const float nLen = glm::length(light.normal);
         const glm::vec3 unitN = (nLen > 1e-6f) ? (light.normal / nLen) : glm::vec3(0.0f, 1.0f, 0.0f);
         const uint8_t faceDir = quantizeFaceDir6(unitN);
         // Step slightly inward along -normal so faces on +X/+Y/+Z integer boundaries stay inside their own block.
         const glm::ivec3 localBlock = glm::ivec3(glm::floor(centroid - unitN * 0.01f));
+        if (anyPointLight) {
+            // Quantize the owning block before looking up its point light. A rod's positive end
+            // lies on the next cell boundary and otherwise creates a second emissive proxy.
+            const uint32_t block = blockBitOf(glm::vec3(localBlock));
+            if ((pointLightBlocks[block >> 6u] >> (block & 63u)) & 1ull) continue;
+        }
         const GridKey bKey{localBlock.x, localBlock.y, localBlock.z};
 
         BlockFacesAccum &blk = blockFaces[bKey];

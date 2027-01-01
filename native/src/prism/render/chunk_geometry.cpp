@@ -239,6 +239,8 @@ struct LavaTileAccum {
 };
 
 struct FaceAccum {
+    glm::vec3 boundsMin{1e9f};
+    glm::vec3 boundsMax{-1e9f};
     glm::vec3 stdRadArea{0.0f};
     glm::vec3 exactRadArea{0.0f};
     float stdArea = 0.0f;
@@ -396,6 +398,8 @@ void reduceHybridChunkLights(const std::vector<LightInfo> &lights,
         blk.bboxMax = glm::max(blk.bboxMax, glm::max(light.p0, glm::max(light.p1, light.p2)));
 
         FaceAccum &face = blk.faces[faceDir];
+        face.boundsMin = glm::min(face.boundsMin, glm::min(light.p0, glm::min(light.p1, light.p2)));
+        face.boundsMax = glm::max(face.boundsMax, glm::max(light.p0, glm::max(light.p1, light.p2)));
         const glm::vec3 rad = glm::max(light.radiance, glm::vec3(0.0f));
         if (light.kind > 0.5f) {
             face.exactRadArea += rad * light.area;
@@ -472,8 +476,12 @@ void reduceHybridChunkLights(const std::vector<LightInfo> &lights,
             for (uint8_t axis = 0; axis < 3; ++axis) {
                 const uint8_t d = 2 * axis + (faceActive[2 * axis] ? 0 : 1);
                 const FaceAccum &f = blk.faces[d];
-                if (!faceActive[d] || std::abs(f.totalArea - 1.0f) > 0.001f ||
-                    glm::length(f.weightedPos / f.weightSum - center - canonicalFaceNormal(d) * 0.5f) > 0.001f) {
+                // Masked emission leaves holes and shifts the radiance centroid. Use the
+                // occupied span in both tangents and require the outer block plane.
+                const glm::vec3 span = f.boundsMax - f.boundsMin;
+                const float plane = center[axis] + canonicalFaceNormal(d)[axis] * 0.5f;
+                if (!faceActive[d] || span[(axis + 1) % 3] < 0.75f || span[(axis + 2) % 3] < 0.75f ||
+                    std::abs(f.boundsMin[axis] - plane) > 0.01f || std::abs(f.boundsMax[axis] - plane) > 0.01f) {
                     cornerCube = false;
                     break;
                 }

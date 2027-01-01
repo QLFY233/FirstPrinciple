@@ -556,19 +556,16 @@ void main() {
                             if (hybridLightKind(light) == HYBRID_LIGHT_KIND_BLOCK_POINT &&
                                 hybridLightFalloffMode(light) == HYBRID_LIGHT_FALLOFF_FLAME &&
                                 light.colorRadius.w <= 0.12) {
-                                // Small flame core, one texel across. Keep the larger geometry clearance below.
-                                diskRadius = min(diskRadius, 1.0 / 32.0);
+                                // Small flame core. Keep the larger geometry clearance below.
+                                diskRadius = min(diskRadius, 0.04);
                                 if (runDenoise) {
-                                    // The step-1 and step-2 binomial filters give equal total weight to each
-                                    // residue mod 4 on a flat receiver. Repeat one disk per light so adjacent
-                                    // footprints agree, with four quadrants and four radii in each 2x2 quad.
+                                    // Four radial strata per quad. Rotate each quad independently so the
+                                    // same finite set of disk samples never forms bands across the wall.
                                     uvec2 p = uvec2(px);
                                     uint quadrant = (p.x & 1u) | ((p.y & 1u) << 1u);
-                                    uint quad = ((p.x >> 1u) & 1u) | (p.y & 2u);
-                                    uint ring = (quadrant + quad) & 3u;
-                                    float rotation = float(hybridHashU32(lightSeed) & 65535u) / 65536.0;
-                                    uLocal = vec2((float(ring) + 0.5) * 0.25,
-                                                  rotation + float(quadrant) * 0.25 + float(ring) * 0.0625);
+                                    uint quad = hybridHashU32((p.x >> 1u) ^ ((p.y >> 1u) * 0x9E3779B1u) ^ lightSeed);
+                                    float rotation = float(quad & 65535u) / 65536.0;
+                                    uLocal = vec2(uLocal.x, rotation + float(quadrant) * 0.25);
                                 }
                             }
                             vec3 jitteredTarget =

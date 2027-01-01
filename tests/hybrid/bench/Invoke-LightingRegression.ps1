@@ -70,11 +70,12 @@ if ($TorchRoom) {
         '657:cmd=/setblock 0 6 11 wall_torch[facing=north]',
         '710:shot=wall3','715:cmd=/item replace entity @s hotbar.0 with torch','716:slot=0',
         '780:shot=wall4a','783:shot=wall4b','787:shot=wall4c','792:shot=wall4d','798:shot=wall4e',
-        '804:cmd=/clear @s','805:cmd=/fill -1 5 11 1 6 11 air',
-        '806:cmd=/setblock 0 4 11 torch','807:cmd=/tp @s 0.5 4 10.4 0 49',
-        '870:shot=torchBase','875:cmd=/setblock 0 4 11 air',
-        '876:cmd=/setblock 6 9 11 glowstone','877:cmd=/tp @s 4.5 4 9.5 -45 -52',
-        '940:shot=glowCorner','950:quit'
+        '820:fps=begin_wall4','820:frames=start:wall4','1020:frames=stop','1020:fps=end_wall4',
+        '1034:cmd=/clear @s','1035:cmd=/fill -1 5 11 1 6 11 air',
+        '1036:cmd=/setblock 0 4 11 torch','1037:cmd=/tp @s 0.5 4 10.4 0 49',
+        '1100:shot=torchBase','1105:cmd=/setblock 0 4 11 air',
+        '1106:cmd=/setblock 6 9 11 glowstone','1107:cmd=/tp @s 4.5 4 9.5 -45 -52',
+        '1170:shot=glowCorner','1180:quit'
     )
 }
 $steps = $steps -replace ':shot=', ":shot=${tag}_"
@@ -82,7 +83,16 @@ $backup = @{}
 foreach ($f in 'options.txt','radiante/options.properties','radiante/pipeline.yaml') {
     if (Test-Path -LiteralPath "$game/$f") { $backup[$f] = [IO.File]::ReadAllBytes("$game/$f") }
 }
+$profileEnv = @{}
 try {
+    if ($TorchRoom) {
+        foreach ($key in 'RADIANTE_GPU_PROFILE','RADIANTE_DEV_PROFILE','RADIANTE_BENCH_DIR') {
+            $profileEnv[$key] = [Environment]::GetEnvironmentVariable($key)
+        }
+        $env:RADIANTE_GPU_PROFILE = '1'
+        $env:RADIANTE_DEV_PROFILE = '1'
+        $env:RADIANTE_BENCH_DIR = $out
+    }
     & pwsh -NoProfile -File $launcher -McRoot $McRoot -VersionId $version -LogDir $out -RunTag lighting `
         -Width 1920 -Height 1080 -PreScript "140:testworld=$world" -DevScript ($steps -join ';') |
         Out-File "$out/launcher.log"
@@ -95,6 +105,8 @@ try {
         (Get-FileHash "$game/radiante/prismrt.dll").Hash -ne $meta.dll_sha256) {
         throw "Invalid session. Inspect $out/lighting-stdout.log"
     }
+    if ($TorchRoom -and ($log -notmatch '\[dev\] frames wall4: \d+ frames, avg [\d.]+ fps' -or
+        !(Test-Path -LiteralPath "$out/wall4.csv"))) { throw "Missing wall recording in $out" }
     foreach ($step in $steps) {
         if ($step -match ":shot=${tag}_(\w+)$") {
             $name = $Matches[1]
@@ -102,5 +114,6 @@ try {
         }
     }
 } finally {
+    foreach ($key in $profileEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $profileEnv[$key]) }
     foreach ($f in $backup.Keys) { [IO.File]::WriteAllBytes("$game/$f", $backup[$f]) }
 }

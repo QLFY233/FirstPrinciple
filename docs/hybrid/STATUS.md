@@ -11,8 +11,8 @@
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
-| 最后通过的轻量 RenderLab CI | Run [53068708193](https://github.com/QLFY233/FirstPrinciple/actions/runs/53068708193) · SHA `87f8b9c3489f1673fc5859123a3adb8b79cdf3fc`（14 文件校验，硬影和软影重复性通过，缓存冲突影响画质） |
-| 最后通过的全量 Fabric CI | Run [53068704814](https://github.com/QLFY233/FirstPrinciple/actions/runs/53068704814) · SHA `87f8b9c3489f1673fc5859123a3adb8b79cdf3fc`（打包与验包通过，尚未作为游戏基线） |
+| 最后通过的轻量 RenderLab CI | Run [53069749824](https://github.com/QLFY233/FirstPrinciple/actions/runs/53069749824) · SHA `2e04a8638ccaf322a5d49768bd0e09a7fefb7d67`（14 文件校验，缓存重复性与硬影帧 14 全候选对照通过） |
+| 最后通过的全量 Fabric CI | Run [53069852589](https://github.com/QLFY233/FirstPrinciple/actions/runs/53069852589) · SHA `2e04a8638ccaf322a5d49768bd0e09a7fefb7d67`（打包与验包通过，尚未作为游戏基线） |
 | 可回退基线 | `99b024859cd89d732a60068bc3d3777fe82123f2`（M4b 活跃簇裁剪、可见性缓存、RT 软影与降噪通过） / `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
 | 最后更新日期 | `2027-01-01` |
@@ -78,7 +78,7 @@
 
 ### M4 可见性缓存复查
 
-[按帧发布](experiments/20270101-M4-visibility-cache.md)消除了夹具的同帧读写竞争。硬影和软影各三次回放逐帧计数及抽查图像一致。第 14 帧仍有 24,536 次证据不足，冲突改进待复测。
+[按帧发布与备用槽](experiments/20270101-M4-visibility-cache.md)消除了夹具的同帧读写竞争。硬影和软影各三次回放逐帧计数及抽查图像一致。备用槽使硬影第 14 帧缺样由 24,536 降至 0，与全候选逐像素一致。实机超预算灯光与 GPU 收益待验收。
 
 ### M5 DDGI 离屏与游戏验收
 

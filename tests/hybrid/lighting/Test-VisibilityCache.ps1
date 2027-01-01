@@ -41,6 +41,11 @@ for ($i = 0; $i -le $Repeats; ++$i) {
         if ([long]$rows[0].vis_cache_writes -le 0 -or [long]$rows[14].vis_cache_hits -le 0) {
             $errorsFound.Add("run$i did not warm the cache")
         }
+        foreach ($frame in 25,35) {
+            if ([long]$rows[$frame].vis_cache_hits -ne 0 -or [long]$rows[$frame].vis_cache_writes -le 0) {
+                $errorsFound.Add("run$i reused visibility across geometry change at $frame")
+            }
+        }
     } elseif ($rows | Where-Object { [long]$_.vis_cache_hits -or [long]$_.vis_cache_writes -or [long]$_.vis_cache_misses }) {
         throw 'The uncached control accessed the cache.'
     }
@@ -82,5 +87,13 @@ if (!$Soft) {
         & $exe compare --reference "$root/eight/frame_0014" --candidate "$root/$run/frame_0014" `
             --expect-same-geometry --profile inspect --out $compare | Out-Host
         if ($LASTEXITCODE) { throw "Could not compare frame 14 for $run." }
+        $metrics = Get-Content -Raw -LiteralPath "$compare/metrics.json" | ConvertFrom-Json
+        if (!$metrics.final.compared -or $metrics.depth.changedPixels -or $metrics.materialId.mismatchedPixels) {
+            throw "Missing image comparison or changed geometry at $run."
+        }
+        if ($run -eq 'run1' -and ($metrics.final.changedPixels -or [long]$rows[14].skipped_no_evidence)) {
+            throw 'The warmed hard-shadow cache missed a sample or differed from the full fixture at frame 14.'
+        }
+        if ($run -eq 'run0' -and !$metrics.final.changedPixels) { throw 'Uncached control was not sensitive.' }
     }
 }

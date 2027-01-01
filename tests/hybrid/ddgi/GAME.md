@@ -16,7 +16,11 @@ $info = (Get-ChildItem "downloads/$run" -Recurse -Filter build-info.json).FullNa
 ```powershell
 ./tests/hybrid/ddgi/Measure-GameDdgi.ps1 -Directory 'results/ddgi/<模式>_<时间>' | Format-Table
 ./tests/hybrid/ddgi/Measure-GameDdgi.ps1 -Directory 'results/ddgi/<模式>_<时间>' -ColorReport | Format-Table
+# 仅适用于已启用 DDGI 的录制，也可传入 perf 的单次结果目录
+./tests/hybrid/ddgi/Measure-DdgiHistory.ps1 -Directory 'results/ddgi/<模式>_<时间>' | Format-Table
 ```
+
+`ddgi-history.csv` 只累计每个采集窗口中相邻两次探针回读之间的帧数和重置次数。少于两次回读时重置率留空。复用率以快照中实际追踪的探针为分母，不包括禁用探针。旧版日志没有独立环境计数时，环境复用率留空。该统计不能覆盖窗口开始前的传送、加载和设置切换。
 
 两轮均使用原生 1920×1080、RD12、Hybrid 严格模式、光追软阴影、关闭 FG、固定曝光 1、偏置 0、旁观第一人称 FOV 70（实测有效视角 77°）。每次开关操作后等待至少 60 个客户端 tick 再开始取样。每个机位的第一张图作为同视图对照。
 

@@ -6,13 +6,13 @@
 
 | 字段 | 当前值 |
 |---|---|
-| 当前里程碑 | M0–M4 已通过（M3d 的 DLSS 对照待补）· **M5 单跳 DDGI 已接入，离屏多次反弹通过，实机彩墙待验收** |
+| 当前里程碑 | M0–M4 已通过 · **M5 单跳 DDGI 已接入，离屏多次反弹通过，实机彩墙待验收** |
 | 当前任务 | [M5 采光和间接光](experiments/20261231-M5-ddgi-renderlab.md)，双室、洞口、真实区块已离屏回放。游戏画质基线仍为 [M4](experiments/20261231-M4-lighting-regression.md)，[Hybrid RR 四档对照](experiments/20261231-hybrid-rr-gpu.md)已完成。 |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
-| 最后通过的轻量 RenderLab CI | Run [53066656837](https://github.com/QLFY233/FirstPrinciple/actions/runs/53066656837) · SHA `69dbe9cca3514cdda1078c81d881200703ddf185`（13 文件校验，双室、洞口、持灯和真实区块的单跳与多次反弹对照通过） |
-| 最后通过的全量 Fabric CI | Run [53066653471](https://github.com/QLFY233/FirstPrinciple/actions/runs/53066653471) · SHA `69dbe9cca3514cdda1078c81d881200703ddf185`（含多次反弹设置，打包与本地验包通过） |
+| 最后通过的轻量 RenderLab CI | Run [53067782194](https://github.com/QLFY233/FirstPrinciple/actions/runs/53067782194) · SHA `259b7b0a41b25ce5299a01f418e0da84982e35d8`（13 文件校验，双室、洞口、持灯和真实区块的单跳与多次反弹对照通过） |
+| 最后通过的全量 Fabric CI | Run [53067778723](https://github.com/QLFY233/FirstPrinciple/actions/runs/53067778723) · SHA `259b7b0a41b25ce5299a01f418e0da84982e35d8`（含独立天空光辅助，打包与本地验包通过） |
 | 可回退基线 | `99b024859cd89d732a60068bc3d3777fe82123f2`（M4b 活跃簇裁剪、可见性缓存、RT 软影与降噪通过） / `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
 | 最后更新日期 | `2027-01-01` |
@@ -85,7 +85,7 @@
 ## 当前阻塞 / 未验证项（BLOCKED）
 
 - 2027-01-01 已获游戏测试授权。M5 仅在隔离实例运行，L2/L3 画质和关 FG 实机性能待验收。
-- M3d DLSS SR Quality 已离线配置，待补跑 `-Mode Both` 对照。PT 的 RR 已在隔离实例出图，Hybrid RR 已实测，运动拖影待连续帧验证，XeSS 未验证。
+- M3d 已完成[原生与 DLSS SR Quality 十二段对照](experiments/20270101-M3d-native-quality.md)，关闭 DDGI 和 FG。PT 的 RR 已在隔离实例出图，Hybrid RR 已实测，运动拖影待连续帧验证，XeSS 未验证。
 - `voxy_mc_26_4`: Voxy 尚无 MC 26.4.1 发布版本，M7 前复查。
 
 ## 下一步 · M5（采光与间接光 DDGI）

@@ -12,6 +12,7 @@ $dir = (Resolve-Path -LiteralPath $Directory).Path
 $steps = Get-Content -Raw -LiteralPath "$dir/steps.txt"
 $ddgi = $steps.Contains('.ddgi:render_pipeline.true')
 $assist = $steps.Contains('.ddgi_sky_assist:render_pipeline.true')
+$isolated = $steps.Contains('frames=start:d04_green')
 Add-Type -AssemblyName System.Drawing
 
 function Read-DdgiPixels([string]$Name) {
@@ -122,6 +123,8 @@ $cornell = [ordered]@{
     left_wall_foot=160,10,636,42
     right_wall_foot=1284,10,1760,42
 }
+$wallShots = @('d04_gray','d04_color','d04_gray_again')
+if ($isolated) { $wallShots += 'd04_green','d04_gray_middle','d04_red','d04_gray_end' }
 $rows = @(
     $views = @('final')
     if ($ddgi) { $views += 'indirect','probes' }
@@ -129,10 +132,10 @@ $rows = @(
     foreach ($view in $views) {
         Measure-DdgiGroup @('d03_dark','d03_lamp','d03_extinguished','d03_open','d03_shut') $view $room
         Measure-DdgiGroup @('d03b_dark','d03b_lamp','d03b_extinguished') $view $room
-        Measure-DdgiGroup @('d04_gray','d04_color','d04_gray_again') $view $cornell
+        Measure-DdgiGroup $wallShots $view $cornell
     }
-    Measure-DdgiGroup @('d04_gray','d04_color','d04_gray_again') albedo $cornell
-    Measure-DdgiGroup @('d04_gray','d04_color') depth $cornell
+    Measure-DdgiGroup $wallShots albedo $cornell
+    Measure-DdgiGroup ($wallShots | Where-Object { $isolated -or $_ -ne 'd04_gray_again' }) depth $cornell
     if ($assist) {
         # Two equal patches on the same white wall. The right patch is under a roof.
         $far = [ordered]@{ exposed=770,460,885,520; roofed=1035,460,1150,520 }
@@ -204,33 +207,52 @@ function Get-RedGreenIndex($Row) {
     if ($sum -eq 0) { return [double]::NaN }
     return 100 * ($Row.R - $Row.G) / $sum
 }
-$wallsChanged = $sample['d04_color_albedo/left_wall'].DeltaRedMinusGreen -gt 0 -and
-    $sample['d04_color_albedo/right_wall'].DeltaRedMinusGreen -lt 0 -and
-    $sample['d04_gray_again_albedo/left_wall'].MaxDelta -le 1 -and
-    $sample['d04_gray_again_albedo/right_wall'].MaxDelta -le 1
-$colors = foreach ($region in $cornell.Keys) {
-    if ($region -in 'frame','left_wall','right_wall') { continue }
-    $albedo = [Math]::Max($sample["d04_color_albedo/$region"].MaxDelta,$sample["d04_gray_again_albedo/$region"].MaxDelta)
-    $depth = $sample["d04_color_depth/$region"].MaxDelta
-    foreach ($view in $roomViews) {
-        $first = $sample["d04_gray_$view/$region"]
-        $color = $sample["d04_color_$view/$region"]
-        $last = $sample["d04_gray_again_$view/$region"]
-        $a = Get-RedGreenIndex $first
-        $b = Get-RedGreenIndex $color
-        $c = Get-RedGreenIndex $last
-        [pscustomobject]@{
-            Region=$region; View=$view
-            ControlsOK=($wallsChanged -and $albedo -le 1 -and $depth -le 1 -and [double]::IsFinite($a+$b+$c))
-            AlbedoPeak=$albedo; DepthPeak=$depth
-            Gray=$a; Color=$b; GrayAgain=$c
-            Shift=$b-($a+$c)/2; GraySpan=[Math]::Abs($c-$a)
-            FromFirst=$b-$a; FromLast=$b-$c
-            RawRGShift=$color.DeltaRedMinusGreen-$last.DeltaRedMinusGreen/2
-            LumaShift=$color.DeltaLuma-$last.DeltaLuma/2; GrayLumaSpan=[Math]::Abs($last.DeltaLuma)
+function Measure-WallShift([string]$Before,[string]$Treatment,[string]$After) {
+    $red = $sample["${Treatment}_albedo/left_wall"]
+    $green = $sample["${Treatment}_albedo/right_wall"]
+    $wallsChanged = ($Treatment -eq 'd04_green' ? $red.MaxDelta -le 1 : $red.DeltaRedMinusGreen -gt 0) -and
+        ($Treatment -eq 'd04_red' ? $green.MaxDelta -le 1 : $green.DeltaRedMinusGreen -lt 0)
+    foreach ($gray in $Before,$After) {
+        if ($sample["${gray}_albedo/left_wall"].MaxDelta -gt 1 -or $sample["${gray}_albedo/right_wall"].MaxDelta -gt 1) {
+            $wallsChanged = $false
+        }
+    }
+    foreach ($region in $cornell.Keys) {
+        if ($region -in 'frame','left_wall','right_wall') { continue }
+        $albedo = $depth = 0
+        foreach ($shot in $Before,$Treatment,$After) {
+            $albedo = [Math]::Max($albedo,$sample["${shot}_albedo/$region"].MaxDelta)
+            if ($isolated -or $shot -ne 'd04_gray_again') {
+                $depth = [Math]::Max($depth,$sample["${shot}_depth/$region"].MaxDelta)
+            }
+        }
+        foreach ($view in $roomViews) {
+            $first = $sample["${Before}_$view/$region"]
+            $color = $sample["${Treatment}_$view/$region"]
+            $last = $sample["${After}_$view/$region"]
+            $a = Get-RedGreenIndex $first
+            $b = Get-RedGreenIndex $color
+            $c = Get-RedGreenIndex $last
+            [pscustomobject]@{
+                Region=$region; View=$view; Treatment=$Treatment
+                ControlsOK=($wallsChanged -and $albedo -le 1 -and $depth -le 1 -and [double]::IsFinite($a+$b+$c))
+                AlbedoPeak=$albedo; DepthPeak=$depth
+                Gray=$a; Color=$b; GrayAgain=$c
+                Shift=$b-($a+$c)/2; GraySpan=[Math]::Abs($c-$a)
+                FromFirst=$b-$a; FromLast=$b-$c
+                RawRGShift=$color.DeltaRedMinusGreen-($first.DeltaRedMinusGreen+$last.DeltaRedMinusGreen)/2
+                LumaShift=$color.Luma-($first.Luma+$last.Luma)/2; GrayLumaSpan=[Math]::Abs($last.Luma-$first.Luma)
+            }
         }
     }
 }
+$colors = @(
+    Measure-WallShift d04_gray d04_color d04_gray_again
+    if ($isolated) {
+        Measure-WallShift d04_gray_again d04_green d04_gray_middle
+        Measure-WallShift d04_gray_middle d04_red d04_gray_end
+    }
+)
 if (!$NoExport) { $colors | Export-Csv -LiteralPath "$dir/d04-color.csv" }
 if ($ColorReport) { return $colors }
 $rows | Where-Object {

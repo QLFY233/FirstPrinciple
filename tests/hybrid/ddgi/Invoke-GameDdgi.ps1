@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$ExpectedSha,
     [ValidatePattern('^[0-9]+$')][string]$ExpectedRunId,
     [ValidateSet('Baseline','Ddgi','Feedback','SkyAssist')][string]$Mode = 'Ddgi',
+    [switch]$IsolateWalls,
     [string]$McRoot = 'E:\FirstPrinciple_MC'
 )
 Set-StrictMode -Version Latest
@@ -149,7 +150,21 @@ Add-DdgiCapture 'd04_gray' @('albedo','depth')
 Add-DdgiStep 'cmd=/function bench:switch/color_on' 60
 Add-DdgiCapture 'd04_color' @('albedo','depth')
 Add-DdgiStep 'cmd=/function bench:switch/color_off' 60
-Add-DdgiCapture 'd04_gray_again' @('albedo')
+$grayViews = @('albedo')
+if ($IsolateWalls) { $grayViews += 'depth' }
+Add-DdgiCapture 'd04_gray_again' $grayViews
+if ($IsolateWalls) {
+    # Preserve the standard gray / both walls / gray sequence. Change just one
+    # wall at a time, returning to gray between treatments.
+    Add-DdgiStep 'cmd=/fill 485 4 -5 485 10 3 green_concrete' 60
+    Add-DdgiCapture 'd04_green' @('albedo','depth')
+    Add-DdgiStep 'cmd=/function bench:switch/color_off' 60
+    Add-DdgiCapture 'd04_gray_middle' @('albedo','depth')
+    Add-DdgiStep 'cmd=/fill 475 4 -5 475 10 3 red_concrete' 60
+    Add-DdgiCapture 'd04_red' @('albedo','depth')
+    Add-DdgiStep 'cmd=/function bench:switch/color_off' 60
+    Add-DdgiCapture 'd04_gray_end' @('albedo','depth')
+}
 Add-DdgiStep 'cmd=/function bench:switch/color_on' 15
 if ($Mode -eq 'SkyAssist') {
     # Both halves of the receiver are 61 blocks away (outside the mid grid).
@@ -226,6 +241,7 @@ $markers = @(foreach ($line in $log -split '\r?\n') {
     }
 })
 $expectedMarkers = if ($Mode -eq 'SkyAssist') { 26 } else { 22 }
+if ($IsolateWalls) { $expectedMarkers += 8 }
 if ($markers.Count -ne $expectedMarkers) { throw "Incomplete camera state evidence ($($markers.Count) markers)." }
 foreach ($step in $steps) {
     if ($step -match '^\d+:pipe=(mattr:.+)$' -and !$log.Contains("[dev] pipeline $($Matches[1]) rebuilt ")) {

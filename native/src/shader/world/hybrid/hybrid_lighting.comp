@@ -94,7 +94,9 @@ vec2 safeMotion(vec2 m) {
     return clamp(m, vec2(-16384.0), vec2(16384.0));
 }
 
+#define VIS_CLUSTER uClusterUBO
 #include "world/hybrid/common/vis_cache_stage.glsl"
+#undef VIS_CLUSTER
 
 void main() {
     uint localIdx = gl_LocalInvocationIndex;
@@ -320,10 +322,10 @@ void main() {
                     if (eligible) {
                         HybridLocalLight l = uLocalLights.lights[lightIdx];
                         uvec2 h = hybridVisCacheHash(l.stableIdLo, l.stableIdHi, worldHalfCell, normalAxis);
-                        uint slot = h.x & uClusterUBO.visCacheMask;
                         uint tag = h.y;
                         uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(l));
-                        HybridVisCacheEntry entry = uVisCache.entries[slot];
+                        HybridVisCacheEntry entry;
+                        findVisCacheSlot(h, entry);
                         uint age = clusterFrameIdx - entry.lastFrame;
                         vec3 unpackedVis;
                         if (entry.keyTag == tag && entry.versionEpoch == verEpoch && age <= maxCacheAge &&
@@ -477,7 +479,8 @@ void main() {
                         bool doWrite = visCacheEnabled && (((traceWasHitMask & (1u << w)) == 0u) || refreshWritePixel);
                         if (doWrite) {
                             uvec2 h = hybridVisCacheHash(light.stableIdLo, light.stableIdHi, worldHalfCell, normalAxis);
-                            uint slot = h.x & uClusterUBO.visCacheMask;
+                            HybridVisCacheEntry entry;
+                            uint slot = findVisCacheSlot(h, entry);
                             uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(light));
                             stageVisCacheEntry(slot, h.y, verEpoch, uClusterUBO.visCacheMask, vec3(1.0));
                             pxVisCacheWrites++;
@@ -617,7 +620,8 @@ void main() {
                     bool isRefreshOnly = (w == 0u) || ((traceWasHitMask & (1u << w)) != 0u);
                     if (visCacheEnabled && (!isRefreshOnly || refreshWritePixel)) {
                         uvec2 h = hybridVisCacheHash(light.stableIdLo, light.stableIdHi, worldHalfCell, normalAxis);
-                        uint slot = h.x & uClusterUBO.visCacheMask;
+                        HybridVisCacheEntry entry;
+                        uint slot = findVisCacheSlot(h, entry);
                         uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(light));
                         stageVisCacheEntry(slot, h.y, verEpoch, uClusterUBO.visCacheMask, localVis);
                         pxVisCacheWrites++;

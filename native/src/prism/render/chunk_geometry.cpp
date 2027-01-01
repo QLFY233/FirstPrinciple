@@ -463,7 +463,23 @@ void reduceHybridChunkLights(const std::vector<LightInfo> &lights,
         }
         if (activeCount == 0u) continue;
 
-        bool canMergeOmni = (activeCount >= 4u);
+        // A cube against three walls only contributes three quads. Treat it like the same
+        // cube in open space: separate one-sided centers lose all light at grazing contact.
+        // Require one full outer face on each axis so trim and inset models stay directional.
+        bool cornerCube = activeCount == 3u;
+        if (cornerCube) {
+            const glm::vec3 center = glm::vec3(blk.bx, blk.by, blk.bz) + glm::vec3(0.5f);
+            for (uint8_t axis = 0; axis < 3; ++axis) {
+                const uint8_t d = 2 * axis + (faceActive[2 * axis] ? 0 : 1);
+                const FaceAccum &f = blk.faces[d];
+                if (!faceActive[d] || std::abs(f.totalArea - 1.0f) > 0.001f ||
+                    glm::length(f.weightedPos / f.weightSum - center - canonicalFaceNormal(d) * 0.5f) > 0.001f) {
+                    cornerCube = false;
+                    break;
+                }
+            }
+        }
+        bool canMergeOmni = activeCount >= 4u || cornerCube;
         if (canMergeOmni) {
             const glm::vec3 meanChroma = sumChroma / static_cast<float>(activeCount);
             for (uint8_t d = 0u; d < 6u; ++d) {

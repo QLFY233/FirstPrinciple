@@ -13,8 +13,8 @@ inline constexpr uint32_t kHybridClusterTileSize = 16u;
 inline constexpr uint32_t kHybridClusterGridZ = 24u;
 inline constexpr uint32_t kHybridClusterMaxLights = 8u;
 inline constexpr uint32_t kHybridMaxActiveLights = 1024u;
-// Cover a held source and two placed lights without reusing half-cell visibility at their crossover.
-inline constexpr uint32_t kHybridDefaultMaxLocalRaysPerPx = 3u;
+// Cover a held source and three placed lights without reusing half-cell visibility at their crossover.
+inline constexpr uint32_t kHybridDefaultMaxLocalRaysPerPx = 4u;
 inline constexpr float kHybridClusterZNear = 0.05f;
 inline constexpr float kHybridClusterZFar = 96.0f;
 

@@ -38,6 +38,10 @@ attributeConfigs:
     type: "bool"
     value: "render_pipeline.false"
     runtime: true
+  - name: "render_pipeline.module.hybrid.attribute.ddgi_feedback"
+    type: "bool"
+    value: "render_pipeline.false"
+    runtime: true
   - name: "render_pipeline.module.hybrid.attribute.cave_ambient_brightness"
     type: "float_range:0.0-10.0"
     value: "1.0"

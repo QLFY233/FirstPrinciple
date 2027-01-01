@@ -528,7 +528,7 @@ public class RadianteOptionsScreen extends SettingsRows {
         java.util.Map.entry(O + "tracer", List.of(O + "ray_bounces", O + "cache_deep_bounces",
             O + "transparent_checkerboard", O + "restir", O + "restir_gi")),
         java.util.Map.entry(O + "hybrid_sun_shadow_mode", List.of(O + "hybrid_transparent_sun_shadows")),
-        java.util.Map.entry(O + "hybrid_ddgi", List.of(T + "hybrid_cave_ambient")),
+        java.util.Map.entry(O + "hybrid_ddgi", List.of(T + "hybrid_cave_ambient", O + "hybrid_ddgi_feedback")),
         java.util.Map.entry(O + "ray_reconstruction", List.of(O + "flux_full_light")),
         java.util.Map.entry(O + "quality", List.of(O + "dlss_mode", O + "upscaler_mode", O + "block_light_sampling",
             O + "volumetric_fog", O + "cloud_mode", O + "ray_bounces", O + "parallax", O + "volumetric_fog_samples",
@@ -699,6 +699,8 @@ public class RadianteOptionsScreen extends SettingsRows {
                 : Component.translatable("options.radiante.blocked.bedrock_files");
             case "tracer" -> fluxPicked() && !fluxCanDraw()
                 ? Component.translatable("options.radiante.blocked.pack_without_flux") : null;
+            case "hybrid_ddgi_feedback" ->
+                Boolean.TRUE.equals(this.pendingHybridDdgi) ? null : needs(O + "hybrid_ddgi");
             case "tunable.hybrid_cave_ambient" ->
                 Boolean.TRUE.equals(this.pendingHybridDdgi) ? overriddenBy(O + "hybrid_ddgi") : null;
             case "hybrid_transparent_sun_shadows" ->

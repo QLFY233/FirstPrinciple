@@ -57,6 +57,7 @@ struct ReplayConfig {
     uint32_t heightOverride = 0;      // 0 -> use scene frame height
     bool requireHybridCapabilities = true;
     bool ddgi = false;
+    bool ddgiFeedback = false;
     HybridSceneParams params{};
 };
 
@@ -91,6 +92,7 @@ struct ReplayResult {
     std::string clusterMarkCompSha256;
     std::string lightClusterCompSha256;
     bool ddgi = false;
+    bool ddgiFeedback = false;
     std::string ddgiUpdateSha256;
     std::string ddgiResolveSha256;
 

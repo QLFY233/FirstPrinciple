@@ -15,19 +15,26 @@ class DdgiGrid {
     static constexpr int width = 24, height = 12, depth = 24;
     static constexpr uint32_t count = width * height * depth;
     static constexpr uint32_t budget = 2048;
+    static constexpr uint32_t previousEnvironment = 1u << 30;
+    static constexpr uint32_t previousLocal = 1u << 31;
+    static constexpr uint32_t bankMask = previousEnvironment - 1u;
+    static_assert(4u * count <= bankMask);
     static constexpr uint32_t probeBytes = 16 + 2 * 36 * 8 + 196 * 4;
     struct Frame {
         glm::vec4 origin[2]; // position of first probe relative to camera, spacing
         glm::uvec2 lookup[2 * count]; // physical bank index, accumulated updates (0 invalid)
         uint32_t work[budget]; // logical index for each compute workgroup
         uint32_t localSamples[2 * count]; // zero suppresses all old local-light energy at resolve
+        uint32_t previous[2 * count]; // pre-update bank + separate environment/local validity bits
+        glm::uvec4 options; // x = diffuse feedback enabled
     };
-    static_assert(sizeof(Frame) == 32 + count * 24 + budget * 4);
+    static_assert(sizeof(Frame) == 48 + count * 32 + budget * 4);
 
     DdgiGrid() : slots(2 * count), candidates(count) {}
 
-    void schedule(glm::dvec3 camera, bool reset, Frame &out, bool resetLocal = false) {
+    void schedule(glm::dvec3 camera, bool reset, Frame &out, bool resetLocal = false, bool feedback = false) {
         ++tick;
+        out.options = glm::uvec4(feedback ? 1u : 0u, 0u, 0u, 0u);
         if (reset) std::fill(slots.begin(), slots.end(), Slot{});
         for (int level = 0; level < 2; ++level) {
             const int spacing = level == 0 ? 1 : 4;
@@ -48,6 +55,11 @@ class DdgiGrid {
                         const uint32_t logical = level * count + i;
                         out.lookup[logical] = glm::uvec2(id * 2 + (slot.samples & 1u), slot.samples);
                         out.localSamples[logical] = slot.localSamples;
+                        // Snapshot the bank before the work list toggles it. No invocation
+                        // may sample a bank another workgroup is writing this frame.
+                        out.previous[logical] = feedback && slot.samples
+                            ? out.lookup[logical].x | previousEnvironment | (slot.localSamples ? previousLocal : 0u)
+                            : 0u;
                         const int dx = 2 * x + 1 - width, dy = 2 * y + 1 - height, dz = 2 * z + 1 - depth;
                         // Prioritize expired lighting around the camera without evicting sky or depth.
                         candidates[i] = Candidate{slot.localSamples ? slot.last : 0, dx * dx + dy * dy + dz * dz, logical};

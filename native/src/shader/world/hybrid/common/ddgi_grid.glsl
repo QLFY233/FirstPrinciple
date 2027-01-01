@@ -15,6 +15,12 @@ struct DdgiHit {
     vec3 transmission;
 };
 
+struct DdgiReceiver {
+    vec3 position;
+    vec3 normal;
+    vec3 throughput;
+};
+
 // See hybrid_core/ddgi_grid.hpp. The receiver reads only completed banks.
 const ivec3 ddgiSize = ivec3(24, 12, 24);
 const uint ddgiCount = 6912u;
@@ -30,6 +36,8 @@ layout(std430, set = 0, binding = DDGI_GRID_BINDING) readonly buffer DdgiFrame {
     uvec2 lookup[13824];
     uint work[2048];
     uint localSamples[13824];
+    uint previous[13824]; // bank in bits 0..29, environment and local validity in 30..31
+    uvec4 options;
 } grid;
 layout(std430, set = 0, binding = DDGI_ATLAS_BINDING) buffer DdgiAtlas {
     DdgiProbe probes[];

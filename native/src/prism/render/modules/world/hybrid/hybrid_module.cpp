@@ -35,6 +35,7 @@ constexpr std::string_view kTransparentSunShadowsAttribute =
     "render_pipeline.module.hybrid.attribute.transparent_sun_shadows";
 constexpr std::string_view kSoftShadowsAttribute = "render_pipeline.module.hybrid.attribute.soft_shadows";
 constexpr std::string_view kDdgiAttribute = "render_pipeline.module.hybrid.attribute.ddgi";
+constexpr std::string_view kDdgiFeedbackAttribute = "render_pipeline.module.hybrid.attribute.ddgi_feedback";
 constexpr std::string_view kCaveAmbientBrightnessAttribute =
     "render_pipeline.module.hybrid.attribute.cave_ambient_brightness";
 constexpr std::string_view kWaterEffectStrengthAttribute =
@@ -752,6 +753,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     bool transparentSunShadows = true;
     bool softShadows = true;
     bool ddgi = false;
+    bool ddgiFeedback = false;
     float caveAmbientBrightness = 1.0f;
     float waterEffectStrength = 1.0f;
     hybrid_core::HybridDebugView debugView = hybrid_core::HybridDebugView::Off;
@@ -772,6 +774,9 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     if (const std::string *v = valueOf(kDdgiAttribute)) {
         ddgi = (*v == kTrue);
     }
+    if (const std::string *v = valueOf(kDdgiFeedbackAttribute)) {
+        ddgiFeedback = (*v == kTrue);
+    }
     if (const std::string *v = valueOf(kCaveAmbientBrightnessAttribute)) {
         parseClampedFloat(*v, kMinCaveAmbientBrightness, kMaxCaveAmbientBrightness, caveAmbientBrightness);
     }
@@ -790,6 +795,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     transparentSunShadows_.store(transparentSunShadows, std::memory_order_relaxed);
     softShadows_.store(softShadows, std::memory_order_relaxed);
     ddgi_.store(ddgi, std::memory_order_relaxed);
+    ddgiFeedback_.store(ddgiFeedback, std::memory_order_relaxed);
     caveAmbientBrightness_.store(caveAmbientBrightness, std::memory_order_relaxed);
     waterEffectStrength_.store(waterEffectStrength, std::memory_order_relaxed);
     debugView_.store(static_cast<uint32_t>(debugView), std::memory_order_relaxed);
@@ -824,6 +830,11 @@ bool HybridModule::setRuntimeAttribute(const std::string &key, const std::string
     if (key == kSoftShadowsAttribute) {
         if (value != kTrue && value != kFalse) return false;
         softShadows_.store(value == kTrue, std::memory_order_relaxed);
+        return true;
+    }
+    if (key == kDdgiFeedbackAttribute) {
+        if (value != kTrue && value != kFalse) return false;
+        ddgiFeedback_.store(value == kTrue, std::memory_order_relaxed);
         return true;
     }
     if (key == kDdgiAttribute) {
@@ -892,6 +903,7 @@ void HybridModule::build() {
     lastReadbackStats_ = {};
     ddgiWasActive_ = false;
     ddgiWasRequested_ = false;
+    ddgiFeedbackActive_ = false;
     ddgiReadbacks_ = 0;
     ddgiResets_ = 0;
     ddgiAtlas_.reset();
@@ -1927,14 +1939,17 @@ void HybridModule::render(HybridModuleContext &context) {
     if (frame.rayReconstruction) lightingFlags |= kLightingFlagRayReconstruction;
     const bool ddgiRequested = ddgi_.load(std::memory_order_relaxed);
     const bool runDdgi = ddgiRequested && hasGeometryTables;
+    const bool feedback = runDdgi && ddgiFeedback_.load(std::memory_order_relaxed);
+    const bool feedbackChanged = feedback != ddgiFeedbackActive_;
     if (runDdgi) lightingFlags |= kLightingFlagDdgi;
-    if (ddgiRequested != ddgiWasRequested_ || runDdgi != ddgiWasActive_) {
+    if (ddgiRequested != ddgiWasRequested_ || runDdgi != ddgiWasActive_ || feedbackChanged) {
         radiante::out() << "[HybridDDGI] enabled=" << (runDdgi ? 1 : 0)
                         << " requested=" << (ddgiRequested ? 1 : 0)
                         << " ready=" << (hasGeometryTables ? 1 : 0)
-                        << " size=" << width_ << "x" << height_ << std::endl;
+                        << " size=" << width_ << "x" << height_ << " feedback=" << (feedback ? 1 : 0) << std::endl;
     }
     ddgiWasRequested_ = ddgiRequested;
+    ddgiFeedbackActive_ = feedback;
 
     HybridLightingUniforms lightingUniforms{};
     lightingUniforms.rasterViewProjInv = rasterViewProjInv;
@@ -2811,14 +2826,14 @@ void HybridModule::render(HybridModuleContext &context) {
         ensureDdgiResources(*framework, frame);
         const uint32_t mode = (lightingUniforms.sunShadowMode << 8u) |
                               (lightingFlags & kLightingFlagTransparentSunShadows);
-        frame.ddgiReset = !ddgiWasActive_ || sceneInvalidated || primaryDirJumped ||
+        frame.ddgiReset = !ddgiWasActive_ || feedbackChanged || sceneInvalidated || primaryDirJumped ||
                           ddgiPreviousFlags_ != mode || ddgiPreviousSky_ != skyUbo.skyType ||
                           std::abs(ddgiPreviousRain_ - skyUbo.rainGradient) > 0.1f;
         frame.ddgiLocalReset = frame.ddgiReset || localLightHistoryChanged || buffers->heldLightHistoryReset();
         ddgiPreviousFlags_ = mode;
         ddgiPreviousSky_ = skyUbo.skyType;
         ddgiPreviousRain_ = skyUbo.rainGradient;
-        ddgiGrid_->schedule(cameraPos, frame.ddgiReset, *ddgiUpload_, frame.ddgiLocalReset);
+        ddgiGrid_->schedule(cameraPos, frame.ddgiReset, *ddgiUpload_, frame.ddgiLocalReset, feedback);
         frame.ddgiGridBuffer->uploadToBuffer(ddgiUpload_.get());
         DdgiStats zero{};
         frame.ddgiStatsBuffer->uploadToBuffer(&zero);

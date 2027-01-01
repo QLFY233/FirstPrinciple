@@ -1,7 +1,11 @@
 #Requires -Version 7.2
 # Compare fixed views from Invoke-GameDdgi. Measurements are post-tonemap RGB8.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Directory)
+param(
+    [Parameter(Mandatory)][string]$Directory,
+    [switch]$NoExport,
+    [switch]$ColorReport
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $dir = (Resolve-Path -LiteralPath $Directory).Path
@@ -47,7 +51,11 @@ public sealed class GameDdgiStats {
                          byte[] image, byte[] reference, int[] rect) {
         Shot = shot; Region = region; Control = control;
         long sr=0, sg=0, sb=0, dr=0, dg=0, db=0, error=0;
-        for (int y=rect[1]; y<rect[3]; ++y) for (int x=rect[0]; x<rect[2]; ++x) {
+        bool atWall=region.EndsWith("_wall_foot",StringComparison.Ordinal);
+        for (int x=rect[0]; x<rect[2]; ++x) {
+          // Fit from the fixed gray/color albedo silhouettes, not the lit image.
+          int edge=atWall ? (int)Math.Ceiling(850-0.36*Math.Min(x,1919-x)) : 0;
+          for (int y=edge+rect[1]; y<edge+rect[3]; ++y) {
             int i=(y*1920+x)*4;
             int b=image[i], g=image[i+1], r=image[i+2];
             int er=r-reference[i+2], eg=g-reference[i+1], eb=b-reference[i];
@@ -60,6 +68,7 @@ public sealed class GameDdgiStats {
             if (g>r && g>b) GreenDominant++;
             if (b>g && b>r) BlueDominant++;
             Pixels++;
+          }
         }
         double n=Pixels;
         R=sr/n; G=sg/n; B=sb/n;
@@ -101,6 +110,15 @@ $cornell = [ordered]@{
     left_floor=480,730,660,830
     right_floor=1340,735,1490,830
     rear_wall=870,240,1160,420
+    # White front faces nearest each colored wall. Also track the two narrow
+    # inward-facing sides separately; their normals face the opposite wall.
+    left_box_edge=690,340,722,610
+    right_box_edge=1223,480,1255,675
+    left_box_side=845,365,857,594
+    right_box_side=1009,487,1018,635
+    # Vertical coordinates here are offsets below the wall/floor boundary.
+    left_wall_foot=160,10,636,42
+    right_wall_foot=1284,10,1760,42
 }
 $rows = @(
     $views = @('final')
@@ -113,7 +131,74 @@ $rows = @(
     Measure-DdgiGroup @('d04_gray','d04_color','d04_gray_again') albedo $cornell
     Measure-DdgiGroup @('d04_gray','d04_color') depth $cornell
 )
-$rows | Export-Csv -LiteralPath "$dir/measurements.csv"
+if (!$NoExport) { $rows | Export-Csv -LiteralPath "$dir/measurements.csv" }
+$sample = @{}
+foreach ($row in $rows) { $sample["$($row.Shot)/$($row.Region)"] = $row }
+
+# A black room is only informative if the neighboring lamp was actually active.
+$log = Get-Content -Raw -LiteralPath "$dir/ddgi-stdout.log"
+$roomViews = if ($ddgi) { 'final','indirect' } else { 'final' }
+foreach ($label in 'd03_dark','d03_lamp','d03_extinguished','d03_open','d03_shut','d03b_dark','d03b_lamp','d03b_extinguished') {
+    $start = $log.IndexOf("[dev] bench $label start ")
+    $end = $log.IndexOf("[dev] bench $label stop ")
+    if ($start -lt 0 -or $end -le $start) { throw "Missing capture window for $label" }
+    $lights = @([regex]::Matches($log.Substring($start,$end-$start),'\[HybridLocalLight\] active=(\d+)') |
+        ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object -Unique)
+    if ($lights.Count -ne 1 -or $lights[0] -ne [int]$label.EndsWith('_lamp')) { throw "Unexpected active light count for $label" }
+    foreach ($view in $roomViews) {
+        $frame = $sample["${label}_$view/frame"]
+        if ($label -in 'd03_lamp','d03_open') {
+            if ($frame.DeltaLuma -le 0 -or $sample["${label}_$view/rear_wall"].DeltaLuma -le 0) {
+                throw "Missing illumination in ${label}_$view"
+            }
+        } elseif ($frame.ChangedPixels -or ($ddgi -and $frame.Luma -ne 0)) {
+            throw "Residual light or a change behind the partition in ${label}_$view"
+        }
+    }
+    if ($ddgi) {
+        foreach ($region in $room.Keys) {
+            $probe = $sample["${label}_probes/$region"]
+            if ($probe.GreenDominant + $probe.BlueDominant -eq 0) { throw "No probe coverage for $label/$region" }
+        }
+    }
+}
+
+# The colored side walls are input controls only. Never use their radiance as a
+# measure of bounced light. Keep raw RGB and a scale-invariant chromaticity.
+function Get-RedGreenIndex($Row) {
+    $sum = $Row.R + $Row.G + $Row.B
+    if ($sum -eq 0) { return [double]::NaN }
+    return 100 * ($Row.R - $Row.G) / $sum
+}
+$wallsChanged = $sample['d04_color_albedo/left_wall'].DeltaRedMinusGreen -gt 0 -and
+    $sample['d04_color_albedo/right_wall'].DeltaRedMinusGreen -lt 0 -and
+    $sample['d04_gray_again_albedo/left_wall'].MaxDelta -le 1 -and
+    $sample['d04_gray_again_albedo/right_wall'].MaxDelta -le 1
+$colors = foreach ($region in $cornell.Keys) {
+    if ($region -in 'frame','left_wall','right_wall') { continue }
+    $albedo = [Math]::Max($sample["d04_color_albedo/$region"].MaxDelta,$sample["d04_gray_again_albedo/$region"].MaxDelta)
+    $depth = $sample["d04_color_depth/$region"].MaxDelta
+    foreach ($view in $roomViews) {
+        $first = $sample["d04_gray_$view/$region"]
+        $color = $sample["d04_color_$view/$region"]
+        $last = $sample["d04_gray_again_$view/$region"]
+        $a = Get-RedGreenIndex $first
+        $b = Get-RedGreenIndex $color
+        $c = Get-RedGreenIndex $last
+        [pscustomobject]@{
+            Region=$region; View=$view
+            ControlsOK=($wallsChanged -and $albedo -le 1 -and $depth -le 1 -and [double]::IsFinite($a+$b+$c))
+            AlbedoPeak=$albedo; DepthPeak=$depth
+            Gray=$a; Color=$b; GrayAgain=$c
+            Shift=$b-($a+$c)/2; GraySpan=[Math]::Abs($c-$a)
+            FromFirst=$b-$a; FromLast=$b-$c
+            RawRGShift=$color.DeltaRedMinusGreen-$last.DeltaRedMinusGreen/2
+            LumaShift=$color.DeltaLuma-$last.DeltaLuma/2; GrayLumaSpan=[Math]::Abs($last.DeltaLuma)
+        }
+    }
+}
+if (!$NoExport) { $colors | Export-Csv -LiteralPath "$dir/d04-color.csv" }
+if ($ColorReport) { return $colors }
 $rows | Where-Object {
     ($_.Shot -like 'd03*' -and $_.Region -eq 'frame') -or
     ($_.Shot -like 'd04_color*' -and $_.Region -match '_(box|floor)$')

@@ -22,6 +22,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -1473,7 +1474,8 @@ void testM4bSoftShadowCacheFixture() {
 void testDdgiGrid() {
     using Grid = hybrid_core::DdgiGrid;
     Grid grid;
-    Grid::Frame frame{};
+    auto upload = std::make_unique<Grid::Frame>();
+    auto &frame = *upload;
     const glm::dvec3 camera(-0.25, -0.25, -0.25);
     auto checkCold = [&]() {
         std::vector<bool> queued(2 * Grid::count), occupied(2 * Grid::count);
@@ -1498,7 +1500,9 @@ void testDdgiGrid() {
             occupied[slot] = true;
         }
     };
-    grid.schedule(camera, false, frame);
+    grid.schedule(camera, false, frame, false, true);
+    CHECK(frame.options.x == 1u);
+    for (auto prior : frame.previous) CHECK(prior == 0u);
     checkCold();
     CHECK(frame.origin[0] == glm::vec4(-12.25f, -6.25f, -12.25f, 1.0f));
     CHECK(frame.origin[1] == glm::vec4(-51.25f, -27.25f, -51.25f, 4.0f));
@@ -1514,12 +1518,18 @@ void testDdgiGrid() {
     // once, and a probe outside the work list retains its completed data.
     for (int f = 1; f <= 14; ++f) {
         const auto previous = frame;
-        grid.schedule(camera, false, frame);
+        grid.schedule(camera, false, frame, false, true);
         std::vector<bool> queued(2 * Grid::count);
         for (const auto logical : frame.work) queued.at(logical) = true;
         for (uint32_t i = 0; i < queued.size(); ++i) {
             const auto old = previous.lookup[i];
             const auto current = frame.lookup[i];
+            if (old.y == 0u) {
+                CHECK(frame.previous[i] == 0u);
+            } else {
+                CHECK(frame.previous[i] == (old.x | Grid::previousEnvironment | Grid::previousLocal));
+                CHECK((current.x == (frame.previous[i] & Grid::bankMask)) != queued[i]);
+            }
             CHECK(current.x == (old.x ^ uint32_t(queued[i])));
             CHECK(current.y == old.y + uint32_t(queued[i]));
             if (f == 14) CHECK(current.y > 0u);
@@ -1529,11 +1539,12 @@ void testDdgiGrid() {
     // Repeated light edits must reject every old local sample even outside the
     // update budget. Static history and the ping-pong address remain valid.
     for (int f = 0; f < 3; ++f) {
-        grid.schedule(camera, false, frame, true);
+        grid.schedule(camera, false, frame, true, true);
         std::vector<bool> queued(2 * Grid::count);
         for (const auto logical : frame.work) queued.at(logical) = true;
         for (uint32_t i = 0; i < queued.size(); ++i) {
             CHECK(frame.localSamples[i] == uint32_t(queued[i]));
+            CHECK((frame.previous[i] & ~Grid::bankMask) == Grid::previousEnvironment);
             CHECK(frame.lookup[i].y > frame.localSamples[i]);
             CHECK((frame.lookup[i].x & 1u) == (frame.lookup[i].y & 1u));
         }
@@ -1545,19 +1556,21 @@ void testDdgiGrid() {
     // index. The entering column shares storage with the outgoing column only.
     const auto previous = frame;
     const auto shifted = camera + glm::dvec3(0.5, 0.0, 0.0);
-    grid.schedule(shifted, false, frame);
+    grid.schedule(shifted, false, frame, false, true);
     for (uint32_t i = 0; i < 2 * Grid::count; ++i) {
         const auto entry = frame.lookup[i];
         if (i % Grid::width == Grid::width - 1) {
             CHECK(entry.x / 2u == previous.lookup[i + 1 - Grid::width].x / 2u);
             CHECK(entry.y == 1u);
+            CHECK(frame.previous[i] == 0u);
         } else {
             const auto old = previous.lookup[i + 1];
             CHECK(entry.x / 2u == old.x / 2u);
             CHECK(entry.y == old.y || entry.y == old.y + 1u);
         }
     }
-    grid.schedule(shifted, true, frame);
+    grid.schedule(shifted, true, frame, true, true);
+    for (auto prior : frame.previous) CHECK(prior == 0u);
     checkCold();
     grid.schedule(shifted, false, frame);
     // A full mid-grid width aliases every physical slot, but no world cell.
@@ -1648,6 +1661,15 @@ void testM5DdgiFixture() {
     CHECK_MSG(hybrid_core::loadSceneParamsJsonFile(config.string(), params, err, &ddgi), err);
     CHECK(ddgi);
     CHECK(!hybrid_core::loadSceneParamsJsonFile(config.string(), params, err));
+    bool feedback = false;
+    values["ddgi_feedback"] = true;
+    std::ofstream(config) << values.dump();
+    CHECK_MSG(hybrid_core::loadSceneParamsJsonFile(config.string(), params, err, &ddgi, &feedback), err);
+    CHECK(ddgi && feedback);
+    values["ddgi_feedback"] = "true";
+    std::ofstream(config) << values.dump();
+    CHECK(!hybrid_core::loadSceneParamsJsonFile(config.string(), params, err, &ddgi, &feedback));
+    values.erase("ddgi_feedback");
     values["ddgi"] = 3;
     std::ofstream(config) << values.dump();
     CHECK(!hybrid_core::loadSceneParamsJsonFile(config.string(), params, err, &ddgi));

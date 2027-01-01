@@ -5,20 +5,21 @@ int texelIndex(ivec2 p, int side) {
     return p.y * side + p.x;
 }
 
-vec3 diffuseTexel(uint id, int index, bool hasLocal) {
+vec3 diffuseTexel(uint id, int index, bool hasLocal, bool localOnly) {
+    if (localOnly) return ddgiUnpack(probes[id].localDiffuse[index]);
     vec3 flux = ddgiUnpack(probes[id].diffuse[index]);
     if (hasLocal) flux += ddgiUnpack(probes[id].localDiffuse[index]);
     return flux;
 }
 
-vec3 sampleDiffuse(uint id, vec2 uv, bool hasLocal) {
+vec3 sampleDiffuse(uint id, vec2 uv, bool hasLocal, bool localOnly) {
     vec2 p = uv * 6.0 - 0.5;
     ivec2 b = ivec2(floor(p));
     vec2 f = fract(p);
-    vec3 a = diffuseTexel(id, texelIndex(b, 6), hasLocal);
-    vec3 c = diffuseTexel(id, texelIndex(b + ivec2(1, 0), 6), hasLocal);
-    vec3 d = diffuseTexel(id, texelIndex(b + ivec2(0, 1), 6), hasLocal);
-    vec3 e = diffuseTexel(id, texelIndex(b + ivec2(1), 6), hasLocal);
+    vec3 a = diffuseTexel(id, texelIndex(b, 6), hasLocal, localOnly);
+    vec3 c = diffuseTexel(id, texelIndex(b + ivec2(1, 0), 6), hasLocal, localOnly);
+    vec3 d = diffuseTexel(id, texelIndex(b + ivec2(0, 1), 6), hasLocal, localOnly);
+    vec3 e = diffuseTexel(id, texelIndex(b + ivec2(1), 6), hasLocal, localOnly);
     return mix(mix(a, c, f.x), mix(d, e, f.x), f.y);
 }
 
@@ -45,7 +46,8 @@ bool visible(vec3 p, vec3 dir, float distanceToProbe) {
     return !ddgiFindSurface(p, dir, distanceToProbe - 0.001, DDGI_INTERPOLATION, hit);
 }
 
-vec4 resolveLevel(uint level, vec3 p, vec3 n) {
+vec4 resolveLevel(uint level, vec3 p, vec3 n, bool history, out vec3 localFlux) {
+    localFlux = vec3(0);
     vec4 first = grid.origin[level];
     vec3 g = (p - first.xyz) / first.w;
     ivec3 base = ivec3(floor(g));
@@ -67,9 +69,19 @@ vec4 resolveLevel(uint level, vec3 p, vec3 n) {
         ivec3 cell = base + off;
         if (corner >= 8 && (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, ddgiSize)))) continue;
         uint i = level * ddgiCount + uint(cell.x + 24 * (cell.y + 12 * cell.z));
-        uvec2 entry = grid.lookup[i];
-        if (entry.y == 0u) continue;
-        uint id = entry.x;
+        uint id;
+        bool hasLocal;
+        if (history) {
+            uint source = grid.previous[i];
+            if ((source & 0x40000000u) == 0u) continue;
+            id = source & 0x3fffffffu;
+            hasLocal = (source & 0x80000000u) != 0u;
+        } else {
+            uvec2 entry = grid.lookup[i];
+            if (entry.y == 0u) continue;
+            id = entry.x;
+            hasLocal = grid.localSamples[i] != 0u;
+        }
         vec4 move = probes[id].offsetValid;
         if (move.w == 0.0) continue;
         vec3 delta = ddgiCenter(i) + move.xyz - p;
@@ -85,18 +97,30 @@ vec4 resolveLevel(uint level, vec3 p, vec3 n) {
         float vis = variance / (variance + excess * excess);
         w *= vis * vis * vis;
         if (w < 1e-6 || !visible(p, dir, d)) continue;
-        flux += w * sampleDiffuse(id, uv, grid.localSamples[i] != 0u && DDGI_CLUSTER.activeLightCount != 0u);
+        hasLocal = hasLocal && DDGI_CLUSTER.activeLightCount != 0u;
+        flux += w * sampleDiffuse(id, uv, !history && hasLocal, false);
+        if (history && hasLocal) localFlux += w * sampleDiffuse(id, uv, false, true);
         total += w;
     }
-    if (total <= 1e-6) return vec4(0);
+    if (total <= 1e-6) {
+        localFlux = vec3(0);
+        return vec4(0);
+    }
+    localFlux /= total;
     return vec4(flux / total, min(total * 2.0, 1.0));
 }
 
-vec4 ddgiResolve(vec3 p, vec3 n, vec3 albedo) {
-    vec4 irradiance = resolveLevel(0u, p, n);
+vec4 ddgiLookup(vec3 p, vec3 n, bool history, out vec3 localFlux) {
+    vec4 irradiance = resolveLevel(0u, p, n, history, localFlux);
     if (irradiance.w == 0.0) {
-        irradiance = resolveLevel(1u, p, n);
+        irradiance = resolveLevel(1u, p, n, history, localFlux);
         irradiance.w *= -1.0;
     }
+    return irradiance;
+}
+
+vec4 ddgiResolve(vec3 p, vec3 n, vec3 albedo) {
+    vec3 unused;
+    vec4 irradiance = ddgiLookup(p, n, false, unused);
     return vec4(albedo * irradiance.rgb, irradiance.w);
 }

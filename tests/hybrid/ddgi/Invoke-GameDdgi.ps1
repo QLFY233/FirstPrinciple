@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$BuildInfo,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$ExpectedSha,
     [ValidatePattern('^[0-9]+$')][string]$ExpectedRunId,
-    [ValidateSet('Baseline','Ddgi')][string]$Mode = 'Ddgi',
+    [ValidateSet('Baseline','Ddgi','Feedback')][string]$Mode = 'Ddgi',
     [string]$McRoot = 'E:\FirstPrinciple_MC'
 )
 Set-StrictMode -Version Latest
@@ -99,7 +99,9 @@ $steps.AddRange([string[]]@(
     '65:pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute.debug_view:off'
 ))
 $hybrid = 'pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute'
-if ($Mode -eq 'Ddgi') { $steps.Add("67:$hybrid.ddgi:render_pipeline.true") }
+$ddgi = $Mode -ne 'Baseline'
+if ($ddgi) { $steps.Add("67:$hybrid.ddgi:render_pipeline.true") }
+if ($Mode -eq 'Feedback') { $steps.Add("69:$hybrid.ddgi_feedback:render_pipeline.true") }
 $shots = [Collections.Generic.List[string]]::new()
 $t = 75
 function Add-DdgiStep([string]$Action, [int]$WaitTicks = 2) {
@@ -110,7 +112,7 @@ function Add-DdgiCapture([string]$Label, [string[]]$Views = @()) {
     Add-DdgiStep "frames=start:$Label" 10
     Add-DdgiStep "shot=${Label}_final" 5
     $shots.Add("${Label}_final")
-    if ($Mode -eq 'Ddgi') { $Views = @('indirect','probes') + $Views }
+    if ($ddgi) { $Views = @('indirect','probes') + $Views }
     foreach ($v in $Views) {
         Add-DdgiStep "$hybrid.debug_view:$v" 10
         Add-DdgiStep "shot=${Label}_$v" 5
@@ -183,13 +185,20 @@ foreach ($entry in @('enable_auto_exposure:render_pipeline.false','manual_exposu
         throw "Fixed exposure mismatch for $key"
     }
 }
-if ($Mode -eq 'Ddgi' -and ($log -notmatch '\[HybridDDGI\] enabled=1' -or $log -notmatch '\[HybridDDGI\] traced=[1-9]' -or
+if ($ddgi -and ($log -notmatch '\[HybridDDGI\] enabled=1' -or $log -notmatch '\[HybridDDGI\] traced=[1-9]' -or
     $log -notmatch 'hybrid:ddgi_update=' -or $log -notmatch 'hybrid:ddgi_resolve=')) { throw 'Missing DDGI pipeline evidence.' }
-$active = $false
+$shaderState = 'Baseline'
 $markers = @(foreach ($line in $log -split '\r?\n') {
-    if ($line -match '\[HybridDDGI\] enabled=([01])') { $active = $Matches[1] -eq '1' }
+    if ($line -match '\[HybridDDGI\] enabled=') {
+        # Earlier single-bounce clients did not log a feedback field. An enabled
+        # but incomplete state is never evidence of an active shader path.
+        if ($line -match '\[HybridDDGI\] enabled=1 requested=1 ready=1 size=1920x1080(?: feedback=([01]))?\s*$') {
+            $shaderState = if ($Matches[1] -eq '1') { 'Feedback' } else { 'Ddgi' }
+        } elseif ($line -match '\[HybridDDGI\] enabled=0\b') { $shaderState = 'Baseline' }
+        else { $shaderState = 'Unknown' }
+    }
     if ($line -match '\[dev\] bench d0[34]\w+ (start|stop) |\[dev\] screenshot d0[34]\w+\.png') {
-        if ($active -ne ($Mode -eq 'Ddgi')) { throw "Unexpected DDGI state at capture: $line" }
+        if ($shaderState -ne $Mode) { throw "Expected $Mode, found $shaderState at capture: $line" }
         if ($line.Contains('[dev] bench ')) { $line }
     }
 })

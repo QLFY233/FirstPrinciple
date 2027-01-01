@@ -6,7 +6,7 @@ param(
     [ValidateSet('Native','Quality','Both','DlaaSR','DlaaRR','QualityRR','RRMatrix')][string]$Mode = 'Both',
     [ValidateRange(1,9)][int]$Rounds = 1,
     [ValidateRange(5,60)][int]$Seconds = 31,
-    [ValidateSet('Default','Off','On')][string]$Ddgi = 'Default',
+    [ValidateSet('Default','Off','On','Feedback')][string]$Ddgi = 'Default',
     [string[]]$Scene = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -99,7 +99,8 @@ try {
                 'cave_ambient_brightness:1.0','water_effect_strength:1.0','debug_view:off'
             if ($checkShadow) { $attributes += 'soft_shadows:render_pipeline.true' }
             if ($Ddgi -ne 'Default') {
-                $attributes += 'ddgi:render_pipeline.' + ($Ddgi -eq 'On').ToString().ToLowerInvariant()
+                $attributes += 'ddgi:render_pipeline.' + ($Ddgi -ne 'Off').ToString().ToLowerInvariant()
+                if ($Ddgi -eq 'Feedback') { $attributes += 'ddgi_feedback:render_pipeline.true' }
             }
             foreach ($setting in $attributes) {
                 $steps += "$($t):pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute.$setting"

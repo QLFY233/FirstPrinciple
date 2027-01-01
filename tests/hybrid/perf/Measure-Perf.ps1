@@ -7,8 +7,9 @@ $plan = Get-Content "$dir/plan.json" -Raw | ConvertFrom-Json
 $route = Get-Content "$dir/route.json" -Raw | ConvertFrom-Json
 $build = Get-Content "$dir/build-info.json" -Raw | ConvertFrom-Json
 $ddgiMode = if ($plan.PSObject.Properties['ddgi']) { $plan.ddgi } else { 'Default' }
-if ($ddgiMode -notin 'Default','Off','On') { throw 'Invalid DDGI mode' }
-$ddgiEnabled = $ddgiMode -eq 'On'
+if ($ddgiMode -notin 'Default','Off','On','Feedback') { throw 'Invalid DDGI mode' }
+$ddgiEnabled = $ddgiMode -in 'On','Feedback'
+$feedback = $ddgiMode -eq 'Feedback'
 if ($plan.schema -ne 1 -or $plan.routeSha256 -ne (Get-FileHash "$dir/route.json").Hash) { throw 'Unexpected plan or modified route' }
 
 function Get-FrameStats([string]$Path, [int]$Count) {
@@ -182,6 +183,9 @@ $records = @(foreach ($entry in $plan.entries) {
     if ($ddgiMode -ne 'Default' -or $yaml -match 'module\.hybrid\.attribute\.ddgi\s') {
         $settings.ddgi = 'render_pipeline.' + $ddgiEnabled.ToString().ToLowerInvariant()
     }
+    if ($feedback -or ($ddgiEnabled -and $yaml -match 'module\.hybrid\.attribute\.ddgi_feedback\s')) {
+        $settings.ddgi_feedback = 'render_pipeline.' + $feedback.ToString().ToLowerInvariant()
+    }
     foreach ($key in $settings.Keys) {
         $field = [regex]::Match($yaml,"(?m)module\.hybrid\.attribute\.$key\s+type: [^\r\n]+\s+value: '?([^'\s]+)'?\r?$")
         if (!$field.Success -or $field.Groups[1].Value -ne $settings[$key]) { throw "Unexpected Hybrid $key in $run" }
@@ -214,7 +218,9 @@ $records = @(foreach ($entry in $plan.entries) {
     $body = $log.Substring($start[0].Index,$stop[0].Index-$start[0].Index)
     if ($ddgiEnabled) {
         $ddgiStates = [regex]::Matches($before,'\[HybridDDGI\] enabled=[^\r\n]+')
-        if (!$ddgiStates.Count -or $ddgiStates[-1].Value -ne "[HybridDDGI] enabled=1 requested=1 ready=1 size=$expectedSize" -or
+        $expectedState = "[HybridDDGI] enabled=1 requested=1 ready=1 size=$expectedSize"
+        if ($settings.ContainsKey('ddgi_feedback')) { $expectedState += " feedback=$([int]$feedback)" }
+        if (!$ddgiStates.Count -or $ddgiStates[-1].Value -ne $expectedState -or
             $body -match '\[HybridDDGI\] enabled=' -or $log -notmatch '\[HybridDDGI\] traced=[1-9]') {
             throw "Missing or unstable DDGI state in $label"
         }

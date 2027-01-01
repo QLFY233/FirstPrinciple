@@ -172,7 +172,7 @@ void printHelp() {
         << "  renderlab replay --scene <dir> [--frames A:B] [--dump-frames 0,60,120,179]\n"
         << "                   [--width W] [--height H] [--device <index>] [--shader-dir <dir>]\n"
         << "                   [--config <json>] [--set key=value ...] [--soft-shadows [on|off]]\n"
-        << "                   [--active-cluster-mask on|off] [--ddgi] [--require-renderer hybrid]\n"
+        << "                   [--active-cluster-mask on|off] [--ddgi [--ddgi-feedback]] [--require-renderer hybrid]\n"
         << "                   --out <dir>\n"
         << "  renderlab compare --reference <dirA> --candidate <dirB> [--profile inspect|regression]\n"
         << "                    [--expect-same-geometry] [--expect-shadow-diff]\n"
@@ -846,6 +846,8 @@ int cmdReplay(int argc, char **argv) {
             setOverrides.emplace_back("shadow.soft=false");
         } else if (arg == "--ddgi") {
             cfg.ddgi = true;
+        } else if (arg == "--ddgi-feedback") {
+            cfg.ddgiFeedback = true;
         } else if (arg == "--active-cluster-mask") {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 setOverrides.emplace_back(std::string("cluster.active_mask=") + argv[++i]);
@@ -875,11 +877,14 @@ int cmdReplay(int argc, char **argv) {
 
     std::string cfgErr;
     bool configDdgi = false;
-    if (!configJsonPath.empty() && !hybrid_core::loadSceneParamsJsonFile(configJsonPath, cfg.params, cfgErr, &configDdgi)) {
+    bool configFeedback = false;
+    if (!configJsonPath.empty() &&
+        !hybrid_core::loadSceneParamsJsonFile(configJsonPath, cfg.params, cfgErr, &configDdgi, &configFeedback)) {
         std::cerr << "Config error: " << cfgErr << "\n";
         return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
     }
     cfg.ddgi = cfg.ddgi || configDdgi;
+    cfg.ddgiFeedback = cfg.ddgiFeedback || configFeedback;
     for (const auto &kv : setOverrides) {
         if (!hybrid_core::applySceneParamOverride(cfg.params, kv, cfgErr)) {
             std::cerr << "Config override error: " << cfgErr << "\n";

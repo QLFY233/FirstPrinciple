@@ -18,7 +18,9 @@
 
 ## Iluminación de Hybrid
 
-**Luz Indirecta (DDGI)** es experimental y está desactivada por defecto. Al activarla, las sondas de luz sustituyen el relleno ambiental hemisférico por un rebote de luz difusa. **Brillo Ambiental en Cuevas** solo se aplica con DDGI desactivado. El ajuste se conserva al activar DDGI.
+**Luz Indirecta (DDGI)** es experimental y está desactivada por defecto. Al activarla, las sondas de luz sustituyen el relleno ambiental hemisférico. Por defecto, la luz difusa rebota una vez. **Brillo Ambiental en Cuevas** solo se aplica con DDGI desactivado. El ajuste se conserva al activar DDGI.
+
+**Rebotes Múltiples de Luz Difusa** (Avanzado) usa los últimos resultados de las sondas para estimar rebotes adicionales. Consume más tiempo de GPU y los cambios de luz pueden verse con retraso. Esta opción está desactivada por defecto. Al desactivar DDGI, el control se bloquea y conserva tu elección para cuando vuelvas a activarlo.
 
 ## Cambiar la luz en la mano
 

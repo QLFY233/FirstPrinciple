@@ -351,6 +351,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     result.sceneDir = config.sceneDir;
     result.effectiveParams = config.params;
     result.ddgi = config.ddgi;
+    result.ddgiFeedback = config.ddgiFeedback;
     result.requestedRenderer = "hybrid";
     result.activeRenderer = "none";
 
@@ -362,6 +363,12 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         }
     };
 
+    if (config.ddgiFeedback && !config.ddgi) {
+        result.status = "ERROR";
+        result.exitCode = ExitCode::InvalidArgsOrScene;
+        result.errorMessage = "--ddgi-feedback requires --ddgi.";
+        return result;
+    }
     if (config.sceneDir.empty() || config.outDir.empty()) {
         result.status = "ERROR";
         result.exitCode = ExitCode::InvalidArgsOrScene;
@@ -2153,7 +2160,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             previousLighting = ubo;
             previousSky = frameRec.skyType;
             grid->schedule(glm::dvec3(frameRec.cameraPos[0], frameRec.cameraPos[1], frameRec.cameraPos[2]),
-                           resetProbes, *gridUpload, localLightEvent);
+                           resetProbes, *gridUpload, localLightEvent, config.ddgiFeedback);
             std::memcpy(gridFrame.allocInfo.pMappedData, gridUpload.get(), sizeof(DdgiGrid::Frame));
             vmaFlushAllocation(allocator, gridFrame.allocation, 0, gridFrame.size);
             auto *addresses = static_cast<VkDeviceAddress *>(sectionAddresses.allocInfo.pMappedData);
@@ -2789,6 +2796,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         std::string writeErr;
         auto effective = toJson(result.effectiveParams);
         effective["ddgi"] = config.ddgi;
+        effective["ddgi_feedback"] = config.ddgiFeedback;
         if (!writeTextFile(outPath / "frames.csv", csv.str(), writeErr) ||
             !writeTextFile(outPath / "gpu-timings.json", toReplayTimingsJson(result).dump(2) + "\n", writeErr) ||
             !writeTextFile(outPath / "ray-counts.json", toReplayRayCountsJson(result).dump(2) + "\n", writeErr) ||
@@ -2956,6 +2964,7 @@ nlohmann::json toReplayRunJson(const ReplayResult &result) {
         {"schema", "renderlab.result/1"},
         {"milestone", result.ddgi ? "M5" : "M1c"},
         {"ddgi", result.ddgi},
+        {"ddgiFeedback", result.ddgiFeedback},
         {"status", result.status},
         {"exitCode", static_cast<int>(result.exitCode)},
         {"requestedRenderer", result.requestedRenderer},
@@ -3000,6 +3009,7 @@ nlohmann::json toReplayRunJson(const ReplayResult &result) {
         }},
     };
     j["effectiveConfig"]["ddgi"] = result.ddgi;
+    j["effectiveConfig"]["ddgi_feedback"] = result.ddgiFeedback;
     if (result.ddgi) {
         j["outputs"]["indirectPng"] = "indirect.png";
         j["outputs"]["indirectBin"] = "indirect.bin";

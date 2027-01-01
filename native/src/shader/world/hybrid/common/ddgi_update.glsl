@@ -1,3 +1,5 @@
+#include "world/hybrid/common/ddgi_resolve.glsl"
+
 shared vec4 rayData[64];
 shared vec3 localRadiance[64];
 shared vec3 directions[64];
@@ -67,7 +69,19 @@ void main() {
     float r = sqrt(max(0.0, 1.0 - y * y));
     vec3 dir = vec3(r * cos(azimuth), y, r * sin(azimuth));
     float distanceHit;
-    vec3 radiance = ddgiTrace(center + relocation.xyz, dir, distanceHit, localRadiance[lane]);
+    DdgiReceiver receiver;
+    vec3 local;
+    vec3 radiance = ddgiTrace(center + relocation.xyz, dir, distanceHit, local, receiver);
+    if (grid.options.x != 0u && any(greaterThan(receiver.throughput, vec3(0)))) {
+        // Diffuse irradiance / pi from the last completed banks. Bound the
+        // reflectance of a perfectly white enclosure to keep feedback contractive.
+        vec3 previousLocal;
+        vec4 previous = ddgiLookup(receiver.position, receiver.normal, true, previousLocal);
+        vec3 gain = clamp(receiver.throughput, vec3(0), vec3(0.95));
+        radiance += gain * previous.rgb;
+        local += gain * previousLocal;
+    }
+    localRadiance[lane] = local;
     directions[lane] = dir;
     rayData[lane] = vec4(radiance, min(distanceHit, 3.0 * spacing));
     barrier();

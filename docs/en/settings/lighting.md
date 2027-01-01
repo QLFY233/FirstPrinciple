@@ -18,7 +18,9 @@
 
 ## Hybrid lighting
 
-**Indirect Light (DDGI)** is experimental and off by default. When enabled, light probes replace the hemispherical ambient fill with a single bounce of diffuse lighting. **Cave Ambient Brightness** applies only with DDGI off. Its setting is kept when you turn DDGI on.
+**Indirect Light (DDGI)** is experimental and off by default. When enabled, light probes replace the hemispherical ambient fill. Diffuse light bounces once by default. **Cave Ambient Brightness** applies only with DDGI off. Its setting is kept when you turn DDGI on.
+
+**Multiple Diffuse Bounces** (Advanced) is off by default. It uses the last completed probe updates to estimate extra bounces. This takes more GPU time, and changes in lighting can take longer to appear. Turning off DDGI disables the control and keeps your choice for the next time you enable DDGI.
 
 ## Changing a held light
 

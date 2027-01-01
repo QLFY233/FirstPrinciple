@@ -469,6 +469,7 @@ abstract class SettingsRows extends SettingsUpscalerRows {
         if (hybrid() && Pipeline.getHybridModule() != null) {
             group("hybrid_style");
             addRows(hybridDdgiOption(), tunable(Tunable.HYBRID_CAVE_AMBIENT, false));
+            addAdvanced(hybridDdgiFeedbackOption());
         }
         group("light_sources");
         addAdvanced(
@@ -683,6 +684,21 @@ abstract class SettingsRows extends SettingsUpscalerRows {
                 this.pendingHybridDdgi = value;
                 refreshQualityLater();
             });
+    }
+
+    private OptionInstance<Boolean> hybridDdgiFeedbackOption() {
+        String stored = PipelineSettings.getModuleValue(Pipeline.HYBRID_MODULE_NAME,
+            Pipeline.HYBRID_DDGI_FEEDBACK_ATTR);
+        if (stored == null) {
+            return null;
+        }
+        if (this.pendingHybridDdgiFeedback == null) {
+            this.pendingHybridDdgiFeedback = "render_pipeline.true".equals(stored);
+        }
+        return OptionInstance.createBoolean("options.radiante.hybrid_ddgi_feedback",
+            tooltip("options.radiante.hybrid_ddgi_feedback"),
+            this.pendingHybridDdgiFeedback,
+            value -> this.pendingHybridDdgiFeedback = value);
     }
 
     private OptionInstance<Boolean> hybridSoftShadowsOption() {

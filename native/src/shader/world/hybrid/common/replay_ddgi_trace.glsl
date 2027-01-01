@@ -107,8 +107,9 @@ void ddgiLightRay(HybridLocalLight light, vec3 dir, float d, out vec3 shadowDir,
 #include "world/hybrid/common/ddgi_local_light.glsl"
 
 // Incident radiance at the probe, before receiver albedo, exposure or tone mapping.
-vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit, out vec3 localBounce) {
+vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit, out vec3 localBounce, out DdgiReceiver receiver) {
     localBounce = vec3(0);
+    receiver = DdgiReceiver(vec3(0), vec3(0), vec3(0));
     DdgiHit hit;
     bool found = ddgiFindSurface(origin, dir, DDGI_TRACE_RANGE, DDGI_TRANSPORT, hit);
     distanceHit = hit.distanceHit;
@@ -122,6 +123,7 @@ vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit, out vec3 localBounc
 
     vec3 n = dot(hit.outwardNormal, dir) > 0.0 ? -hit.outwardNormal : hit.outwardNormal;
     vec3 pos = origin + dir * hit.distanceHit + n * max(ubo.params0.x, 0.0001);
+    receiver = DdgiReceiver(origin + dir * hit.distanceHit + n * 0.015, n, hit.transmission * hit.albedo);
     localBounce = hit.transmission * hit.albedo * HYBRID_LOCAL_INV_PI * ddgiLocalIrradiance(pos, n);
     vec3 irradiance = vec3(0);
     vec3 sunDir = ubo.sunDirAndIrradiance.xyz;

@@ -136,6 +136,22 @@ $gpu
     Test-Sample ($giLog.Replace('hybrid:ddgi_update=0.500','')) 'Unexpected DDGI GPU path'
     Test-Sample ($giLog.Replace('hybrid:ddgi_resolve=0.300','hybrid:ddgi_resolve=0.000')) 'Unexpected DDGI GPU path'
     Test-Sample ($giLog.Replace('ready=1','ready=0')) 'Missing or unstable DDGI state'
+    @'
+  - name: render_pipeline.module.hybrid.attribute.ddgi_feedback
+    type: bool
+    value: render_pipeline.false
+'@ | Add-Content "$dir/QualityRR_1.yaml"
+    $single = $giLog.Replace('ready=1 size=1280x720','ready=1 size=1280x720 feedback=0')
+    Test-Sample $single
+    $multi = $single.Replace('feedback=0','feedback=1')
+    Test-Sample $multi 'Missing or unstable DDGI state'
+    $plan.ddgi='Feedback'
+    $plan | ConvertTo-Json -Depth 4 | Set-Content "$dir/plan.json"
+    Test-Sample $multi 'Unexpected Hybrid ddgi_feedback'
+    (Get-Content "$dir/QualityRR_1.yaml" -Raw).Replace('render_pipeline.false','render_pipeline.true') |
+        Set-Content "$dir/QualityRR_1.yaml"
+    Test-Sample $single 'Missing or unstable DDGI state'
+    Test-Sample $multi
     Write-Host 'PASS: statistics and rejected invalid recordings'
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force

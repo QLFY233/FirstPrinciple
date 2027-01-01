@@ -626,8 +626,47 @@ class PresetAssemblyTest {
             Pipeline.switchRenderer(renderer, Presets.RT_NRD_FSR.key);
             assertNull(Pipeline.getHybridModule());
             assertNull(Pipeline.findAttribute(Pipeline.getRayTracingModule(), Pipeline.HYBRID_DDGI_ATTR));
+            assertNull(Pipeline.findAttribute(Pipeline.getRayTracingModule(), Pipeline.HYBRID_DDGI_FEEDBACK_ATTR));
             assertNull(Pipeline.findAttribute(Pipeline.getRayTracingModule(), Pipeline.HYBRID_DEBUG_VIEW_ATTR));
         }
+    }
+
+    @Test
+    void hybridDdgiFeedbackIsOptInAndRemembersItsChoiceWhileDdgiIsOff() {
+        Pipeline.switchRenderer(Pipeline.HYBRID, Presets.RT_NRD_FSR.key);
+        String module = Pipeline.HYBRID_MODULE_NAME;
+        String feedback = Pipeline.HYBRID_DDGI_FEEDBACK_ATTR;
+        AttributeConfig attribute = Pipeline.findAttribute(Pipeline.getHybridModule(), feedback);
+        assertNotNull(attribute);
+        assertEquals("bool", attribute.type);
+        assertEquals("render_pipeline.false", attribute.value);
+        assertTrue(attribute.runtime);
+
+        assertTrue(PipelineSettings.setModuleValue(module, Pipeline.HYBRID_DDGI_ATTR, "render_pipeline.true"));
+        assertTrue(PipelineSettings.setModuleValue(module, Pipeline.HYBRID_DEBUG_VIEW_ATTR, "indirect"));
+        List<Pipeline.PresetStoredModule> singleBounce = PipelineStore.capturePresetModules();
+        Pipeline.PresetStoredModule savedHybrid = singleBounce.stream()
+            .filter(stored -> module.equals(stored.entryName)).findFirst().orElseThrow();
+        assertTrue(savedHybrid.attributes.removeIf(saved -> feedback.equals(saved.name)));
+        Pipeline.assemblePreset(Presets.RT_NRD.key);
+        PipelineStore.applyPresetModuleOverrides(singleBounce);
+        assertEquals("render_pipeline.true", builtHybrid(Pipeline.HYBRID_DDGI_ATTR));
+        assertEquals("render_pipeline.false", builtHybrid(feedback));
+        assertEquals("indirect", builtHybrid(Pipeline.HYBRID_DEBUG_VIEW_ATTR));
+
+        Pipeline.INSTANCE.pendingRuntimeChanges.clear();
+        Pipeline.INSTANCE.structuralChange = false;
+        assertTrue(PipelineSettings.setModuleValue(module, feedback, "render_pipeline.true"));
+        assertFalse(PipelineSettings.setModuleValue(module, feedback, "render_pipeline.true"));
+        assertEquals(Map.of(feedback, "render_pipeline.true"), Pipeline.INSTANCE.pendingRuntimeChanges);
+        assertTrue(PipelineSettings.setModuleValue(module, Pipeline.HYBRID_DDGI_ATTR, "render_pipeline.false"));
+        assertFalse(Pipeline.INSTANCE.structuralChange);
+        Pipeline.switchToPresetMode(Presets.RT_NRD_FSR.key);
+        assertEquals("render_pipeline.false", builtHybrid(Pipeline.HYBRID_DDGI_ATTR));
+        assertEquals("render_pipeline.true", builtHybrid(feedback));
+        assertTrue(PipelineSettings.setModuleValue(module, Pipeline.HYBRID_DDGI_ATTR, "render_pipeline.true"));
+        assertEquals("render_pipeline.true", builtHybrid(feedback));
+        assertEquals("indirect", builtHybrid(Pipeline.HYBRID_DEBUG_VIEW_ATTR));
     }
 
     @Test
@@ -642,6 +681,7 @@ class PresetAssemblyTest {
         saved.attributes = List.of(debug);
         PipelineStore.applyPresetModuleOverrides(List.of(saved));
         assertEquals("render_pipeline.false", builtHybrid(Pipeline.HYBRID_DDGI_ATTR));
+        assertEquals("render_pipeline.false", builtHybrid(Pipeline.HYBRID_DDGI_FEEDBACK_ATTR));
         assertEquals("local_light", builtHybrid(Pipeline.HYBRID_DEBUG_VIEW_ATTR));
 
         debug.value = "probes"; // Not a choice in the saved enum.

@@ -135,8 +135,9 @@ void ddgiLightRay(HybridLocalLight light, vec3 dir, float d, out vec3 shadowDir,
 
 #include "world/hybrid/common/ddgi_local_light.glsl"
 
-vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit, out vec3 localBounce) {
+vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit, out vec3 localBounce, out DdgiReceiver receiver) {
     localBounce = vec3(0);
+    receiver = DdgiReceiver(vec3(0), vec3(0), vec3(0));
     DdgiHit hit;
     vec3 n;
     bool found = ddgiGameSurface(origin, dir, DDGI_TRACE_RANGE, DDGI_TRANSPORT, hit, n);
@@ -150,6 +151,7 @@ vec3 ddgiTrace(vec3 origin, vec3 dir, out float distanceHit, out vec3 localBounc
     if (all(lessThanEqual(hit.albedo, vec3(0.0)))) return vec3(0.0);
 
     vec3 geomN = dot(hit.outwardNormal, dir) > 0.0 ? -hit.outwardNormal : hit.outwardNormal;
+    receiver = DdgiReceiver(origin + dir * hit.distanceHit + geomN * 0.015, n, hit.transmission * hit.albedo);
     vec3 pos = origin + dir * hit.distanceHit + geomN * clamp(hybridUBO.jitterAndBias.z, 0.0001, 0.002);
     localBounce = hit.transmission * hybridSanitizeRadiance(hit.albedo * HYBRID_INV_PI * ddgiLocalIrradiance(pos, n));
     bool moon = sunDir.y < -0.04;

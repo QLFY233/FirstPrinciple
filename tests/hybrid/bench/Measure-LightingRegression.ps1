@@ -112,3 +112,69 @@ if (Test-Path -LiteralPath "$Directory/wall4a.png") {
         floorGreenSecondDifferenceRMS = [math]::Round([math]::Sqrt($energy/$samples),3)
     }
 }
+
+if (Test-Path -LiteralPath "$Directory/behindOn.png") {
+    $on = Open-LightingFrame behindOn
+    $off = Open-LightingFrame behindOff
+    $corner = Open-LightingFrame glowCorner
+    try {
+        $peak = $sum = $count = 0
+        for ($y=0; $y -lt 1080; $y+=4) {
+            for ($x=0; $x -lt 1920; $x+=4) {
+                $a = $on.GetPixel($x,$y)
+                $b = $off.GetPixel($x,$y)
+                $d = [Math]::Max([Math]::Abs([int]$a.R - $b.R),
+                    [Math]::Max([Math]::Abs([int]$a.G - $b.G),[Math]::Abs([int]$a.B - $b.B)))
+                $peak = [Math]::Max($peak,$d)
+                $sum += $d
+                $count++
+            }
+        }
+        # Wall immediately to the right of the glowstone and a second patch farther out.
+        $near = $far = 0
+        for ($y=530; $y -lt 540; $y++) {
+            for ($x=1080; $x -lt 1090; $x++) {
+                $near += $corner.GetPixel($x,$y).G
+                $far += $corner.GetPixel(($x+40),$y).G
+            }
+        }
+        [pscustomobject]@{
+            behindSamples = $count
+            behindMaxChannelMAE = [math]::Round($sum/$count,6)
+            behindPeak = $peak
+            cornerNearGreen = $near/100
+            cornerFarGreen = $far/100
+        }
+    } finally {
+        $on.Dispose()
+        $off.Dispose()
+        $corner.Dispose()
+    }
+}
+
+if (Test-Path -LiteralPath "$Directory/single.png") {
+    # Fixed display levels on the right penumbra, 21 rows just below the wall torch.
+    foreach ($name in 'single','returned','settled') {
+        $b = Open-LightingFrame $name
+        try {
+            $energy = 0.0
+            $lo = $hi = $null
+            for ($x=960; $x -lt 1140; $x++) {
+                $sum = 0
+                for ($y=600; $y -le 620; $y++) {
+                    $v = [int]$b.GetPixel($x,$y).G
+                    $sum += $v
+                    $d = [int]$b.GetPixel(($x-1),$y).G + $b.GetPixel(($x+1),$y).G - 2*$v
+                    $energy += $d*$d
+                }
+                if ($null -eq $lo -and $sum -ge 25*21) { $lo = $x }
+                if ($null -eq $hi -and $sum -ge 60*21) { $hi = $x }
+            }
+            [pscustomobject]@{
+                frame = $name
+                widthGreen25to60 = if ($null -ne $lo -and $null -ne $hi) { $hi-$lo }
+                greenSecondDifferenceRMS = [math]::Round([math]::Sqrt($energy/(180*21)),3)
+            }
+        } finally { $b.Dispose() }
+    }
+}

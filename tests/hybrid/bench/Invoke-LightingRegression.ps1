@@ -75,7 +75,17 @@ if ($TorchRoom) {
         '1036:cmd=/setblock 0 4 11 torch','1037:cmd=/tp @s 0.5 4 10.4 0 49',
         '1100:shot=torchBase','1105:cmd=/setblock 0 4 11 air',
         '1106:cmd=/setblock 6 9 11 glowstone','1107:cmd=/tp @s 4.5 4 9.5 -45 -52',
-        '1170:shot=glowCorner','1180:quit'
+        '1170:shot=glowCorner',
+        # The adjacent room shares the one-block wall at x=7. Compare with and without the emitter.
+        '1175:cmd=/fill 7 7 9 11 11 13 white_concrete hollow',
+        '1180:cmd=/tp @s 9.6 8 11.5 90 3','1240:shot=behindOn',
+        '1245:cmd=/setblock 6 9 11 air','1305:shot=behindOff',
+        # Move across the wall torch, then return to the original pose to check history rejection.
+        '1310:cmd=/setblock 0 5 11 wall_torch[facing=north]',
+        '1312:cmd=/tp @s 0.5 4 10.2 0 12','1370:shot=single',
+        '1375:cmd=/tp @s 0.6 4 10.2 4 12','1378:cmd=/tp @s 0.7 4 10.2 8 12',
+        '1380:shot=shift','1382:cmd=/tp @s 0.5 4 10.2 0 12',
+        '1385:shot=returned','1430:shot=settled','1440:quit'
     )
 }
 $steps = $steps -replace ':shot=', ":shot=${tag}_"

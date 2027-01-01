@@ -13,6 +13,8 @@ $steps = Get-Content -Raw -LiteralPath "$dir/steps.txt"
 $ddgi = $steps.Contains('.ddgi:render_pipeline.true')
 $assist = $steps.Contains('.ddgi_sky_assist:render_pipeline.true')
 $isolated = $steps.Contains('frames=start:d04_green')
+$windowTest = $steps.Contains('frames=start:d03_window_open')
+$windows = @('open','sky','rb','br','red','blue','shut') | ForEach-Object { "d03_window_$_" }
 Add-Type -AssemblyName System.Drawing
 
 function Read-DdgiPixels([string]$Name) {
@@ -136,6 +138,17 @@ $rows = @(
     }
     Measure-DdgiGroup $wallShots albedo $cornell
     Measure-DdgiGroup ($wallShots | Where-Object { $isolated -or $_ -ne 'd04_gray_again' }) depth $cornell
+    if ($windowTest) {
+        $receivers = [ordered]@{
+            frame=0,0,1920,1080
+            rear_wall=700,270,1150,490
+            left_patch=850,614,880,632
+            right_patch=945,614,975,632
+        }
+        foreach ($view in 'final','indirect','sun_vis','albedo','depth','probes') {
+            Measure-DdgiGroup $windows $view $receivers
+        }
+    }
     if ($assist) {
         # Two equal patches on the same white wall. The right patch is under a roof.
         $far = [ordered]@{ exposed=770,460,885,520; roofed=1035,460,1150,520 }
@@ -176,6 +189,53 @@ foreach ($label in 'd03_dark','d03_lamp','d03_extinguished','d03_open','d03_shut
     }
     if ($assist -and $sample["${label}_sky_assist/frame"].Luma -ne 0) {
         throw "Unexpected sky estimate on a covered room surface at $label"
+    }
+}
+
+if ($windowTest) {
+    foreach ($label in $windows) {
+        $start = $log.IndexOf("[dev] bench $label start ")
+        $end = $log.IndexOf("[dev] bench $label stop ")
+        if ($start -lt 0 -or $end -le $start) { throw "Missing capture window for $label" }
+        $body = $log.Substring($start,$end-$start)
+        if ($body -notmatch '\[HybridLocalLight\] active=0\b' -or $body -match '\[HybridLocalLight\] active=[1-9]') {
+            throw "Expected no local lamps for $label"
+        }
+        if ($steps.Contains('attribute.method.reinhard')) {
+            $method = 'render_pipeline.module.tone_mapping.attribute.method'
+            $fixed = $body.IndexOf("[settings] ${method}: $method.bedrock_provisional -> $method.reinhard")
+            $restored = $body.IndexOf("[settings] ${method}: $method.reinhard -> $method.bedrock_provisional")
+            if ($fixed -lt 0 -or $restored -le $fixed) { throw "Missing receiver curve changes for $label" }
+        }
+        foreach ($region in 'left_patch','right_patch','rear_wall') {
+            if ($sample["${label}_albedo/$region"].MaxDelta -gt 1 -or $sample["${label}_depth/$region"].MaxDelta -gt 1) {
+                throw "Changed receiver for $label/$region"
+            }
+            $probe = $sample["${label}_probes/$region"]
+            if ($probe.GreenDominant + $probe.BlueDominant -eq 0) { throw "Missing probe coverage for $label/$region" }
+        }
+        if ($sample["${label}_sun_vis/rear_wall"].Luma -ne 0) { throw "Direct solar visibility on rear wall at $label" }
+    }
+    foreach ($view in 'sun_vis','indirect','final') {
+        if ($sample["d03_window_shut_$view/frame"].Luma -ne 0) { throw "Residual window light in $view" }
+    }
+    if ($sample['d03_window_sky_sun_vis/frame'].Luma -ne 0 -or $sample['d03_window_sky_indirect/rear_wall'].Luma -le 0) {
+        throw 'Failed to isolate skylight under the canopy.'
+    }
+    foreach ($patch in 'left_patch','right_patch') {
+        if ($sample["d03_window_open_sun_vis/$patch"].Luma -le 0) { throw "No direct sun on $patch" }
+        foreach ($pattern in 'rb','br') {
+            $sun = $sample["d03_window_${pattern}_sun_vis/$patch"]
+            $expectRed = ($patch -eq 'left_patch') -eq ($pattern -eq 'rb')
+            if (($expectRed -and $sun.R -le $sun.B) -or (!$expectRed -and $sun.B -le $sun.R)) {
+                throw "Window pattern not reproduced at $pattern/$patch"
+            }
+        }
+    }
+    foreach ($view in 'indirect','final') {
+        $red = $sample["d03_window_red_$view/rear_wall"]
+        $blue = $sample["d03_window_blue_$view/rear_wall"]
+        if ($red.R -le $blue.R -or $blue.B -le $red.B) { throw "No rear wall color response in $view" }
     }
 }
 

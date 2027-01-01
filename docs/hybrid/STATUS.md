@@ -6,13 +6,13 @@
 
 | 字段 | 当前值 |
 |---|---|
-| 当前里程碑 | M0–M4 已通过 · **M5 游戏双室、彩墙反弹和独立天空光辅助通过，彩窗与实机预算待验收** |
+| 当前里程碑 | M0–M4 已通过 · **M5 游戏双室、彩墙反弹、独立天空光辅助与多次反弹彩窗通过，实机 DDGI 预算未通过** |
 | 当前任务 | [M5 采光和间接光](experiments/20261231-M5-ddgi-renderlab.md)，双室、洞口、真实区块已离屏回放。游戏画质基线仍为 [M4](experiments/20261231-M4-lighting-regression.md)，[Hybrid RR 四档对照](experiments/20261231-hybrid-rr-gpu.md)已完成。 |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
-| 最后通过的轻量 RenderLab CI | Run [53069749824](https://github.com/QLFY233/FirstPrinciple/actions/runs/53069749824) · SHA `2e04a8638ccaf322a5d49768bd0e09a7fefb7d67`（14 文件校验，缓存重复性与硬影帧 14 全候选对照通过） |
-| 最后通过的全量 Fabric CI | Run [53069852589](https://github.com/QLFY233/FirstPrinciple/actions/runs/53069852589) · SHA `2e04a8638ccaf322a5d49768bd0e09a7fefb7d67`（打包与验包通过，尚未作为游戏基线） |
+| 最近采用的 RenderLab CI | Run [53070884492](https://github.com/QLFY233/FirstPrinciple/actions/runs/53070884492) · SHA `9336d37c36a651fcc162c7d25eee97256ff64610`（14 文件校验、连续移灯、硬影与软影缓存回归通过） |
+| 最后通过的全量 Fabric CI | Run [53100284251](https://github.com/QLFY233/FirstPrinciple/actions/runs/53100284251) · SHA `d204ccc109833f51f11c481ac27a29e976b8533c`（打包、验包和性能模式六机位采集通过，关 FG 平均 127.98–221.44 FPS，主世界 DDGI 2.008–2.236 ms） |
 | 可回退基线 | `99b024859cd89d732a60068bc3d3777fe82123f2`（M4b 活跃簇裁剪、可见性缓存、RT 软影与降噪通过） / `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
 | 最后更新日期 | `2027-01-01` |
@@ -86,15 +86,17 @@
 
 [固定曝光回归](../../tests/hybrid/ddgi/README.md)在 256 帧双室和 128 帧洞口序列中通过，封窗、隔墙和熄灯检查均为零残光。180 帧真实区块回放仍有树冠缺样。1080p 关 FG 三轮探针更新与查询合计 P50 为 1.115–1.150 ms，最差一轮 P99 为 4.893 ms。运行时有其他 GPU 负载，预算尚未验收。[实验、哈希和已知问题](experiments/20261231-M5-ddgi-renderlab.md)。
 
+[六机位和探针历史](experiments/20270101-M5-route.md)已完成同构建关闭、单跳与多次反弹对照。性能模式下复测 `97a66158` 多次反弹，六段平均 127.87–224.28 FPS。海岸完整窗口 4,200 帧中重置 647 次，几何更新 216 次、灯光通知 431 次。持续移灯时已为最老探针预留四分之一预算。单次遍历实验使真实区块缺样增加，已撤回。
+
 ## 当前阻塞 / 未验证项（BLOCKED）
 
-- M5 仅在隔离实例运行。彩窗换色、动态场景历史复用和关 FG 实机预算待验收，树冠缺样仍存在。
+- M5 仅在隔离实例运行。多次反弹彩窗换色和封窗检查通过，单跳彩窗未测。主世界四个机位多次反弹超过 1.50 ms，动态场景历史复用、树冠缺样和成品预算仍待解决。
 - M3d 已完成[原生与 DLSS SR Quality 十二段对照](experiments/20270101-M3d-native-quality.md)，关闭 DDGI 和 FG。PT 的 RR 已在隔离实例出图，Hybrid RR 已实测，运动拖影待连续帧验证，XeSS 未验证。
 - `voxy_mc_26_4`: Voxy 尚无 MC 26.4.1 发布版本，M7 前复查。
 
 ## 下一步 · M5（采光与间接光 DDGI）
 
-同一构建原生六机位比较关闭、单跳和多次反弹。固定曝光复核彩窗换色与封窗失效，继续按[渲染指南](guides/rendering-and-lod.md)检查树冠缺样和控件切换。
+先区分几何变化和仅灯光变化的通知，验证能否安全保留环境历史，复查熄灯与封窗残光。继续按[渲染指南](guides/rendering-and-lod.md)检查树冠缺样和控件切换。
 
 
 [通用渲染与天气设计决策](experiments/20261230-weather-rendering-principles.md)已将无场景标签的 RenderLab 验收纳入计划。[天气与体积云](guides/weather-and-clouds.md)覆盖原版天气约束、立体积雨云和分阶段优化。云与云影零硬件光追，雾仅近景精细光束可追加限额查询。均待实现，末地天空风格待定，云雾、晴雨和灯海增量尚未实测。

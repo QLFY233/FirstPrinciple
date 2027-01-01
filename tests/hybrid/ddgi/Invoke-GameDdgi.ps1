@@ -7,10 +7,12 @@ param(
     [ValidatePattern('^[0-9]+$')][string]$ExpectedRunId,
     [ValidateSet('Baseline','Ddgi','Feedback','SkyAssist')][string]$Mode = 'Ddgi',
     [switch]$IsolateWalls,
+    [switch]$WindowTest,
     [string]$McRoot = 'E:\FirstPrinciple_MC'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($WindowTest -and $Mode -notin 'Ddgi','Feedback') { throw 'Window tests require unassisted DDGI.' }
 $version = '26.4.1-Fabric_0.20.1'
 $source = Join-Path $McRoot "versions/$version"
 $save = Join-Path $source 'saves/RadianteHybridBench'
@@ -100,10 +102,17 @@ $steps.AddRange([string[]]@(
     '65:pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute.debug_view:off'
 ))
 $hybrid = 'pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute'
+$toneMethod = 'render_pipeline.module.tone_mapping.attribute.method'
+$setCurve = "pipe=mattr:render_pipeline.module.tone_mapping.name:${toneMethod}:$toneMethod"
 $ddgi = $Mode -ne 'Baseline'
 if ($ddgi) { $steps.Add("67:$hybrid.ddgi:render_pipeline.true") }
 if ($Mode -eq 'Feedback') { $steps.Add("69:$hybrid.ddgi_feedback:render_pipeline.true") }
 if ($Mode -eq 'SkyAssist') { $steps.Add("69:$hybrid.ddgi_sky_assist:render_pipeline.true") }
+if ($WindowTest) {
+    $steps.Add("71:$hybrid.transparent_sun_shadows:render_pipeline.true")
+    # Local tone gain depends on the scene even at fixed manual exposure.
+    $steps.Add('73:pipe=mattr:render_pipeline.module.tone_mapping.name:render_pipeline.module.tone_mapping.attribute.local_tone_mapping:0.0')
+}
 $shots = [Collections.Generic.List[string]]::new()
 $t = 75
 function Add-DdgiStep([string]$Action, [int]$WaitTicks = 2) {
@@ -116,12 +125,20 @@ function Add-DdgiCapture([string]$Label, [string[]]$Views = @()) {
     $shots.Add("${Label}_final")
     if ($ddgi) { $Views = @('indirect','probes') + $Views }
     if ($Mode -eq 'SkyAssist') { $Views += 'sky_assist' }
+    # Bedrock rebuilds its curve from the whole frame even with manual exposure.
+    # Only the two receiver controls need a scene-independent transfer function.
+    $window = $Label.StartsWith('d03_window_')
     foreach ($v in $Views) {
+        if ($window -and $v -eq 'albedo') { Add-DdgiStep "$setCurve.reinhard" }
         Add-DdgiStep "$hybrid.debug_view:$v" 10
         Add-DdgiStep "shot=${Label}_$v" 5
         $shots.Add("${Label}_$v")
     }
+    if ($window) { Add-DdgiStep "$setCurve.bedrock_provisional" }
     if ($Views.Count) { Add-DdgiStep "$hybrid.debug_view:off" 10 }
+    # Light counts arrive once per 300 rendered frames. Leave the camera and
+    # lighting fixed after the last shot for the readback on slower GPUs.
+    if ($WindowTest -and $Label.StartsWith('d03')) { $script:t += 60 }
     Add-DdgiStep 'frames=stop' 3
 }
 Add-DdgiStep 'cmd=/function bench:d03' 120
@@ -137,6 +154,29 @@ Add-DdgiStep 'cmd=/function bench:switch/roof_open' 60
 Add-DdgiCapture 'd03_open' @('sun_vis')
 Add-DdgiStep 'cmd=/function bench:switch/roof_shut' 60
 Add-DdgiCapture 'd03_shut'
+if ($WindowTest) {
+    # Keep the existing no-lamp d03 camera, but put the sun overhead so the two
+    # columns of the 2x2 aperture project onto the floor, outside the rear ROI.
+    $windowViews = @('sun_vis','albedo','depth')
+    Add-DdgiStep 'cmd=/time set 6000' 60
+    Add-DdgiStep 'cmd=/function bench:switch/roof_open' 80
+    Add-DdgiCapture 'd03_window_open' $windowViews
+    # Block the solar disk above the aperture while leaving the sides open.
+    Add-DdgiStep 'cmd=/fill 318 15 -4 321 15 -1 black_concrete' 80
+    Add-DdgiCapture 'd03_window_sky' $windowViews
+    Add-DdgiStep 'cmd=/fill 318 15 -4 321 15 -1 air' 20
+    foreach ($pattern in 'rb','br','red','blue') {
+        $left = if ($pattern -in 'rb','red') { 'red' } else { 'blue' }
+        $right = if ($pattern -in 'br','red') { 'red' } else { 'blue' }
+        Add-DdgiStep "cmd=/fill 319 11 -3 319 11 -2 ${left}_stained_glass" 5
+        # br -> red already has a red right column.
+        if ($pattern -ne 'red') { Add-DdgiStep "cmd=/fill 320 11 -3 320 11 -2 ${right}_stained_glass" 5 }
+        $t += 80
+        Add-DdgiCapture "d03_window_$pattern" $windowViews
+    }
+    Add-DdgiStep 'cmd=/function bench:switch/roof_shut' 80
+    Add-DdgiCapture 'd03_window_shut' $windowViews
+}
 Add-DdgiStep 'cmd=/function bench:d03b' 80
 Add-DdgiCapture 'd03b_dark'
 Add-DdgiStep 'cmd=/function bench:switch/light_on' 60
@@ -206,7 +246,9 @@ if (!$log.Contains("[dev] open test world $world") -or !$log.Contains("Saving ch
     (Get-FileHash -LiteralPath "$game/mods/$($build.artifact)").Hash -ne $build.jar_sha256) {
     throw "World, game commands, native resolution or artifact verification failed. Check $out"
 }
-foreach ($entry in @('enable_auto_exposure:render_pipeline.false','manual_exposure:1.0','exposure_bias:0.0')) {
+$toneSettings = @('enable_auto_exposure:render_pipeline.false','manual_exposure:1.0','exposure_bias:0.0')
+if ($WindowTest) { $toneSettings += 'local_tone_mapping:0.0' }
+foreach ($entry in $toneSettings) {
     $key,$value = $entry.Split(':')
     if ($pipeline -notmatch ("tone_mapping\.attribute\.$key\s+type: [^\r\n]+\s+value: '?" + [regex]::Escape($value) + "'?\s")) {
         throw "Fixed exposure mismatch for $key"
@@ -242,6 +284,7 @@ $markers = @(foreach ($line in $log -split '\r?\n') {
 })
 $expectedMarkers = if ($Mode -eq 'SkyAssist') { 26 } else { 22 }
 if ($IsolateWalls) { $expectedMarkers += 8 }
+if ($WindowTest) { $expectedMarkers += 14 }
 if ($markers.Count -ne $expectedMarkers) { throw "Incomplete camera state evidence ($($markers.Count) markers)." }
 foreach ($step in $steps) {
     if ($step -match '^\d+:pipe=(mattr:.+)$' -and !$log.Contains("[dev] pipeline $($Matches[1]) rebuilt ")) {
@@ -266,6 +309,7 @@ foreach ($line in $markers) {
             !(Test-Path -LiteralPath "$out/$($Matches[1]).csv" -PathType Leaf)) { throw "Incomplete frame evidence: $line" }
     }
     $pose = if ($line -match 'bench d03b_') { 330.5,4.5,6,3000 }
+            elseif ($line -match 'bench d03_window_') { 320.5,4.5,6,6000 }
             elseif ($line -match 'bench d03_') { 320.5,4.5,6,3000 }
             elseif ($line -match 'bench assist_') { 720.5,0.5,0,6000 }
             else { 480.5,7.5,3,6000 }

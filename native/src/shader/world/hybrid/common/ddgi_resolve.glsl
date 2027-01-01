@@ -40,10 +40,18 @@ vec2 sampleMoments(uint id, vec2 uv) {
 // visibility to the actual relocated center before admitting a contribution.
 bool visible(vec3 p, vec3 dir, float distanceToProbe) {
     if (distanceToProbe <= 0.002) return true;
-    // Share alpha rejection with the update pass. Keep panes as boundaries
-    // here: only the transport rays should apply their spectral transmission.
-    DdgiHit hit;
-    return !ddgiFindSurface(p, dir, distanceToProbe - 0.001, DDGI_INTERPOLATION, hit);
+    // This segment needs a binary answer. Reject cutout holes in one traversal
+    // and stop at the first blocker. Ordered transmission stays in the update.
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTopLevelAS, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsNoOpaqueEXT,
+                          DDGI_SEGMENT_MASK, p, 0.0001, dir, distanceToProbe - 0.001);
+    uint candidates = 0u;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        // Exhaustion still counts as blocked, never as evidence of visibility.
+        if (++candidates >= 16u || ddgiSegmentBlocker(rq)) rayQueryConfirmIntersectionEXT(rq);
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
 vec4 resolveLevel(uint level, vec3 p, vec3 n, bool history, out vec3 localFlux) {

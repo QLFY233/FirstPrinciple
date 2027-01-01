@@ -25,6 +25,38 @@ const uint DDGI_USE_COLOR = 1u;
 const uint DDGI_USE_TEXTURE = 2u;
 const uint DDGI_CUTOUT = 1u << 8u;
 const uint DDGI_TRANSLUCENT = 1u << 9u;
+const uint DDGI_SEGMENT_MASK = 0xffu;
+
+vec4 ddgiReplayTexel(DdgiReplayVertex a, DdgiReplayVertex b, DdgiReplayVertex c, vec3 w) {
+    uint flags = a.colorTextureMaterialFlags.w;
+    uint texId = a.colorTextureMaterialFlags.y;
+    vec4 rgba = vec4(1.0);
+    if ((flags & DDGI_USE_TEXTURE) != 0u && texId < 64u) {
+        vec2 uv = a.normalYZUv.zw * w.x + b.normalYZUv.zw * w.y + c.normalYZUv.zw * w.z;
+        rgba = textureLod(uTextures[nonuniformEXT(texId)], uv, 0.0);
+    }
+    if ((flags & DDGI_USE_COLOR) != 0u) {
+        rgba *= unpackUnorm4x8(a.colorTextureMaterialFlags.x) * w.x
+              + unpackUnorm4x8(b.colorTextureMaterialFlags.x) * w.y
+              + unpackUnorm4x8(c.colorTextureMaterialFlags.x) * w.z;
+    }
+    return rgba;
+}
+
+bool ddgiSegmentBlocker(rayQueryEXT rq) {
+    uint instance = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+    uint base = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false) * 3u;
+    uvec4 addr = ddgiSections.addresses[instance];
+    DdgiReplayVertices vb = DdgiReplayVertices(addr.xy);
+    DdgiReplayIndices ib = DdgiReplayIndices(addr.zw);
+    DdgiReplayVertex a = vb.vertices[ib.indices[base]];
+    if ((a.colorTextureMaterialFlags.w & DDGI_CUTOUT) == 0u) return true;
+    DdgiReplayVertex b = vb.vertices[ib.indices[base + 1u]];
+    DdgiReplayVertex c = vb.vertices[ib.indices[base + 2u]];
+    vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+    return ddgiReplayTexel(a, b, c, vec3(1.0 - bc.x - bc.y, bc)).a >= 0.5;
+}
+
 // Resolve a *committed* nearest triangle at a time. Ray query candidates are unordered:
 // multiplying every transparent candidate would also tint hits in front of a pane.
 bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiHit hit) {
@@ -53,20 +85,10 @@ bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiHit h
         DdgiReplayVertex c = vb.vertices[ib.indices[base + 2u]];
         vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, true);
         vec3 w = vec3(1.0 - bc.x - bc.y, bc);
-        uint texId = a.colorTextureMaterialFlags.y;
-        vec4 rgba = vec4(1.0);
-        if ((flags & DDGI_USE_TEXTURE) != 0u && texId < 64u) {
-            vec2 uv = a.normalYZUv.zw * w.x + b.normalYZUv.zw * w.y + c.normalYZUv.zw * w.z;
-            rgba = textureLod(uTextures[nonuniformEXT(texId)], uv, 0.0);
-        }
-        if ((flags & DDGI_USE_COLOR) != 0u) {
-            rgba *= unpackUnorm4x8(a.colorTextureMaterialFlags.x) * w.x
-                  + unpackUnorm4x8(b.colorTextureMaterialFlags.x) * w.y
-                  + unpackUnorm4x8(c.colorTextureMaterialFlags.x) * w.z;
-        }
+        vec4 rgba = ddgiReplayTexel(a, b, c, w);
 
         if ((flags & DDGI_CUTOUT) != 0u && rgba.a < 0.5) continue;
-        if (mode != DDGI_INTERPOLATION && (flags & DDGI_TRANSLUCENT) != 0u && rgba.a < 0.9) {
+        if ((flags & DDGI_TRANSLUCENT) != 0u && rgba.a < 0.9) {
             // v1 stores linear vertex tint and sRGB textures (decoded by the sampler).
             // Each side of a closed pane applies half its optical depth.
             if (rgba.a >= 0.05) hit.transmission *= sqrt(clamp(rgba.rgb, 0.0, 1.0));

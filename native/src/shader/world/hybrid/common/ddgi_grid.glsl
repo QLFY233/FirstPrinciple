@@ -5,7 +5,6 @@
 
 const float DDGI_TRACE_RANGE = 64.0;
 const uint DDGI_TRANSPORT = 0u;
-const uint DDGI_INTERPOLATION = 1u;
 const uint DDGI_OCCUPANCY = 2u;
 
 struct DdgiHit {

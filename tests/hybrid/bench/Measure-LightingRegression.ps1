@@ -66,16 +66,15 @@ try {
     threeLightRedMaxStep = $jump
 }
 
-if (Test-Path -LiteralPath "$Directory/wall4a.png") {
-    # Bare wall below the upper torch, clear of the sticks and flame particles.
-    $previous = Open-LightingFrame wall4a
+function Measure-FrameChanges($Names, $X0, $Y0, $X1, $Y1) {
+    $previous = Open-LightingFrame $Names[0]
     $peak = $sum = $count = $changed = 0
     try {
-        foreach ($suffix in 'b','c','d','e') {
-            $current = Open-LightingFrame "wall4$suffix"
+        foreach ($frameName in $Names[1..($Names.Count-1)]) {
+            $current = Open-LightingFrame $frameName
             try {
-                for ($y=365; $y -lt 630; $y++) {
-                    for ($x=780; $x -lt 1140; $x++) {
+                for ($y=$Y0; $y -lt $Y1; $y++) {
+                    for ($x=$X0; $x -lt $X1; $x++) {
                         $d = [Math]::Abs([int]$previous.GetPixel($x,$y).G - $current.GetPixel($x,$y).G)
                         $peak = [Math]::Max($peak,$d)
                         $sum += $d
@@ -90,6 +89,22 @@ if (Test-Path -LiteralPath "$Directory/wall4a.png") {
         }
     } finally { $previous.Dispose() }
 
+    [pscustomobject]@{
+        sequence = $Names[0]
+        samples = $count
+        changed = $changed
+        greenMAE = [math]::Round($sum/$count,6)
+        greenPeak = $peak
+    }
+}
+
+if (Test-Path -LiteralPath "$Directory/wall4a.png") {
+    # Bare wall below the upper torch, clear of the sticks and flame particles.
+    Measure-FrameChanges @('wall4a','wall4b','wall4c','wall4d','wall4e') 780 365 1140 630
+    if (Test-Path -LiteralPath "$Directory/baseA.png") {
+        Measure-FrameChanges @('baseA','baseB','baseC','baseD','torchBase') 850 580 1070 704
+        Measure-FrameChanges @('wallA','wallB','wallC','wallD','single') 810 580 1110 790
+    }
     # Second differences on the floor on both sides of the shaft, excluding its silhouette.
     $floor = Open-LightingFrame torchBase
     $energy = 0.0
@@ -105,10 +120,6 @@ if (Test-Path -LiteralPath "$Directory/wall4a.png") {
         }
     } finally { $floor.Dispose() }
     [pscustomobject]@{
-        wallSamples = $count
-        wallChanged = $changed
-        wallGreenMAE = [math]::Round($sum/$count,6)
-        wallGreenPeak = $peak
         floorGreenSecondDifferenceRMS = [math]::Round([math]::Sqrt($energy/$samples),3)
     }
 }

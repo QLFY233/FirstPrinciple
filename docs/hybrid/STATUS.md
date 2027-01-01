@@ -12,12 +12,12 @@
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
 | 最近采用的 RenderLab CI | Run [53070884492](https://github.com/QLFY233/FirstPrinciple/actions/runs/53070884492) · SHA `9336d37c36a651fcc162c7d25eee97256ff64610`（14 文件校验、连续移灯、硬影与软影缓存回归通过） |
-| 最后通过的全量 Fabric CI | Run [53100284251](https://github.com/QLFY233/FirstPrinciple/actions/runs/53100284251) · SHA `d204ccc109833f51f11c481ac27a29e976b8533c`（打包、验包和性能模式六机位采集通过，关 FG 平均 127.98–221.44 FPS，主世界 DDGI 2.008–2.236 ms） |
+| 最后采用的全量 Fabric CI | Run [53163556181](https://github.com/QLFY233/FirstPrinciple/actions/runs/53163556181) · SHA `ba42f6448ccb54eaa79fe4144bcce0d3968c1e6c`（[局部阴影回归](experiments/20270102-local-shadow-regression.md)，四灯帧间峰值 1、近景半影 36 px，隔墙采样无漏光。53164888075 已撤回） |
 | 可回退基线 | `99b024859cd89d732a60068bc3d3777fe82123f2`（M4b 活跃簇裁剪、可见性缓存、RT 软影与降噪通过） / `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
-| 最后更新日期 | `2027-01-01` |
+| 最后更新日期 | `2027-01-02` |
 
-日常客户端 `E:\FirstPrinciple_MC` 已同步 Fabric `53100284251`（`d204ccc1`）。[更新脚本](../../tests/hybrid/Update-Client.ps1) 核对 JAR 和 DLL 后再次执行确认跳过重复安装。旧版 `2bbcea46` 留在该实例的 `artifacts/client-53100284251-20270101-232441-969/`。本次未启动日常实例，游戏实测见[隔离副本记录](experiments/20270101-M5-route.md)。
+日常客户端 `E:\FirstPrinciple_MC` 已同步 Fabric `53163556181`。`53100284251` 已备份至 `artifacts/client-53163556181-20270102-003141-262/`，JAR 和 DLL 哈希通过，重复执行已跳过。下一项检查地面火把残余颗粒与五灯以上缓存共享，M5 预算仍待验收。
 
 ## 进度清单
 

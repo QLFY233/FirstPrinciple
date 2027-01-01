@@ -73,6 +73,7 @@ if ($TorchRoom) {
         '820:fps=begin_wall4','820:frames=start:wall4','1020:frames=stop','1020:fps=end_wall4',
         '1034:cmd=/clear @s','1035:cmd=/fill -1 5 11 1 6 11 air',
         '1036:cmd=/setblock 0 4 11 torch','1037:cmd=/tp @s 0.5 4 10.4 0 49',
+        '1081:shot=baseA','1084:shot=baseB','1088:shot=baseC','1093:shot=baseD',
         '1100:shot=torchBase','1105:cmd=/setblock 0 4 11 air',
         '1106:cmd=/setblock 6 9 11 glowstone','1107:cmd=/tp @s 4.5 4 9.5 -45 -52',
         '1170:shot=glowCorner',
@@ -82,7 +83,8 @@ if ($TorchRoom) {
         '1245:cmd=/setblock 6 9 11 air','1305:shot=behindOff',
         # Move across the wall torch, then return to the original pose to check history rejection.
         '1310:cmd=/setblock 0 5 11 wall_torch[facing=north]',
-        '1312:cmd=/tp @s 0.5 4 10.2 0 12','1370:shot=single',
+        '1312:cmd=/tp @s 0.5 4 10.2 0 12','1351:shot=wallA','1354:shot=wallB',
+        '1358:shot=wallC','1363:shot=wallD','1370:shot=single',
         '1375:cmd=/tp @s 0.6 4 10.2 4 12','1378:cmd=/tp @s 0.7 4 10.2 8 12',
         '1380:shot=shift','1382:cmd=/tp @s 0.5 4 10.2 0 12',
         '1385:shot=returned','1430:shot=settled','1440:quit'

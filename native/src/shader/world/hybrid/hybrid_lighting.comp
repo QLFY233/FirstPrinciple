@@ -553,6 +553,24 @@ void main() {
                         if (softShadows) {
                             float diskRadius = min(clamp(light.colorRadius.w * 0.55, 0.015, 0.25), centerDist * 0.25);
                             vec2 uLocal = hybridStableShadowSample(uvec2(px), lightSeed);
+                            if (hybridLightKind(light) == HYBRID_LIGHT_KIND_BLOCK_POINT &&
+                                hybridLightFalloffMode(light) == HYBRID_LIGHT_FALLOFF_FLAME &&
+                                light.colorRadius.w <= 0.12) {
+                                // Small flame core, one texel across. Keep the larger geometry clearance below.
+                                diskRadius = min(diskRadius, 1.0 / 32.0);
+                                if (runDenoise) {
+                                    // The step-1 and step-2 binomial filters give equal total weight to each
+                                    // residue mod 4 on a flat receiver. Repeat one disk per light so adjacent
+                                    // footprints agree, with four quadrants and four radii in each 2x2 quad.
+                                    uvec2 p = uvec2(px);
+                                    uint quadrant = (p.x & 1u) | ((p.y & 1u) << 1u);
+                                    uint quad = ((p.x >> 1u) & 1u) | (p.y & 2u);
+                                    uint ring = (quadrant + quad) & 3u;
+                                    float rotation = float(hybridHashU32(lightSeed) & 65535u) / 65536.0;
+                                    uLocal = vec2((float(ring) + 0.5) * 0.25,
+                                                  rotation + float(quadrant) * 0.25 + float(ring) * 0.0625);
+                                }
+                            }
                             vec3 jitteredTarget =
                                 light.posRange.xyz + hybridSampleDiskOffset(centerDir, diskRadius, uLocal);
                             vec3 toJittered = jitteredTarget - shadowOrigin;

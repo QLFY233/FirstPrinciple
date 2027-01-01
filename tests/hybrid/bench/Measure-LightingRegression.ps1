@@ -65,3 +65,50 @@ try {
     shadowGreenPeak = $peak
     threeLightRedMaxStep = $jump
 }
+
+if (Test-Path -LiteralPath "$Directory/wall4a.png") {
+    # Bare wall below the upper torch, clear of the sticks and flame particles.
+    $previous = Open-LightingFrame wall4a
+    $peak = $sum = $count = $changed = 0
+    try {
+        foreach ($suffix in 'b','c','d','e') {
+            $current = Open-LightingFrame "wall4$suffix"
+            try {
+                for ($y=365; $y -lt 630; $y++) {
+                    for ($x=780; $x -lt 1140; $x++) {
+                        $d = [Math]::Abs([int]$previous.GetPixel($x,$y).G - $current.GetPixel($x,$y).G)
+                        $peak = [Math]::Max($peak,$d)
+                        $sum += $d
+                        if ($d -gt 0) { $changed++ }
+                        $count++
+                    }
+                }
+            } finally {
+                $previous.Dispose()
+                $previous = $current
+            }
+        }
+    } finally { $previous.Dispose() }
+
+    # Second differences on the floor on both sides of the shaft, excluding its silhouette.
+    $floor = Open-LightingFrame torchBase
+    $energy = 0.0
+    $samples = 0
+    try {
+        for ($y=580; $y -lt 704; $y++) {
+            for ($x=850; $x -lt 1070; $x++) {
+                if ($x -ge 924 -and $x -lt 996) { continue }
+                $d = [int]$floor.GetPixel(($x-1),$y).G + $floor.GetPixel(($x+1),$y).G - 2*$floor.GetPixel($x,$y).G
+                $energy += $d*$d
+                $samples++
+            }
+        }
+    } finally { $floor.Dispose() }
+    [pscustomobject]@{
+        wallSamples = $count
+        wallChanged = $changed
+        wallGreenMAE = [math]::Round($sum/$count,6)
+        wallGreenPeak = $peak
+        floorGreenSecondDifferenceRMS = [math]::Round([math]::Sqrt($energy/$samples),3)
+    }
+}

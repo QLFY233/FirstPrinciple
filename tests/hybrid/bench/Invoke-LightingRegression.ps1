@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$McRoot,
-    [Parameter(Mandatory)][string]$BuildInfo
+    [Parameter(Mandatory)][string]$BuildInfo,
+    [switch]$TorchRoom
 )
 $ErrorActionPreference = 'Stop'
 $version = '26.4.1-Fabric_0.20.1'
@@ -58,6 +59,24 @@ $steps = @(
     '598:cmd=/tp @s 2.9 4 10.65 24 18','600:cmd=/setblock 2 5 11 wall_torch[facing=north]',
     '602:hud=true','647:shot=close','655:quit'
 )
+if ($TorchRoom) {
+    # Keep the standard sequence intact, then isolate three wall torches and a held fourth light.
+    $steps = $steps[0..($steps.Length - 2)] + @(
+        '650:hud=false','651:cmd=/kill @e[type=slime]',
+        '652:cmd=/fill -7 3 -3 7 10 12 white_concrete hollow',
+        '653:cmd=/tp @s 0.5 4 9.3 0 3',
+        '655:cmd=/setblock -1 5 11 wall_torch[facing=north]',
+        '656:cmd=/setblock 1 5 11 wall_torch[facing=north]',
+        '657:cmd=/setblock 0 6 11 wall_torch[facing=north]',
+        '710:shot=wall3','715:cmd=/item replace entity @s hotbar.0 with torch','716:slot=0',
+        '780:shot=wall4a','783:shot=wall4b','787:shot=wall4c','792:shot=wall4d','798:shot=wall4e',
+        '804:cmd=/clear @s','805:cmd=/fill -1 5 11 1 6 11 air',
+        '806:cmd=/setblock 0 4 11 torch','807:cmd=/tp @s 0.5 4 10.4 0 49',
+        '870:shot=torchBase','875:cmd=/setblock 0 4 11 air',
+        '876:cmd=/setblock 6 9 11 glowstone','877:cmd=/tp @s 4.5 4 9.5 -45 -52',
+        '940:shot=glowCorner','950:quit'
+    )
+}
 $steps = $steps -replace ':shot=', ":shot=${tag}_"
 $backup = @{}
 foreach ($f in 'options.txt','radiante/options.properties','radiante/pipeline.yaml') {

@@ -22,7 +22,7 @@ inline constexpr float kHybridClusterZFar = 96.0f;
 inline constexpr uint32_t kHybridClusterFlagActiveMaskEnabled = 1u << 0u;
 inline constexpr uint32_t kHybridClusterFlagDepthPartitioned = 1u << 1u;
 
-// World-space local-light visibility cache constants (65536 x 16B = 1 MiB L2-resident table).
+// One completed table plus one equally sized atomic staging table.
 inline constexpr uint32_t kHybridVisCacheSlots = 65536u;
 inline constexpr uint32_t kHybridVisCacheMask = kHybridVisCacheSlots - 1u;
 inline constexpr uint32_t kHybridVisCacheDefaultMaxAge = 16u;
@@ -120,6 +120,8 @@ struct alignas(16) HybridVisCacheEntry {
     uint32_t versionEpoch = 0u;  // (sceneVersion & 0xFFFFu) | ((lightEpochLo & 0xFFFFu) << 16u)
 };
 static_assert(sizeof(HybridVisCacheEntry) == 16);
+inline constexpr uint32_t kHybridVisCacheBytes = 2u * kHybridVisCacheSlots * sizeof(HybridVisCacheEntry);
+inline constexpr uint32_t kHybridVisCacheCommitGroups = (kHybridVisCacheSlots + 63u) / 64u;
 
 // 192-byte std140 uniform buffer consumed by hybrid_cluster_mark.comp, hybrid_light_cluster.comp,
 // and hybrid_lighting.comp / m1c_sun_shadow.comp.

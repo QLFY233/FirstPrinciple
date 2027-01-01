@@ -230,6 +230,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::shared_ptr<gpu::ComputePipeline> ddgiUpdatePipeline_;
     std::shared_ptr<gpu::ComputePipeline> ddgiResolvePipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
+    std::shared_ptr<gpu::ComputePipeline> visCacheCommitPipeline_;
     std::shared_ptr<gpu::ComputePipeline> shadowTemporalPipeline_;
     std::shared_ptr<gpu::ComputePipeline> shadowAtrousPipeline_;
     std::shared_ptr<gpu::ComputePipeline> transparentCompositePipeline_;

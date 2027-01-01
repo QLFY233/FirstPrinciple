@@ -1003,6 +1003,7 @@ void HybridModule::preClose() {
     ddgiUpload_.reset();
     ddgiGrid_.reset();
     lightingPipeline_ = nullptr;
+    visCacheCommitPipeline_ = nullptr;
     shadowTemporalPipeline_ = nullptr;
     shadowAtrousPipeline_ = nullptr;
     transparentCompositePipeline_ = nullptr;
@@ -1138,11 +1139,10 @@ void HybridModule::createFrameResources(Framework &framework) {
     const uint32_t initTileCount = std::max(initGridX * initGridY, 1u);
     const uint32_t initClusterCount = std::max(initTileCount * hybrid_core::kHybridClusterGridZ, 1u);
 
-    // Persistent 1 MiB world-space local-light visibility cache (zero-filled on first frame via vkCmdFillBuffer).
+    // Completed visibility entries and a separate table for the current frame's atomic reductions.
     visCacheBuffer_ = gpu::DeviceLocalBuffer::create(
-        vma, device, false,
-        static_cast<size_t>(hybrid_core::kHybridVisCacheSlots) * sizeof(hybrid_core::HybridVisCacheEntry),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        vma, device, false, hybrid_core::kHybridVisCacheBytes,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     resetVisCachePending_ = true;
 
     constexpr VkImageUsageFlags kStorageSampledUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -1440,6 +1440,8 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_ddgi_resolve_comp.spv").string());
     auto compShader =
         gpu::Shader::create(device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_lighting_comp.spv").string());
+    auto visCacheCommitShader = gpu::Shader::create(
+        device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_vis_cache_commit_comp.spv").string());
     auto shadowTemporalShader = gpu::Shader::create(
         device, (Renderer::folderPath / "shaders/world/hybrid/hybrid_shadow_temporal_comp.spv").string());
     auto shadowAtrousShader = gpu::Shader::create(
@@ -1640,6 +1642,11 @@ void HybridModule::createPipelines(const std::shared_ptr<gpu::Device> &device) {
                             .definePipelineLayout(frames_.front().lightingTable)
                             .build(device);
 
+    visCacheCommitPipeline_ = gpu::ComputePipelineBuilder{}
+                                  .defineShader(visCacheCommitShader)
+                                  .definePipelineLayout(frames_.front().lightingTable)
+                                  .build(device);
+
     shadowTemporalPipeline_ = gpu::ComputePipelineBuilder{}
                                   .defineShader(shadowTemporalShader)
                                   .definePipelineLayout(frames_.front().shadowTemporalTable)
@@ -1753,7 +1760,8 @@ void HybridModule::render(HybridModuleContext &context) {
         windyDoubleSidedGBufferPipeline_ == nullptr || entityGBufferPipeline_ == nullptr ||
         handGBufferPipeline_ == nullptr || transparentPipeline_ == nullptr || transparentEntityPipeline_ == nullptr ||
         clusterMarkPipeline_ == nullptr ||
-        lightClusterPipeline_ == nullptr || lightingPipeline_ == nullptr || shadowTemporalPipeline_ == nullptr ||
+        lightClusterPipeline_ == nullptr || lightingPipeline_ == nullptr || visCacheCommitPipeline_ == nullptr ||
+        shadowTemporalPipeline_ == nullptr ||
         shadowAtrousPipeline_ == nullptr || transparentCompositePipeline_ == nullptr) {
         return;
     }
@@ -2758,7 +2766,7 @@ void HybridModule::render(HybridModuleContext &context) {
         frame.localStatsBuffer->uploadToBuffer(&initStats, sizeof(initStats), 0);
         frame.localStatsPendingReadback = true;
 
-        // Zero-initialize the persistent 1 MiB world-space visibility cache once after build().
+        // Initialize both halves once after build().
         if (resetVisCachePending_ && visCacheBuffer_ != nullptr) {
             vkCmdFillBuffer(vkCmd, visCacheBuffer_->vkBuffer(), 0, VK_WHOLE_SIZE, 0u);
             cmd->memoryBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -2877,6 +2885,14 @@ void HybridModule::render(HybridModuleContext &context) {
     cmd->bindDescriptorTable(frame.lightingTable, VK_PIPELINE_BIND_POINT_COMPUTE)
         ->bindComputePipeline(lightingPipeline_);
     vkCmdDispatch(vkCmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
+    if (hasTlas && !activeLocalLightsCpu_.empty()) {
+        cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        cmd->bindComputePipeline(visCacheCommitPipeline_);
+        vkCmdDispatch(vkCmd, hybrid_core::kHybridVisCacheCommitGroups, 1u, 1u);
+        cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    }
     cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
                        VK_ACCESS_2_HOST_READ_BIT);
     GpuProfiler::mark(vkCmd, "hybrid:lighting");

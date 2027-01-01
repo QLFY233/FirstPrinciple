@@ -58,24 +58,7 @@ layout(std430, set = 0, binding = 22) readonly buffer HybridClusterGridBuffer {
     HybridCluster clusters[];
 } uClusters;
 layout(std140, set = 0, binding = 23) uniform HybridClusterUBOBlock {
-    mat4 invUnjitteredProj;
-    mat4 rasterView;
-    uint gridX;
-    uint gridY;
-    uint gridZ;
-    uint activeLightCount;
-    float zNear;
-    float zFar;
-    float logDepthScale;
-    float logDepthBias;
-    uint screenWidth;
-    uint screenHeight;
-    uint maxLocalRaysPerPx;
-    uint sceneVersion;
-    uint flags;
-    uint frameIndex;
-    uint visCacheMask;
-    uint visCacheMaxAge;
+#include "world/hybrid/common/cluster_ubo_fields.glsl"
 } uClusterUBO;
 layout(std430, buffer_reference, buffer_reference_align = 4) readonly buffer UintBuffer {
     uint w[];

@@ -22,6 +22,7 @@ set(HYBRID_SHADER_SOURCES
     "${HYBRID_SHADER_SRC_DIR}/m1c_gbuffer.vert"
     "${HYBRID_SHADER_SRC_DIR}/m1c_gbuffer.frag"
     "${HYBRID_SHADER_SRC_DIR}/m1c_sun_shadow.comp"
+    "${HYBRID_SHADER_SRC_DIR}/replay_vis_cache_commit.comp"
     "${HYBRID_SHADER_SRC_DIR}/replay_ddgi_update.comp"
     "${HYBRID_SHADER_SRC_DIR}/replay_ddgi_resolve.comp"
     "${HYBRID_SHADER_SRC_DIR}/hybrid_cluster_mark.comp"

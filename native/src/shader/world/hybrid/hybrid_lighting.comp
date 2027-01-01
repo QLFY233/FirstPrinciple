@@ -94,12 +94,7 @@ vec2 safeMotion(vec2 m) {
     return clamp(m, vec2(-16384.0), vec2(16384.0));
 }
 
-void writeVisCacheEntry(uint slot, uint tag, uint verEpoch, uint clusterFrameIdx, vec3 localVis) {
-    uVisCache.entries[slot].keyTag = tag;
-    uVisCache.entries[slot].versionEpoch = verEpoch;
-    uVisCache.entries[slot].lastFrame = clusterFrameIdx;
-    uVisCache.entries[slot].packedVisConf = hybridPackVisCacheValue(localVis, tag, verEpoch);
-}
+#include "world/hybrid/common/vis_cache_stage.glsl"
 
 void main() {
     uint localIdx = gl_LocalInvocationIndex;
@@ -484,7 +479,7 @@ void main() {
                             uvec2 h = hybridVisCacheHash(light.stableIdLo, light.stableIdHi, worldHalfCell, normalAxis);
                             uint slot = h.x & uClusterUBO.visCacheMask;
                             uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(light));
-                            writeVisCacheEntry(slot, h.y, verEpoch, clusterFrameIdx, vec3(1.0));
+                            stageVisCacheEntry(slot, h.y, verEpoch, uClusterUBO.visCacheMask, vec3(1.0));
                             pxVisCacheWrites++;
                         }
                         continue;
@@ -624,7 +619,7 @@ void main() {
                         uvec2 h = hybridVisCacheHash(light.stableIdLo, light.stableIdHi, worldHalfCell, normalAxis);
                         uint slot = h.x & uClusterUBO.visCacheMask;
                         uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(light));
-                        writeVisCacheEntry(slot, h.y, verEpoch, clusterFrameIdx, localVis);
+                        stageVisCacheEntry(slot, h.y, verEpoch, uClusterUBO.visCacheMask, localVis);
                         pxVisCacheWrites++;
                     }
                 }

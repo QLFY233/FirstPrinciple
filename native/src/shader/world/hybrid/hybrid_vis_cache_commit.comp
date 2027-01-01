@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define CLUSTER_BINDING 23
+#define CACHE_BINDING 25
+#include "world/hybrid/common/vis_cache_commit.glsl"

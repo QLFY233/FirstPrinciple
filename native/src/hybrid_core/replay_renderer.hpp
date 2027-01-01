@@ -89,6 +89,7 @@ struct ReplayResult {
     std::string gbufferVertSha256;
     std::string gbufferFragSha256;
     std::string sunShadowCompSha256;
+    std::string visCacheCommitSha256;
     std::string clusterMarkCompSha256;
     std::string lightClusterCompSha256;
     bool ddgi = false;

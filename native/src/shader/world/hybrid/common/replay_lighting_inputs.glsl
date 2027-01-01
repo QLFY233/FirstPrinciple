@@ -18,22 +18,5 @@ layout(std430, set = 0, binding = 12) readonly buffer HybridClusterGrid {
 };
 
 layout(std140, set = 0, binding = 13) uniform HybridClusterUBOBlock {
-    mat4 invUnjitteredProj;
-    mat4 rasterView;
-    uint gridX;
-    uint gridY;
-    uint gridZ;
-    uint activeLightCount;
-    float zNear;
-    float zFar;
-    float logDepthScale;
-    float logDepthBias;
-    uint screenWidth;
-    uint screenHeight;
-    uint maxLocalRaysPerPx;
-    uint sceneVersion;
-    uint flags;
-    uint frameIndex;
-    uint visCacheMask;
-    uint visCacheMaxAge;
+#include "world/hybrid/common/cluster_ubo_fields.glsl"
 } uCluster;

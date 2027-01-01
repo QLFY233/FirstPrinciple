@@ -1,0 +1,19 @@
+// std140 fields shared by lighting and visibility publication.
+    mat4 invUnjitteredProj;
+    mat4 rasterView;
+    uint gridX;
+    uint gridY;
+    uint gridZ;
+    uint activeLightCount;
+    float zNear;
+    float zFar;
+    float logDepthScale;
+    float logDepthBias;
+    uint screenWidth;
+    uint screenHeight;
+    uint maxLocalRaysPerPx;
+    uint sceneVersion;
+    uint flags;
+    uint frameIndex;
+    uint visCacheMask;
+    uint visCacheMaxAge;

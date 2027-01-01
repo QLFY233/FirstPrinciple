@@ -35,6 +35,7 @@ layout(std430, set = 0, binding = 14) buffer HybridLocalLightStatsBlock {
 layout(std430, set = 0, binding = 15) buffer HybridVisCacheBuffer {
     HybridVisCacheEntry entries[];
 } uVisCache;
+#include "world/hybrid/common/vis_cache_stage.glsl"
 
 const uint HYBRID_DEBUG_OFF = 0u;
 const uint HYBRID_DEBUG_ALBEDO = 1u;
@@ -375,12 +376,7 @@ void main() {
                         localDirect += cContrib[c] * localVis;
 
                         if (cacheEnabled) {
-                            uint slot = cSlot[c];
-                            uVisCache.entries[slot].versionEpoch = cVerEpoch[c];
-                            uVisCache.entries[slot].lastFrame = uCluster.frameIndex;
-                            uVisCache.entries[slot].packedVisConf =
-                                hybridPackVisCacheValue(vec3(localVis), cTag[c], cVerEpoch[c]);
-                            uVisCache.entries[slot].keyTag = cTag[c];
+                            stageVisCacheEntry(cSlot[c], cTag[c], cVerEpoch[c], uCluster.visCacheMask, vec3(localVis));
                             atomicAdd(sVisCacheWrites, 1u);
                         }
                     } else if (cacheEnabled && cHit[c]) {

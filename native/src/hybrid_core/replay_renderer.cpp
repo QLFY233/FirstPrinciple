@@ -478,6 +478,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     // Step 3: Load M1c + M4a + M4b SPIR-V shaders.
     const fs::path shaderDir(config.shaderDir);
     std::vector<uint32_t> gbufVertSpv, gbufFragSpv, shadowCompSpv, clusterMarkCompSpv, clusterCompSpv;
+    std::vector<uint32_t> cacheCommitSpv;
     std::vector<uint32_t> updateSpv, resolveSpv;
     std::string spvErr;
     if ((config.ddgi &&
@@ -486,6 +487,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         !loadSpirvFile(shaderDir / "m1c_gbuffer_vert.spv", gbufVertSpv, result.gbufferVertSha256, spvErr) ||
         !loadSpirvFile(shaderDir / "m1c_gbuffer_frag.spv", gbufFragSpv, result.gbufferFragSha256, spvErr) ||
         !loadSpirvFile(shaderDir / "m1c_sun_shadow_comp.spv", shadowCompSpv, result.sunShadowCompSha256, spvErr) ||
+        !loadSpirvFile(shaderDir / "replay_vis_cache_commit_comp.spv", cacheCommitSpv, result.visCacheCommitSha256, spvErr) ||
         !loadSpirvFile(shaderDir / "hybrid_cluster_mark_comp.spv", clusterMarkCompSpv, result.clusterMarkCompSha256, spvErr) ||
         !loadSpirvFile(shaderDir / "hybrid_light_cluster_comp.spv", clusterCompSpv, result.lightClusterCompSha256, spvErr)) {
         result.status = "ERROR";
@@ -561,6 +563,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     VkShaderModule gbufVertMod = VK_NULL_HANDLE;
     VkShaderModule gbufFragMod = VK_NULL_HANDLE;
     VkShaderModule shadowCompMod = VK_NULL_HANDLE;
+    VkShaderModule cacheCommitMod = VK_NULL_HANDLE;
     VkShaderModule clusterMarkCompMod = VK_NULL_HANDLE;
     VkShaderModule clusterCompMod = VK_NULL_HANDLE;
     VkDescriptorSetLayout gbufDescLayout = VK_NULL_HANDLE;
@@ -580,6 +583,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     VkPipeline clusterPipeline = VK_NULL_HANDLE;
     VkPipelineLayout compPipeLayout = VK_NULL_HANDLE;
     VkPipeline compPipeline = VK_NULL_HANDLE;
+    VkPipeline cacheCommitPipeline = VK_NULL_HANDLE;
     VkShaderModule updateModule = VK_NULL_HANDLE, resolveModule = VK_NULL_HANDLE;
     VkPipeline updatePipeline = VK_NULL_HANDLE, resolvePipeline = VK_NULL_HANDLE;
     VkCommandPool commandPool = VK_NULL_HANDLE;
@@ -618,6 +622,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         if (updateModule) vkDestroyShaderModule(device, updateModule, nullptr);
         if (resolveModule) vkDestroyShaderModule(device, resolveModule, nullptr);
         if (compPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, compPipeline, nullptr);
+        if (cacheCommitPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, cacheCommitPipeline, nullptr);
         if (compPipeLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, compPipeLayout, nullptr);
         if (clusterPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, clusterPipeline, nullptr);
         if (clusterPipeLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, clusterPipeLayout, nullptr);
@@ -633,6 +638,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         if (clusterCompMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, clusterCompMod, nullptr);
         if (clusterMarkCompMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, clusterMarkCompMod, nullptr);
         if (shadowCompMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, shadowCompMod, nullptr);
+        if (cacheCommitMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, cacheCommitMod, nullptr);
         if (gbufFragMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, gbufFragMod, nullptr);
         if (gbufVertMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, gbufVertMod, nullptr);
         if (gbufferFramebuffer != VK_NULL_HANDLE) vkDestroyFramebuffer(device, gbufferFramebuffer, nullptr);
@@ -988,8 +994,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     const VkDeviceSize clusterGridBufBytes = static_cast<VkDeviceSize>(clusterTotalCount) * sizeof(HybridCluster);
     const VkDeviceSize tileMaskBufBytes =
         static_cast<VkDeviceSize>(std::max<uint32_t>(clusterGridX * clusterGridY, 1u)) * sizeof(uint32_t);
-    const VkDeviceSize visCacheBufBytes =
-        static_cast<VkDeviceSize>(kHybridVisCacheSlots) * sizeof(HybridVisCacheEntry);
+    const VkDeviceSize visCacheBufBytes = kHybridVisCacheBytes;
 
     if (!createGpuBuffer(allocator, rgbaBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, stagingFinal) ||
         !createGpuBuffer(allocator, rgbaBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, stagingAlbedo) ||
@@ -1151,6 +1156,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     if (!makeShaderMod(gbufVertSpv, gbufVertMod) ||
         !makeShaderMod(gbufFragSpv, gbufFragMod) ||
         !makeShaderMod(shadowCompSpv, shadowCompMod) ||
+        !makeShaderMod(cacheCommitSpv, cacheCommitMod) ||
         !makeShaderMod(clusterMarkCompSpv, clusterMarkCompMod) ||
         !makeShaderMod(clusterCompSpv, clusterCompMod) ||
         (config.ddgi && (!makeShaderMod(updateSpv, updateModule) || !makeShaderMod(resolveSpv, resolveModule)))) {
@@ -1553,6 +1559,9 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &compPipeline) != VK_SUCCESS) {
             return fail(ExitCode::ShaderOrInterfaceMismatch, "vkCreateComputePipelines failed for m1c_sun_shadow.");
         }
+        compPipeInfo.stage.module = cacheCommitMod;
+        if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &cacheCommitPipeline) != VK_SUCCESS)
+            return fail(ExitCode::ShaderOrInterfaceMismatch, "Failed to create visibility cache commit pipeline.");
         if (config.ddgi) {
             compPipeInfo.stage.module = updateModule;
             if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &updatePipeline) != VK_SUCCESS)
@@ -2473,6 +2482,15 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compPipeline);
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compPipeLayout, 0, 1, &compDescSet, 0, nullptr);
         vkCmdDispatch(commandBuffer, (renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
+        if (visCacheMask && activeLocalCount && clusterUbo.maxLocalRaysPerPx) {
+            VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &ready, 0, nullptr, 0, nullptr);
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cacheCommitPipeline);
+            vkCmdDispatch(commandBuffer, kHybridVisCacheCommitGroups, 1u, 1u);
+        }
 
         vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 5);
 
@@ -2986,6 +3004,7 @@ nlohmann::json toReplayRunJson(const ReplayResult &result) {
             {"m1c_gbuffer_vert_sha256", result.gbufferVertSha256},
             {"m1c_gbuffer_frag_sha256", result.gbufferFragSha256},
             {"m1c_sun_shadow_comp_sha256", result.sunShadowCompSha256},
+            {"replay_vis_cache_commit_comp_sha256", result.visCacheCommitSha256},
             {"hybrid_cluster_mark_comp_sha256", result.clusterMarkCompSha256},
             {"hybrid_light_cluster_comp_sha256", result.lightClusterCompSha256},
             {"ddgi_update_sha256", result.ddgiUpdateSha256},

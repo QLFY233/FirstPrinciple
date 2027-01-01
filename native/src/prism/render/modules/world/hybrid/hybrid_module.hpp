@@ -73,6 +73,16 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     void preClose() override;
 
   private:
+    struct DdgiResetCounts {
+        uint32_t geometry = 0;
+        uint32_t generation = 0;
+        uint32_t lightChange = 0;
+        uint32_t camera = 0;
+        uint32_t sky = 0;
+        uint32_t settings = 0;
+        uint32_t localOnly = 0;
+    };
+
     struct Frame {
         std::array<std::shared_ptr<gpu::DeviceLocalImage>, outputImageNum> outputs{};
         bool rayReconstruction = false;
@@ -117,6 +127,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
         bool ddgiStatsPending = false;
         bool ddgiReset = false;
         bool ddgiLocalReset = false;
+        DdgiResetCounts ddgiCauses{};
         std::shared_ptr<gpu::DescriptorTable> gbufferTable;
         std::shared_ptr<gpu::DescriptorTable> clusterMarkTable;
         std::shared_ptr<gpu::DescriptorTable> clusterTable;
@@ -267,6 +278,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     bool ddgiSkyAssistActive_ = false;
     uint32_t ddgiReadbacks_ = 0;
     uint32_t ddgiResets_ = 0;
+    DdgiResetCounts ddgiResetCounts_{};
     uint32_t ddgiPreviousSky_ = ~0u;
     uint32_t ddgiPreviousFlags_ = 0;
     float ddgiPreviousRain_ = 0.0f;

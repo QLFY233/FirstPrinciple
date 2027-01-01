@@ -919,6 +919,7 @@ void HybridModule::build() {
     ddgiSkyAssistActive_ = false;
     ddgiReadbacks_ = 0;
     ddgiResets_ = 0;
+    ddgiResetCounts_ = {};
     ddgiAtlas_.reset();
     ddgiIndirect_.reset();
     ddgiUpload_.reset();
@@ -1409,11 +1410,25 @@ void HybridModule::readDdgiStats(Frame &frame) {
     }
     ++ddgiReadbacks_;
     if (frame.ddgiReset) ++ddgiResets_;
+    // Count the causes carried by this completed frame, never the current CPU
+    // scene state. More than one change can invalidate the same frame.
+    auto &counts = ddgiResetCounts_;
+    counts.geometry += frame.ddgiCauses.geometry;
+    counts.generation += frame.ddgiCauses.generation;
+    counts.lightChange += frame.ddgiCauses.lightChange;
+    counts.camera += frame.ddgiCauses.camera;
+    counts.sky += frame.ddgiCauses.sky;
+    counts.settings += frame.ddgiCauses.settings;
+    counts.localOnly += frame.ddgiCauses.localOnly;
     if (ddgiReadbacks_ == 1 || ddgiReadbacks_ % 300u == 0u) {
         radiante::out() << "[HybridDDGI] traced=" << stats.traced << " relocated=" << stats.relocated
                         << " disabled=" << stats.disabled << " reused=" << stats.reused
                         << " environmentReused=" << stats.environmentReused
-                        << " samples=" << ddgiReadbacks_ << " resets=" << ddgiResets_ << std::endl;
+                        << " samples=" << ddgiReadbacks_ << " resets=" << ddgiResets_
+                        << " geometry=" << counts.geometry << " generation=" << counts.generation
+                        << " lightChange=" << counts.lightChange << " camera=" << counts.camera
+                        << " sky=" << counts.sky << " settings=" << counts.settings
+                        << " localOnly=" << counts.localOnly << std::endl;
     }
 }
 
@@ -1895,7 +1910,8 @@ void HybridModule::render(HybridModuleContext &context) {
         prevLightChangeAges_[i] = (reach > 0.0f) ? age : 255.0f;
     }
     const bool chunksGenChanged = (currChunksGen != lastChunksGeneration_);
-    const bool sceneInvalidated = !hasPrevCamera_ || (currGeomVersion != lastGeometryVersion_) || chunksGenChanged ||
+    const bool geometryChanged = currGeomVersion != lastGeometryVersion_;
+    const bool sceneInvalidated = !hasPrevCamera_ || geometryChanged || chunksGenChanged ||
                                   cameraTeleported || lightChangeTriggered;
     if (sceneInvalidated) {
         ++localLightSceneVersion_;
@@ -2853,10 +2869,13 @@ void HybridModule::render(HybridModuleContext &context) {
         ensureDdgiResources(*framework, frame);
         const uint32_t mode = (lightingUniforms.sunShadowMode << 8u) |
                               (lightingFlags & kLightingFlagTransparentSunShadows);
-        frame.ddgiReset = !ddgiWasActive_ || feedbackChanged || sceneInvalidated || primaryDirJumped ||
-                          ddgiPreviousFlags_ != mode || ddgiPreviousSky_ != skyUbo.skyType ||
-                          std::abs(ddgiPreviousRain_ - skyUbo.rainGradient) > 0.1f;
+        const bool settingsChanged = !ddgiWasActive_ || feedbackChanged || ddgiPreviousFlags_ != mode;
+        const bool skyChanged = primaryDirJumped || ddgiPreviousSky_ != skyUbo.skyType ||
+                                std::abs(ddgiPreviousRain_ - skyUbo.rainGradient) > 0.1f;
+        frame.ddgiReset = sceneInvalidated || settingsChanged || skyChanged;
         frame.ddgiLocalReset = frame.ddgiReset || localLightHistoryChanged || buffers->heldLightHistoryReset();
+        frame.ddgiCauses = {geometryChanged, chunksGenChanged, lightChangeTriggered, !hasPrevCamera_ || cameraTeleported,
+                            skyChanged, settingsChanged, frame.ddgiLocalReset && !frame.ddgiReset};
         ddgiPreviousFlags_ = mode;
         ddgiPreviousSky_ = skyUbo.skyType;
         ddgiPreviousRain_ = skyUbo.rainGradient;

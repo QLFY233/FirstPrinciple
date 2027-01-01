@@ -161,6 +161,28 @@ $gpu
         Set-Content "$dir/QualityRR_1.yaml"
     Test-Sample $single 'Missing or unstable DDGI state'
     Test-Sample $multi
+    $history = New-Item -ItemType Directory -Path "$dir/history"
+    $state = 'renderer=hybrid requested_renderer=hybrid fallback=none fg=1x fg_active=false fg_backend=none'
+    $sample = '[HybridDDGI] traced=1800 relocated=90 disabled=248 reused=100 environmentReused=1500'
+    $recording = @"
+[HybridDDGI] enabled=1 requested=1 ready=1 size=1280x720 feedback=1
+[dev] bench history start $state
+$sample samples=300 resets=12 geometry=10 generation=0 lightChange=1 camera=1 sky=1 settings=1 localOnly=1
+$sample samples=600 resets=15 geometry=13 generation=0 lightChange=2 camera=1 sky=1 settings=1 localOnly=8
+[dev] bench history stop $state
+"@
+    $recording | Set-Content "$history/test-stdout.log"
+    $analyzer = "$PSScriptRoot/../ddgi/Measure-DdgiHistory.ps1"
+    $counts = & $analyzer -Directory $history.FullName
+    if ($counts.IntervalFrames -ne 300 -or $counts.Resets -ne 3 -or $counts.geometry -ne 3 -or
+        $counts.lightChange -ne 1 -or $counts.localOnly -ne 7) { throw 'Bad DDGI readback deltas' }
+    $recording.Replace('geometry=13','geometry=10') | Set-Content "$history/test-stdout.log"
+    try {
+        & $analyzer -Directory $history.FullName | Out-Null
+        throw 'Accepted missing reset causes'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Unexplained environment resets') { throw }
+    }
     Write-Host 'PASS: statistics and rejected invalid recordings'
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force

@@ -8,7 +8,10 @@ $ErrorActionPreference = 'Stop'
 $dir = (Resolve-Path -LiteralPath $Directory).Path
 $logs = @(Get-ChildItem -LiteralPath $dir -Filter '*-stdout.log' -File)
 if (!$logs.Count) { throw 'Expected a local benchmark recording.' }
-$pattern = '(?m)^\[HybridDDGI\] traced=(\d+) relocated=(\d+) disabled=(\d+) reused=(\d+)(?: environmentReused=(\d+))? samples=(\d+) resets=(\d+)\r?$'
+$causes = 'geometry','generation','lightChange','camera','sky','settings','localOnly'
+$suffix = ($causes | ForEach-Object { " $_=(\d+)" }) -join ''
+$pattern = '(?m)^\[HybridDDGI\] traced=(\d+) relocated=(\d+) disabled=(\d+) reused=(\d+)(?: environmentReused=(\d+))? samples=(\d+) resets=(\d+)' +
+    "(?:$suffix)?\r?$"
 $results = @(foreach ($file in $logs) {
     $log = Get-Content -Raw -LiteralPath $file.FullName
     if ($log -notmatch '\[HybridDDGI\] enabled=1 requested=1 ready=1') { throw "DDGI not active in $($file.Name)" }
@@ -29,9 +32,15 @@ $results = @(foreach ($file in $logs) {
         $body = $log.Substring($start.Index,$end.Index-$start.Index)
         if ($body -match '\[HybridDDGI\] enabled=|renderer strict check failed') { throw "Unstable renderer in $label" }
         $samples = [regex]::Matches($body,$pattern)
+        if ($samples.Count -ne [regex]::Matches($body,'(?m)^\[HybridDDGI\] traced=').Count) {
+            throw "Unrecognized DDGI readback in $label"
+        }
+        $hasCauses = $samples.Count -gt 0 -and $samples[0].Groups[8].Success
+        $totals = [long[]]::new($causes.Count)
         $traced = $reused = $sky = $intervalFrames = $intervalResets = 0
         $hasSky = $false
         foreach ($s in $samples) {
+            if ($hasCauses -ne $s.Groups[8].Success) { throw "Mixed reset counter versions in $label" }
             $n = [int]$s.Groups[1].Value
             $full = [int]$s.Groups[4].Value
             $hasSky = $s.Groups[5].Success
@@ -47,20 +56,37 @@ $results = @(foreach ($file in $logs) {
                 if ($elapsed -le 0 -or $delta -lt 0 -or $delta -gt $elapsed) { throw "Discontinuous counts in $label" }
                 $intervalFrames += $elapsed
                 $intervalResets += $delta
+                if ($hasCauses) {
+                    $accounted = 0
+                    for ($k = 0; $k -lt $causes.Count; ++$k) {
+                        $increment = [long]$s.Groups[8+$k].Value - [long]$previous.Groups[8+$k].Value
+                        $local = $causes[$k] -eq 'localOnly'
+                        $limit = if ($local) { $elapsed - $delta } else { $delta }
+                        if ($increment -lt 0 -or $increment -gt $limit) { throw "Invalid $($causes[$k]) delta in $label" }
+                        $totals[$k] += $increment
+                        if (!$local) { $accounted += $increment }
+                    }
+                    if ($accounted -lt $delta) { throw "Unexplained environment resets in $label" }
+                }
             }
+            $previous = $s
             $previousIndex = $sampleIndex
             $previousResets = $resets
             $traced += $n
             $reused += $full
             $sky += $environment
         }
-        [pscustomobject]@{
+        $row = [ordered]@{
             Label=$label; Snapshots=$samples.Count; IntervalFrames=$intervalFrames
             Resets=$(if ($intervalFrames) { $intervalResets })
             ResetPct=$(if ($intervalFrames) { [Math]::Round(100*$intervalResets/$intervalFrames,3) })
             FullReusePct=$(if ($traced) { [Math]::Round(100*$reused/$traced,3) })
             EnvironmentReusePct=$(if ($traced -and $hasSky) { [Math]::Round(100*$sky/$traced,3) })
         }
+        for ($k = 0; $k -lt $causes.Count; ++$k) {
+            $row[$causes[$k]] = if ($hasCauses -and $intervalFrames) { $totals[$k] }
+        }
+        [pscustomobject]$row
     }
 })
 if (!($results | Where-Object Snapshots -gt 0)) { throw 'No readback samples fall inside the measured windows.' }

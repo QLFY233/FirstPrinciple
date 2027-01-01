@@ -76,7 +76,8 @@ $gpu
     $r = (Get-Content "$dir/report.json" -Raw | ConvertFrom-Json).results[0]
     if ($r.sensors.powerW.mean -ne 80 -or $r.profile.cpuMs.submit.mean -ne .15 -or $r.profile.entities.instances.mean -ne 10 -or
         $r.frame.fps -ne 99.01 -or $r.frame.low1 -ne 50 -or $r.frame.p95Ms -ne 10 -or
-        $r.frame.p99Ms -ne 20 -or $r.profile.gpuRank[0] -ne 'DLSS' -or $r.profile.gpuWindows -ne 2) {
+        $r.frame.p99Ms -ne 20 -or $r.profile.gpuRank[0] -ne 'DLSS' -or $r.profile.gpuWindows -ne 2 -or
+        $null -ne $r.profile.ddgiMs) {
         throw "Incorrect statistics in $dir"
     }
     & "$PSScriptRoot/Compare-Perf.ps1" -Before $dir -After $dir | Out-Null
@@ -133,6 +134,14 @@ $gpu
     $giLog = "[HybridDDGI] enabled=1 requested=1 ready=1 size=1280x720" + [Environment]::NewLine +
         "[HybridDDGI] traced=1800 relocated=90 disabled=248 reused=10" + [Environment]::NewLine + $giLog
     Test-Sample $giLog
+    $last = $giLog.LastIndexOf('hybrid:ddgi_update=')
+    $opposite = $giLog.Substring($last).Replace('ddgi_update=0.500','ddgi_update=0.200').Replace('ddgi_resolve=0.300','ddgi_resolve=0.600')
+    Test-Sample ($giLog.Substring(0,$last) + $opposite)
+    $profile = (Get-Content "$dir/report.json" -Raw | ConvertFrom-Json).results[0].profile
+    if ($profile.ddgiMs.n -ne 2 -or $profile.ddgiMs.mean -ne 0.8 -or $profile.ddgiMs.p95 -ne 0.8 -or
+        $profile.gpuMs.'hybrid:ddgi_resolve'.p95 -ne 0.6 -or $profile.gpuRank[0] -ne 'DLSS') {
+        throw 'DDGI combined costs must pair GPU windows before taking percentiles.'
+    }
     Test-Sample ($giLog.Replace('hybrid:ddgi_update=0.500','')) 'Unexpected DDGI GPU path'
     Test-Sample ($giLog.Replace('hybrid:ddgi_resolve=0.300','hybrid:ddgi_resolve=0.000')) 'Unexpected DDGI GPU path'
     Test-Sample ($giLog.Replace('ready=1','ready=0')) 'Missing or unstable DDGI state'

@@ -111,12 +111,21 @@ function Read-Profile([string]$Body, [bool]$Dlss, [bool]$RR, [bool]$CheckShadow)
         $w
     })
     $costs = Get-WindowStats $gpu
+    # Pair update and resolve from the same 60-frame window before computing
+    # percentiles. Keep this subtotal out of the per-pass ranking.
+    $ddgiMs = $null
+    if ($ddgiEnabled) {
+        $paired = @(foreach ($window in $gpu) {
+            [ordered]@{ combined=[math]::Round($window['hybrid:ddgi_update'] + $window['hybrid:ddgi_resolve'], 4) }
+        })
+        $ddgiMs = (Get-WindowStats $paired).combined
+    }
     $geometry = @(foreach ($m in ([regex]::Matches($Body,'\[profile\] fps [^\r\n]+?per frame: instances=(\d+) layers=(\d+) vertices=(\d+)') | Select-Object -Skip 1)) {
         [ordered]@{ instances=[int]$m.Groups[1].Value; layers=[int]$m.Groups[2].Value; vertices=[int]$m.Groups[3].Value }
     })
     $rank = @($costs.Keys | Where-Object { $_ -ne 'total' -and $costs[$_].n -eq $gpu.Count } | Sort-Object { $costs[$_].mean } -Descending)
     [ordered]@{
-        gpuWindows=$gpu.Count; gpuWindowFrames=60; gpuMs=$costs; gpuRank=$rank
+        gpuWindows=$gpu.Count; gpuWindowFrames=60; gpuMs=$costs; gpuRank=$rank; ddgiMs=$ddgiMs
         cpuWindows=$cpu.Count; cpuWindowSeconds=5; cpuMs=(Get-WindowStats $cpu); entities=(Get-WindowStats $geometry)
     }
 }

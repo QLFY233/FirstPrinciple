@@ -57,6 +57,7 @@ $info = (Get-ChildItem "downloads/$runId" -Recurse -Filter build-info.json -File
 | `summary.csv`、`results[].frame` | 帧数除以总秒数，1% Low 取最慢 1% 帧时均值的倒数。分位数使用上游零基 `floor(n × p)`。保留超过 16.67 ms、超过两倍中位数的帧数与最慢 8 帧。 |
 | `<label>.csv` | 原始帧序号、整帧纳秒、世界渲染纳秒。世界渲染含等待，不等于 CPU 独占时间。 |
 | `profile.gpuMs` | Vulkan 时间戳，约每 60 个有结果的帧输出一窗。丢弃首个跨界窗。P50/P95/P99 是窗口均值的分位数，非逐帧 GPU 分位数。小于 0.005 ms 的项可能省略，检查各项 n。GPU 阶段可重叠，不能用总 GPU 时间推算 FPS。 |
+| `profile.ddgiMs` | 每个完整 GPU 窗口中先相加探针更新与查询的平均耗时，再计算均值和分位数。关闭时为 null。该小计不参与单项排名。 |
 | `profile.cpuMs`、`profile.entities` | 约 5 秒一窗，丢弃首窗。包括实体收集、区块、原生调用、提交和实体层数、顶点数。快检可能无完整窗。 |
 | `sensors`、`vramEndpointsMB` | 可用时约每 2 秒用 nvidia-smi 采设备利用率、显存、时钟、功耗、温度，去掉起止不完整秒。缺失记 null。渲染器显存只取首尾两次，不能视为峰值。 |
 | `modes.json` / `versions.json` | 前者比较同轮次集合的 Quality 与 Native，后者按场景、渲染模式比较两个版本，取各轮指标的中位数。耗时差值方向为后减前。每档至少三轮、每段至少 30 秒时，均帧变慢超过 5% 或 P99 变差超过 10% 标记复测。 |

@@ -565,6 +565,15 @@ void main() {
                                     uint quadrant = (p.x & 1u) | ((p.y & 1u) << 1u);
                                     uint quad = hybridHashU32((p.x >> 1u) ^ ((p.y >> 1u) * 0x9E3779B1u) ^ lightSeed);
                                     float rotation = float(quad & 65535u) / 65536.0;
+                                    // With one contributor the local history only contains this light.
+                                    // Interleave four rotations within each quadrant over the history,
+                                    // preserving the quad's stratification on the first frame after a reset.
+                                    if (candCount == 1u) {
+                                        uint phase = (clusterFrameIdx + (quad >> 16u)) & 3u;
+                                        rotation += float(phase) * 0.0625;
+                                        quadrant ^= phase;
+                                        uLocal.x = fract(uLocal.x + float(phase) * 0.25);
+                                    }
                                     uLocal = vec2(uLocal.x, rotation + float(quadrant) * 0.25);
                                 }
                             }

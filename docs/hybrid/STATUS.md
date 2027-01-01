@@ -17,6 +17,8 @@
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
 | 最后更新日期 | `2027-01-01` |
 
+日常客户端 `E:\FirstPrinciple_MC` 已同步 Fabric `53100284251`（`d204ccc1`）。[更新脚本](../../tests/hybrid/Update-Client.ps1) 核对 JAR 和 DLL 后再次执行确认跳过重复安装。旧版 `2bbcea46` 留在该实例的 `artifacts/client-53100284251-20270101-232441-969/`。本次未启动日常实例，游戏实测见[隔离副本记录](experiments/20270101-M5-route.md)。
+
 ## 进度清单
 
 ### M0（云构建与上游基线）

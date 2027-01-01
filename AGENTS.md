@@ -25,3 +25,7 @@
 - **禁止**把上游 `build.yml` 的发布逻辑恢复进 `.github/workflows/`。推送或触发云构建前核对上述授权仓库、分支与工作流，存档、截图、原始日志和凭据仅留本机。
 - **禁止**通过关闭测试、替换参考图、静默回退渲染路径、调亮曝光或降分辨率来让验收过关；无法执行的检查明确标记 `BLOCKED` 并说明缺什么。
 - **所有性能与帧率判断必须基于关闭 Frame Generation（FG）后的真实帧数据**；提交信息不加 `Co-Authored-By` 或任何 AI 署名行。
+
+## 日常客户端同步
+
+所有者于 2027-01-01 指定每轮交付都更新 `E:\FirstPrinciple_MC\versions\26.4.1-Fabric_0.20.1`。每次选定已通过云构建、验包与隔离实测的新版 Fabric 后，执行 `./tests/hybrid/Update-Client.ps1 -RunId <Run ID>`（若实测目录不同，传入 `-TestGame` 指向含 mods 和 radiante 的版本目录）。仅同步该实例的 Radiante JAR 和 prismrt.dll，等游戏正常退出、备份并核对哈希，汇报结果。禁止同步已撤回的实验版本或改动存档、设置及其他实例。仅文档、脚本或离线构建无新客户端时无需重装。

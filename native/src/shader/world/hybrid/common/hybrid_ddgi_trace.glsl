@@ -5,30 +5,6 @@ layout(std430, set = 0, binding = 35) readonly buffer TextureMappingBuffer {
 } textureMapping;
 
 const uint DDGI_SHADOW = 3u;
-const uint DDGI_SEGMENT_MASK = uint(WORLD_MASK);
-
-bool ddgiSegmentBlocker(rayQueryEXT rq) {
-    uint instance = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-    uint geom = uBlasOffsets.offsets[instance] + rayQueryGetIntersectionGeometryIndexEXT(rq, false);
-    if ((uIndexAddrs.addrs[geom] & ~kCompactAddressTag) == 0ul ||
-        (uMaterialAddrs.addrs[geom] & ~kCompactAddressTag) == 0ul) return true;
-    uint i0, i1, i2, flags, texId;
-    loadCandidateIndices(geom, rayQueryGetIntersectionPrimitiveIndexEXT(rq, false), i0, i1, i2);
-    vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-    vec2 uv, duv1, duv2;
-    vec4 tint;
-    loadCandidateMaterial(geom, i0, i1, i2, vec3(1.0 - bc.x - bc.y, bc), flags, texId, uv, tint, duv1, duv2);
-    uint alpha = (flags >> HYBRID_SURF_ALPHA_SHIFT) & 0xfu;
-    if (alpha == ALPHA_MODE_ADDITIVE || alpha == ALPHA_MODE_GLASS_FROST) return false;
-    // Interpolation cannot borrow untinted light through transparent boundaries.
-    if ((flags & (HYBRID_SURF_GLASS | HYBRID_SURF_BLEND | HYBRID_SURF_WATER)) != 0u ||
-        alpha == ALPHA_MODE_TRANSPARENT) return true;
-    vec3 trans = vec3(1.0), water = vec3(1.0);
-    float nearest = 0.0;
-    uint steps = 0u;
-    return hybridShadowSurface(geom, i0, i1, i2, flags, texId, uv, tint, vec3(0), 0.0, vec3(0),
-                               false, trans, water, nearest, steps);
-}
 
 HybridDecodedMaterial ddgiDecodeMaterial(uint flags, uint texId, vec2 uv, vec4 tint, vec3 n,
                                          vec3 viewDir, vec3 e1, vec3 e2, vec2 duv1, vec2 duv2) {
@@ -84,8 +60,10 @@ bool ddgiGameSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiHit h
         if (alpha == ALPHA_MODE_ADDITIVE || alpha == ALPHA_MODE_GLASS_FROST) continue;
         bool pane = (flags & (HYBRID_SURF_GLASS | HYBRID_SURF_BLEND | HYBRID_SURF_WATER)) != 0u ||
                     alpha == ALPHA_MODE_TRANSPARENT;
-        // A two-sided cutout or translucent sheet cannot establish containment.
+        // A two-sided cutout or translucent sheet cannot establish containment. Conversely
+        // interpolation must not borrow untinted light through a pane even if transport can.
         if (mode == DDGI_OCCUPANCY && (pane || alpha != ALPHA_MODE_OPAQUE)) continue;
+        if (mode == DDGI_INTERPOLATION && pane) return true;
         bool colored = (hybridUBO.lightingFlags & HYBRID_LIGHTING_FLAG_TRANSPARENT_SUN_SHADOWS) != 0u;
         float previousWaterT = waterT;
         if (!hybridShadowSurface(geom, i0, i1, i2, flags, texId, uv, tint, dir, t,
@@ -95,7 +73,7 @@ bool ddgiGameSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiHit h
             if (waterT < previousWaterT) hit.transmission *= waterTint;
             continue;
         }
-        if (mode == DDGI_SHADOW) return true;
+        if (mode == DDGI_INTERPOLATION || mode == DDGI_SHADOW) return true;
 
         vec3 p0, p1, p2;
         if (!loadCandidatePositions(geom, i0, i1, i2, p0, p1, p2)) break;

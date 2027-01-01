@@ -43,6 +43,7 @@ class DdgiGrid {
             const glm::dvec3 start = glm::dvec3(first) * double(spacing) + 0.5 - camera;
             out.origin[level] = glm::vec4(glm::vec3(start), float(spacing));
             uint32_t i = 0;
+            bool pendingLocalRefresh = false;
             for (int z = 0; z < depth; ++z) {
                 for (int y = 0; y < height; ++y) {
                     for (int x = 0; x < width; ++x, ++i) {
@@ -61,20 +62,36 @@ class DdgiGrid {
                             ? out.lookup[logical].x | previousEnvironment | (slot.localSamples ? previousLocal : 0u)
                             : 0u;
                         const int dx = 2 * x + 1 - width, dy = 2 * y + 1 - height, dz = 2 * z + 1 - depth;
-                        // Prioritize expired lighting around the camera without evicting sky or depth.
-                        candidates[i] = Candidate{slot.localSamples ? slot.last : 0, dx * dx + dy * dy + dz * dz, logical};
+                        pendingLocalRefresh |= slot.samples != 0 && slot.localSamples == 0;
+                        candidates[i] = Candidate{slot.last, dx * dx + dy * dy + dz * dz, logical};
                     }
                 }
             }
             // Fill new cells from the camera out, then rotate through the oldest.
             constexpr uint32_t nearBudget = budget * 3 / 4;
             const uint32_t updates = level == 0 ? nearBudget : budget - nearBudget;
-            std::nth_element(candidates.begin(), candidates.begin() + updates, candidates.end(),
-                             [](const Candidate &a, const Candidate &b) {
+            const auto oldest = [](const Candidate &a, const Candidate &b) {
                 if (a.last != b.last) return a.last < b.last;
                 if (a.distance != b.distance) return a.distance < b.distance;
                 return a.logical < b.logical;
-            });
+            };
+            auto remaining = candidates.begin();
+            if (pendingLocalRefresh) {
+                // Local invalidation can happen every frame while a lamp moves.
+                // Reserve one quarter for old sky/depth cells so the outer grid
+                // still progresses even if every local sample stays invalid.
+                remaining += updates * 3 / 4;
+                std::nth_element(candidates.begin(), remaining, candidates.end(),
+                                 [&out, &oldest](const Candidate &a, const Candidate &b) {
+                    const bool validA = out.localSamples[a.logical] != 0;
+                    const bool validB = out.localSamples[b.logical] != 0;
+                    if (validA != validB) return !validA;
+                    if (!validA && a.distance != b.distance) return a.distance < b.distance;
+                    if (!validA) return a.logical < b.logical;
+                    return oldest(a, b);
+                });
+            }
+            std::nth_element(remaining, candidates.begin() + updates, candidates.end(), oldest);
             for (uint32_t j = 0; j < updates; ++j) {
                 const uint32_t logical = candidates[j].logical;
                 out.work[level * nearBudget + j] = logical;

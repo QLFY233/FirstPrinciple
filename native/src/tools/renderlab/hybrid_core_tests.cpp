@@ -13,6 +13,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1552,6 +1553,23 @@ void testDdgiGrid() {
             CHECK((frame.lookup[i].x & 1u) == (frame.lookup[i].y & 1u));
         }
     }
+    // A continuously changing local source must not freeze distant sky or
+    // distance history. The smaller level budget guarantees 128 oldest cells
+    // per frame, so every slot must advance in at most 54 stationary frames.
+    std::vector<bool> refreshed(2 * Grid::count);
+    for (uint32_t f = 0; f < (Grid::count + 127u) / 128u; ++f) {
+        grid.schedule(camera, false, frame, true, true);
+        std::vector<bool> scheduled(2 * Grid::count);
+        for (const auto logical : frame.work) {
+            CHECK(!scheduled.at(logical));
+            scheduled.at(logical) = true;
+            refreshed.at(logical) = true;
+            CHECK(frame.localSamples[logical] == 1u);
+            CHECK((frame.previous[logical] & ~Grid::bankMask) == Grid::previousEnvironment);
+        }
+        CHECK(scheduled[center] && scheduled[center + Grid::count]);
+    }
+    CHECK(std::all_of(refreshed.begin(), refreshed.end(), [](bool value) { return value; }));
     // Resume normal rotation before testing scroll priority.
     for (int f = 0; f < 14; ++f) grid.schedule(camera, false, frame);
 

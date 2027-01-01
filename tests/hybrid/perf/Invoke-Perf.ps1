@@ -36,6 +36,19 @@ if ($jar.Count -ne 1 -or $build.GITHUB_REPOSITORY -ne 'QLFY233/FirstPrinciple' -
     $build.GITHUB_SHA -notmatch '^[a-f0-9]{40}$' -or (Get-FileHash $jar[0].FullName).Hash -ne $build.jar_sha256) {
     throw 'Installed test JAR does not match the selected CI build'
 }
+$supportsFeedback = $false
+$supportsSkyAssist = $false
+if ($Ddgi -ne 'Default') {
+    $archive = [IO.Compression.ZipFile]::OpenRead($jar[0].FullName)
+    try {
+        $reader = [IO.StreamReader]::new($archive.GetEntry('modules/hybrid.yaml').Open())
+        try { $module = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $archive.Dispose() }
+    if ($module -notmatch 'module\.hybrid\.attribute\.ddgi\b') { throw 'Build has no DDGI setting' }
+    $supportsFeedback = $module -match 'module\.hybrid\.attribute\.ddgi_feedback\b'
+    $supportsSkyAssist = $module -match 'module\.hybrid\.attribute\.ddgi_sky_assist\b'
+    if ($Ddgi -eq 'Feedback' -and !$supportsFeedback) { throw 'Build has no DDGI feedback setting' }
+}
 $modes = switch ($Mode) {
     Both { 'Native','Quality' }
     RRMatrix { 'DlaaRR','DlaaSR','Native','QualityRR' }
@@ -100,7 +113,10 @@ try {
             if ($checkShadow) { $attributes += 'soft_shadows:render_pipeline.true' }
             if ($Ddgi -ne 'Default') {
                 $attributes += 'ddgi:render_pipeline.' + ($Ddgi -ne 'Off').ToString().ToLowerInvariant()
-                if ($Ddgi -eq 'Feedback') { $attributes += 'ddgi_feedback:render_pipeline.true' }
+                if ($supportsFeedback) {
+                    $attributes += 'ddgi_feedback:render_pipeline.' + ($Ddgi -eq 'Feedback').ToString().ToLowerInvariant()
+                }
+                if ($supportsSkyAssist) { $attributes += 'ddgi_sky_assist:render_pipeline.false' }
             }
             foreach ($setting in $attributes) {
                 $steps += "$($t):pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.hybrid.attribute.$setting"

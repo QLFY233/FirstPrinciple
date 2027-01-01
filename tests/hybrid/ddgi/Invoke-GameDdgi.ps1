@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$BuildInfo,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$ExpectedSha,
     [ValidatePattern('^[0-9]+$')][string]$ExpectedRunId,
-    [ValidateSet('Baseline','Ddgi','Feedback')][string]$Mode = 'Ddgi',
+    [ValidateSet('Baseline','Ddgi','Feedback','SkyAssist')][string]$Mode = 'Ddgi',
     [string]$McRoot = 'E:\FirstPrinciple_MC'
 )
 Set-StrictMode -Version Latest
@@ -102,6 +102,7 @@ $hybrid = 'pipe=mattr:render_pipeline.module.hybrid.name:render_pipeline.module.
 $ddgi = $Mode -ne 'Baseline'
 if ($ddgi) { $steps.Add("67:$hybrid.ddgi:render_pipeline.true") }
 if ($Mode -eq 'Feedback') { $steps.Add("69:$hybrid.ddgi_feedback:render_pipeline.true") }
+if ($Mode -eq 'SkyAssist') { $steps.Add("69:$hybrid.ddgi_sky_assist:render_pipeline.true") }
 $shots = [Collections.Generic.List[string]]::new()
 $t = 75
 function Add-DdgiStep([string]$Action, [int]$WaitTicks = 2) {
@@ -113,6 +114,7 @@ function Add-DdgiCapture([string]$Label, [string[]]$Views = @()) {
     Add-DdgiStep "shot=${Label}_final" 5
     $shots.Add("${Label}_final")
     if ($ddgi) { $Views = @('indirect','probes') + $Views }
+    if ($Mode -eq 'SkyAssist') { $Views += 'sky_assist' }
     foreach ($v in $Views) {
         Add-DdgiStep "$hybrid.debug_view:$v" 10
         Add-DdgiStep "shot=${Label}_$v" 5
@@ -149,6 +151,16 @@ Add-DdgiCapture 'd04_color' @('albedo','depth')
 Add-DdgiStep 'cmd=/function bench:switch/color_off' 60
 Add-DdgiCapture 'd04_gray_again' @('albedo')
 Add-DdgiStep 'cmd=/function bench:switch/color_on' 15
+if ($Mode -eq 'SkyAssist') {
+    # Both halves of the receiver are 61 blocks away (outside the mid grid).
+    # Only the right half has a roof. All changes stay in this disposable world.
+    Add-DdgiStep 'cmd=/tp @s 720.5 4 0.5 180 0' 160
+    Add-DdgiStep 'cmd=/fill 696 4 -62 744 17 -62 white_concrete' 10
+    Add-DdgiStep 'cmd=/fill 721 18 -62 744 18 -48 gray_concrete' 100
+    Add-DdgiCapture 'assist_on' @('albedo','depth')
+    Add-DdgiStep "$hybrid.ddgi_sky_assist:render_pipeline.false" 60
+    Add-DdgiCapture 'assist_off' @('albedo','depth')
+}
 Add-DdgiStep 'quit'
 $scriptText = $steps -join ';'
 $scriptText | Set-Content -LiteralPath "$out/steps.txt"
@@ -188,7 +200,14 @@ foreach ($entry in @('enable_auto_exposure:render_pipeline.false','manual_exposu
 if ($ddgi -and ($log -notmatch '\[HybridDDGI\] enabled=1' -or $log -notmatch '\[HybridDDGI\] traced=[1-9]' -or
     $log -notmatch 'hybrid:ddgi_update=' -or $log -notmatch 'hybrid:ddgi_resolve=')) { throw 'Missing DDGI pipeline evidence.' }
 $shaderState = 'Baseline'
+$assistEnabled = $false
+$assistStateKnown = $false
+$expectedMode = if ($Mode -eq 'SkyAssist') { 'Ddgi' } else { $Mode }
 $markers = @(foreach ($line in $log -split '\r?\n') {
+    if ($line -match '\[HybridSkyAssist\] enabled=([01])') {
+        $assistStateKnown = $true
+        $assistEnabled = $Matches[1] -eq '1'
+    }
     if ($line -match '\[HybridDDGI\] enabled=') {
         # Earlier single-bounce clients did not log a feedback field. An enabled
         # but incomplete state is never evidence of an active shader path.
@@ -197,12 +216,17 @@ $markers = @(foreach ($line in $log -split '\r?\n') {
         } elseif ($line -match '\[HybridDDGI\] enabled=0\b') { $shaderState = 'Baseline' }
         else { $shaderState = 'Unknown' }
     }
-    if ($line -match '\[dev\] bench d0[34]\w+ (start|stop) |\[dev\] screenshot d0[34]\w+\.png') {
-        if ($shaderState -ne $Mode) { throw "Expected $Mode, found $shaderState at capture: $line" }
+    if ($line -match '\[dev\] (bench (d0[34]\w+|assist_\w+) (start|stop) |screenshot (d0[34]\w+|assist_\w+)\.png)') {
+        if ($shaderState -ne $expectedMode) { throw "Expected $expectedMode, found $shaderState at capture: $line" }
+        $expectedAssist = $Mode -eq 'SkyAssist' -and $line -notmatch '(?:bench|screenshot) assist_off'
+        if ($assistEnabled -ne $expectedAssist -or ($Mode -eq 'SkyAssist' -and !$assistStateKnown)) {
+            throw "Unexpected sky light assist state at capture: $line"
+        }
         if ($line.Contains('[dev] bench ')) { $line }
     }
 })
-if ($markers.Count -ne 22) { throw "Incomplete camera state evidence ($($markers.Count) markers)." }
+$expectedMarkers = if ($Mode -eq 'SkyAssist') { 26 } else { 22 }
+if ($markers.Count -ne $expectedMarkers) { throw "Incomplete camera state evidence ($($markers.Count) markers)." }
 foreach ($step in $steps) {
     if ($step -match '^\d+:pipe=(mattr:.+)$' -and !$log.Contains("[dev] pipeline $($Matches[1]) rebuilt ")) {
         throw "Missing pipeline setting: $step"
@@ -221,12 +245,13 @@ foreach ($line in $markers) {
         if ($state[$key] -ne $required[$key]) { throw "Unexpected $key in $line" }
     }
     if (!$line.Contains('upscaler="Native (Radiante Hybrid)"')) { throw "Upscaling detected: $line" }
-    if ($line -match 'bench (d0[34]\w+) stop ') {
+    if ($line -match 'bench (d0[34]\w+|assist_\w+) stop ') {
         if ([int]$state.frames -lt 1 -or $state.dropped -ne '0' -or $state.truncated -ne 'false' -or
             !(Test-Path -LiteralPath "$out/$($Matches[1]).csv" -PathType Leaf)) { throw "Incomplete frame evidence: $line" }
     }
     $pose = if ($line -match 'bench d03b_') { 330.5,4.5,6,3000 }
             elseif ($line -match 'bench d03_') { 320.5,4.5,6,3000 }
+            elseif ($line -match 'bench assist_') { 720.5,0.5,0,6000 }
             else { 480.5,7.5,3,6000 }
     $xyz = [double[]]$state.xyz.Split(',')
     if ([math]::Abs($xyz[0]-$pose[0]) -gt 0.02 -or [math]::Abs($xyz[1]-5.62) -gt 0.02 -or

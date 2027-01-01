@@ -126,6 +126,8 @@ public class Pipeline {
         "render_pipeline.module.hybrid.attribute.ddgi";
     public static final String HYBRID_DDGI_FEEDBACK_ATTR =
         "render_pipeline.module.hybrid.attribute.ddgi_feedback";
+    public static final String HYBRID_DDGI_SKY_ASSIST_ATTR =
+        "render_pipeline.module.hybrid.attribute.ddgi_sky_assist";
     public static final String HYBRID_DEBUG_VIEW_ATTR =
         "render_pipeline.module.hybrid.attribute.debug_view";
     public static final String HYBRID_CAVE_AMBIENT_BRIGHTNESS_ATTR =

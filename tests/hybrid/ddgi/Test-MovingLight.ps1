@@ -3,11 +3,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RenderLab,
-    [Parameter(Mandatory)][string]$OutDir
+    [Parameter(Mandatory)][string]$OutDir,
+    [switch]$Feedback
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $RenderLab).Path
+$feedbackArgs = @()
+if ($Feedback) { $feedbackArgs += '--ddgi-feedback' }
 $root = [IO.Path]::GetFullPath($OutDir, $PWD.Path)
 if (Test-Path -LiteralPath $root) { throw "Choose a fresh directory ($root)." }
 $frames = 191,192,207,208,215,223,224,239,240,241,245
@@ -28,9 +31,11 @@ foreach ($variant in 'control','moving') {
     $events | Set-Content -LiteralPath "$scene/events.jsonl" -Encoding utf8NoBOM
     & $exe validate --scene $scene
     if ($LASTEXITCODE) { throw "Invalid $variant fixture." }
-    & $exe replay --scene $scene --ddgi --require-renderer hybrid --frames 180:245 --dump-frames ($frames -join ',') --out "$root/$variant"
+    & $exe replay --scene $scene --ddgi --require-renderer hybrid --frames 180:245 @feedbackArgs --dump-frames ($frames -join ',') --out "$root/$variant"
     if ($LASTEXITCODE) { throw "Failed to replay $variant." }
     $run = Get-Content -Raw "$root/$variant/run.json" | ConvertFrom-Json
+    $enabled = $run.PSObject.Properties['ddgiFeedback'] -and $run.ddgiFeedback
+    if ($enabled -ne $Feedback.IsPresent) { throw 'Unexpected DDGI feedback mode.' }
     if (!$run.ddgi -or $run.activeRenderer -ne 'hybrid' -or $run.frameGeneration -or $run.framesRendered -ne 66 -or
         $run.resolution.width -ne 1280 -or $run.resolution.height -ne 720) { throw "Invalid $variant run." }
 }

@@ -32,6 +32,7 @@ enum OptionImpact {
         Map.entry("options.radiante.hybrid_soft_shadows", MEDIUM),
         Map.entry("options.radiante.hybrid_ddgi", VARIES),
         Map.entry("options.radiante.hybrid_ddgi_feedback", VARIES),
+        Map.entry("options.radiante.hybrid_ddgi_sky_assist", VARIES),
         Map.entry("options.radiante.tunable.hybrid_cave_ambient", NONE),
         Map.entry("options.radiante.tunable.hybrid_water_effects", LOW),
         Map.entry("options.radiante.flux_full_light", MEDIUM),

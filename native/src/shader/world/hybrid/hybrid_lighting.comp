@@ -653,7 +653,9 @@ void main() {
                                                   skyUBO.rainGradient, worldUBO.sunBrightness, worldUBO.moonBrightness,
                                                   emitScale, skyLight, hybridUBO.styleParams.x, ddgiEnabled, gi);
                 } else if (hybridUBO.debugView == HYBRID_DEBUG_INDIRECT) {
-                    radiance = hybridSanitizeRadiance(gi.rgb);
+                    radiance = gi.w != 0.0 ? hybridSanitizeRadiance(gi.rgb) : vec3(0.0);
+                } else if (hybridUBO.debugView == HYBRID_DEBUG_SKY_ASSIST) {
+                    radiance = gi.w == 0.0 ? hybridSanitizeRadiance(gi.rgb) : vec3(0.0);
                 } else if (hybridUBO.debugView == HYBRID_DEBUG_PROBES) {
                     vec3 levelColor = gi.w > 0.0 ? vec3(0.04, 1.0, 0.1) : vec3(0.05, 0.3, 1.0);
                     radiance = gi.w == 0.0 ? vec3(0.6, 0.01, 0.01) : levelColor * (0.2 + 0.8 * abs(gi.w));

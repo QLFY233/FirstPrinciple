@@ -15,9 +15,16 @@ $info = (Get-ChildItem "downloads/$run" -Recurse -Filter build-info.json).FullNa
 
 ```powershell
 ./tests/hybrid/ddgi/Measure-GameDdgi.ps1 -Directory 'results/ddgi/<模式>_<时间>' | Format-Table
+./tests/hybrid/ddgi/Measure-GameDdgi.ps1 -Directory 'results/ddgi/<模式>_<时间>' -ColorReport | Format-Table
 ```
 
 两轮均使用原生 1920×1080、RD12、Hybrid 严格模式、光追软阴影、关闭 FG、固定曝光 1、偏置 0、旁观第一人称 FOV 70（实测有效视角 77°）。每次开关操作后等待至少 60 个客户端 tick 再开始取样。每个机位的第一张图作为同视图对照。
+
+用同一构建先跑 `-Mode Ddgi`，再跑 `-Mode Feedback`。后者额外开启 `ddgi_feedback`。脚本逐张截图核对原生尺寸、探针是否启用和反馈状态。旧版没有反馈字段，仅可作为单跳或关闭对照。测量脚本还核对各段实际灯数、暗室、隔墙、开顶和探针覆盖。
+
+`d04-color.csv` 的 `Shift` 为彩墙图的 100 × (R−G)/(R+G+B) 减去前后两张灰墙图的同一指标均值，`GraySpan` 为两张灰墙图之间的绝对差。仅解读 `ControlsOK=True` 的区域。白箱正面、边缘、相向侧面和墙脚地板分开测量。左侧红墙附近预期为正，右侧绿墙附近预期为负。相向侧面朝向对侧，须按实际朝向判断。偏移接近灰墙波动时不能宣称色溢通过。
+
+`-Mode SkyAssist` 独立测试缺样区原版天空光辅助，关闭多次反弹。脚本在测试副本内另建距相机约 61 格的白墙，右半有顶，固定相机和材质，只切换辅助。分别核对有顶与露天区域的深度、反照率、无效探针标记、间接光、辅助和最终颜色。要求辅助只影响无遮挡的缺样区域，关闭后辅助层归零，d03 与 d03b 已覆盖表面不接受额外填充。该模式不验证方块光辅助。
 
 | 机位 | 操作 | 重点观察 |
 | --- | --- | --- |

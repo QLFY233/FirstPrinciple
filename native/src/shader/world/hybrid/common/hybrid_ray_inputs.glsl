@@ -25,7 +25,7 @@ layout(std140, set = 0, binding = 13) uniform HybridLightingUBO {
     uint width;
     uint height;
     uint sunShadowMode;     // 0 = off, 1 = ray_query, 2 = simple (opaque fast path)
-    uint debugView;         // 0..10 (HybridDebugView)
+    uint debugView;         // 0..11 (HybridDebugView)
     uint hasTlas;           // 1 when uTopLevelAS is bound
     uint hasPrevCamera;     // 1 when prevRasterViewProj is valid
     uint hasGeometryTables; // 1 when WorldPrepare geometry address tables are bound

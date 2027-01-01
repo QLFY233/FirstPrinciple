@@ -22,6 +22,8 @@
 
 **Multiple Diffuse Bounces** (Advanced) is off by default. It uses the last completed probe updates to estimate extra bounces. This takes more GPU time, and changes in lighting can take longer to appear. Turning off DDGI disables the control and keeps your choice for the next time you enable DDGI.
 
+**Sky Light Assist** (Advanced) is off by default. With DDGI on, surfaces without a valid probe no longer receive automatic ambient fill. Enable this option to add a small amount of light to those surfaces in the Overworld. Minecraft's sky light limits the fill, and an extra ray checks for obstructions. Block light has no effect. Surfaces with valid probe lighting receive no extra light. Turning off DDGI keeps your choice. The `sky_assist` debug view shows only the light this option adds.
+
 ## Changing a held light
 
 Changing the effective light in either hand clears denoiser and upscaler history once, including when the light is

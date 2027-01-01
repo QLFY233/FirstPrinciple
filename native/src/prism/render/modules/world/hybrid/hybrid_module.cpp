@@ -36,6 +36,7 @@ constexpr std::string_view kTransparentSunShadowsAttribute =
 constexpr std::string_view kSoftShadowsAttribute = "render_pipeline.module.hybrid.attribute.soft_shadows";
 constexpr std::string_view kDdgiAttribute = "render_pipeline.module.hybrid.attribute.ddgi";
 constexpr std::string_view kDdgiFeedbackAttribute = "render_pipeline.module.hybrid.attribute.ddgi_feedback";
+constexpr std::string_view kDdgiSkyAssistAttribute = "render_pipeline.module.hybrid.attribute.ddgi_sky_assist";
 constexpr std::string_view kCaveAmbientBrightnessAttribute =
     "render_pipeline.module.hybrid.attribute.cave_ambient_brightness";
 constexpr std::string_view kWaterEffectStrengthAttribute =
@@ -55,6 +56,7 @@ constexpr uint32_t kLightingFlagTransparentSunShadows = 1u << 0u;
 constexpr uint32_t kLightingFlagSoftShadows = 1u << 1u;
 constexpr uint32_t kLightingFlagRayReconstruction = 1u << 2u;
 constexpr uint32_t kLightingFlagDdgi = 1u << 3u;
+constexpr uint32_t kLightingFlagDdgiSkyAssist = 1u << 4u;
 
 struct DdgiStats {
     uint32_t traced = 0;
@@ -754,6 +756,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     bool softShadows = true;
     bool ddgi = false;
     bool ddgiFeedback = false;
+    bool ddgiSkyAssist = false;
     float caveAmbientBrightness = 1.0f;
     float waterEffectStrength = 1.0f;
     hybrid_core::HybridDebugView debugView = hybrid_core::HybridDebugView::Off;
@@ -777,6 +780,9 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     if (const std::string *v = valueOf(kDdgiFeedbackAttribute)) {
         ddgiFeedback = (*v == kTrue);
     }
+    if (const std::string *v = valueOf(kDdgiSkyAssistAttribute)) {
+        ddgiSkyAssist = (*v == kTrue);
+    }
     if (const std::string *v = valueOf(kCaveAmbientBrightnessAttribute)) {
         parseClampedFloat(*v, kMinCaveAmbientBrightness, kMaxCaveAmbientBrightness, caveAmbientBrightness);
     }
@@ -796,6 +802,7 @@ void HybridModule::setAttributes(int attributeCount, std::vector<std::string> &a
     softShadows_.store(softShadows, std::memory_order_relaxed);
     ddgi_.store(ddgi, std::memory_order_relaxed);
     ddgiFeedback_.store(ddgiFeedback, std::memory_order_relaxed);
+    ddgiSkyAssist_.store(ddgiSkyAssist, std::memory_order_relaxed);
     caveAmbientBrightness_.store(caveAmbientBrightness, std::memory_order_relaxed);
     waterEffectStrength_.store(waterEffectStrength, std::memory_order_relaxed);
     debugView_.store(static_cast<uint32_t>(debugView), std::memory_order_relaxed);
@@ -830,6 +837,11 @@ bool HybridModule::setRuntimeAttribute(const std::string &key, const std::string
     if (key == kSoftShadowsAttribute) {
         if (value != kTrue && value != kFalse) return false;
         softShadows_.store(value == kTrue, std::memory_order_relaxed);
+        return true;
+    }
+    if (key == kDdgiSkyAssistAttribute) {
+        if (value != kTrue && value != kFalse) return false;
+        ddgiSkyAssist_.store(value == kTrue, std::memory_order_relaxed);
         return true;
     }
     if (key == kDdgiFeedbackAttribute) {
@@ -904,6 +916,7 @@ void HybridModule::build() {
     ddgiWasActive_ = false;
     ddgiWasRequested_ = false;
     ddgiFeedbackActive_ = false;
+    ddgiSkyAssistActive_ = false;
     ddgiReadbacks_ = 0;
     ddgiResets_ = 0;
     ddgiAtlas_.reset();
@@ -1941,6 +1954,12 @@ void HybridModule::render(HybridModuleContext &context) {
     const bool runDdgi = ddgiRequested && hasGeometryTables;
     const bool feedback = runDdgi && ddgiFeedback_.load(std::memory_order_relaxed);
     const bool feedbackChanged = feedback != ddgiFeedbackActive_;
+    const bool skyAssist = runDdgi && ddgiSkyAssist_.load(std::memory_order_relaxed);
+    if (skyAssist) lightingFlags |= kLightingFlagDdgiSkyAssist;
+    if (skyAssist != ddgiSkyAssistActive_ || runDdgi != ddgiWasActive_) {
+        radiante::out() << "[HybridSkyAssist] enabled=" << (skyAssist ? 1 : 0) << std::endl;
+        ddgiSkyAssistActive_ = skyAssist;
+    }
     if (runDdgi) lightingFlags |= kLightingFlagDdgi;
     if (ddgiRequested != ddgiWasRequested_ || runDdgi != ddgiWasActive_ || feedbackChanged) {
         radiante::out() << "[HybridDDGI] enabled=" << (runDdgi ? 1 : 0)

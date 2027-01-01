@@ -58,6 +58,7 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
     Boolean pendingHybridSoftShadows;
     Boolean pendingHybridDdgi;
     Boolean pendingHybridDdgiFeedback;
+    Boolean pendingHybridDdgiSkyAssist;
     int pendingChunkThreads = Options.chunkBuildingThreads;
     int pendingChunkBatchSize = Options.chunkBuildingBatchSize;
     int pendingChunkTotalBatches = Options.chunkBuildingTotalBatches;
@@ -206,6 +207,7 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         this.pendingHybridSoftShadows = previous.pendingHybridSoftShadows;
         this.pendingHybridDdgi = previous.pendingHybridDdgi;
         this.pendingHybridDdgiFeedback = previous.pendingHybridDdgiFeedback;
+        this.pendingHybridDdgiSkyAssist = previous.pendingHybridDdgiSkyAssist;
         this.pendingChunkThreads = previous.pendingChunkThreads;
         this.pendingChunkBatchSize = previous.pendingChunkBatchSize;
         this.pendingChunkTotalBatches = previous.pendingChunkTotalBatches;
@@ -700,6 +702,7 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
         this.pendingHybridSoftShadows = Boolean.TRUE;
         this.pendingHybridDdgi = Boolean.FALSE;
         this.pendingHybridDdgiFeedback = Boolean.FALSE;
+        this.pendingHybridDdgiSkyAssist = Boolean.FALSE;
         this.pendingChunkAuto = true;
         syncChunkAuto();
         this.pendingCollectEmission = true;
@@ -985,6 +988,11 @@ abstract class SettingsChoices extends VersionCompat.DrawnScreen {
             changed |= PipelineSettings.setModuleValue(Pipeline.HYBRID_MODULE_NAME,
                 Pipeline.HYBRID_DDGI_FEEDBACK_ATTR,
                 this.pendingHybridDdgiFeedback ? "render_pipeline.true" : "render_pipeline.false");
+        }
+        if (this.pendingHybridDdgiSkyAssist != null) {
+            changed |= PipelineSettings.setModuleValue(Pipeline.HYBRID_MODULE_NAME,
+                Pipeline.HYBRID_DDGI_SKY_ASSIST_ATTR,
+                this.pendingHybridDdgiSkyAssist ? "render_pipeline.true" : "render_pipeline.false");
         }
         if (this.pendingDebugView != null) {
             changed |= Pipeline.setDebugView(this.pendingDebugView);

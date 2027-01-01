@@ -352,6 +352,7 @@ void testConfigOverridesAndValidation() {
     CHECK(!hybrid_core::applySceneParamOverride(params, "debug.view=invalid_view", err));
     CHECK(!hybrid_core::applySceneParamOverride(params, "debug.view=indirect", err));
     CHECK(!hybrid_core::applySceneParamOverride(params, "debug.view=probes", err));
+    CHECK(!hybrid_core::applySceneParamOverride(params, "debug.view=sky_assist", err));
     CHECK(!hybrid_core::applySceneParamOverride(params, "local_light.max_rays=9", err));
     CHECK(!hybrid_core::applySceneParamOverride(params, "shadow.soft=maybe", err));
     CHECK(!hybrid_core::applySceneParamOverride(params, "cluster.active_mask=invalid", err));
@@ -829,11 +830,13 @@ void testFrameContractHelpers() {
             {"cluster_density", hybrid_core::HybridDebugView::ClusterDensity},
             {"indirect", hybrid_core::HybridDebugView::Indirect},
             {"probes", hybrid_core::HybridDebugView::Probes},
+            {"sky_assist", hybrid_core::HybridDebugView::SkyAssist},
         };
         CHECK(static_cast<uint32_t>(hybrid_core::HybridDebugView::LocalLight) == 7u);
         CHECK(static_cast<uint32_t>(hybrid_core::HybridDebugView::ClusterDensity) == 8u);
         CHECK(static_cast<uint32_t>(hybrid_core::HybridDebugView::Indirect) == 9u);
         CHECK(static_cast<uint32_t>(hybrid_core::HybridDebugView::Probes) == 10u);
+        CHECK(static_cast<uint32_t>(hybrid_core::HybridDebugView::SkyAssist) == 11u);
         for (const auto &[name, expected] : kViews) {
             CHECK(hybrid_core::parseHybridDebugView(name, view) && view == expected);
             CHECK(hybrid_core::hybridDebugViewName(expected) == name);

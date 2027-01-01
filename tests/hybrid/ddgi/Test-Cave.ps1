@@ -3,11 +3,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RenderLab,
-    [Parameter(Mandatory)][string]$OutDir
+    [Parameter(Mandatory)][string]$OutDir,
+    [switch]$Feedback
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $RenderLab).Path
+$feedbackArgs = @()
+if ($Feedback) { $feedbackArgs += '--ddgi-feedback' }
 $root = [IO.Path]::GetFullPath($OutDir, $PWD.Path)
 if (Test-Path -LiteralPath $root) { throw "Use a fresh output directory ($root)." }
 $scene = Join-Path $root 'scene'
@@ -74,9 +77,11 @@ $manifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath "$scene/manifest
 & $exe validate --scene $scene
 if ($LASTEXITCODE) { throw 'Invalid passage.' }
 $frames = @(0,10,16,31,39,40,47,48,63,79,80,87,88,95,111,117,127)
-& $exe replay --scene $scene --ddgi --require-renderer hybrid --dump-frames ($frames -join ',') --out $out
+& $exe replay --scene $scene --ddgi --require-renderer hybrid @feedbackArgs --dump-frames ($frames -join ',') --out $out
 if ($LASTEXITCODE) { throw 'Passage replay failed.' }
 $run = Get-Content -Raw -LiteralPath "$out/run.json" | ConvertFrom-Json
+$enabled = $run.PSObject.Properties['ddgiFeedback'] -and $run.ddgiFeedback
+if ($enabled -ne $Feedback.IsPresent) { throw 'Unexpected DDGI feedback mode.' }
 if (!$run.ddgi -or $run.frameGeneration -or $run.activeRenderer -ne 'hybrid' -or $run.framesRendered -ne 128 -or
     $run.eventsApplied -ne 35 -or $run.resolution.width -ne 1280 -or $run.resolution.height -ne 720) {
     throw 'Unexpected passage replay parameters.'

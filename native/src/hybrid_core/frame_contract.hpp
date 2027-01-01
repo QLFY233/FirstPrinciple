@@ -29,6 +29,7 @@ enum class HybridDebugView : uint32_t {
     ClusterDensity = 8u,
     Indirect = 9u,
     Probes = 10u,
+    SkyAssist = 11u,
 };
 
 inline bool parseHybridSunShadowMode(std::string_view text, HybridSunShadowMode &out) noexcept {
@@ -97,6 +98,10 @@ inline bool parseHybridDebugView(std::string_view text, HybridDebugView &out) no
         out = text == "indirect" ? HybridDebugView::Indirect : HybridDebugView::Probes;
         return true;
     }
+    if (text == "sky_assist") {
+        out = HybridDebugView::SkyAssist;
+        return true;
+    }
     return false;
 }
 
@@ -113,6 +118,7 @@ inline std::string_view hybridDebugViewName(HybridDebugView view) noexcept {
         case HybridDebugView::ClusterDensity: return "cluster_density";
         case HybridDebugView::Indirect: return "indirect";
         case HybridDebugView::Probes: return "probes";
+        case HybridDebugView::SkyAssist: return "sky_assist";
     }
     return "off";
 }

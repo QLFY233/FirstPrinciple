@@ -12,6 +12,7 @@ const uint HYBRID_LIGHTING_FLAG_TRANSPARENT_SUN_SHADOWS = 1u << 0u;
 const uint HYBRID_LIGHTING_FLAG_SOFT_SHADOWS = 1u << 1u;
 const uint HYBRID_LIGHTING_FLAG_RAY_RECONSTRUCTION = 1u << 2u;
 const uint HYBRID_LIGHTING_FLAG_DDGI = 1u << 3u;
+const uint HYBRID_LIGHTING_FLAG_DDGI_SKY_ASSIST = 1u << 4u;
 
 const uint HYBRID_DEBUG_OFF = 0u;
 const uint HYBRID_DEBUG_ALBEDO = 1u;
@@ -24,6 +25,7 @@ const uint HYBRID_DEBUG_LOCAL_LIGHT = 7u;
 const uint HYBRID_DEBUG_CLUSTER_DENSITY = 8u;
 const uint HYBRID_DEBUG_INDIRECT = 9u;
 const uint HYBRID_DEBUG_PROBES = 10u;
+const uint HYBRID_DEBUG_SKY_ASSIST = 11u;
 
 const float HYBRID_MAX_ENCODED_EMISSION = 16.0;
 const float HYBRID_INV_PI = 0.31830988618;
@@ -148,7 +150,7 @@ vec3 hybridShadeSurface(vec3 albedo,
             skyFill = mix(skyFill, skyBaseColor * mix(0.08, 0.42, dayFactor), 0.25);
         }
         vec3 openSkyAmbient = mix(groundFill, skyFill, N.y * 0.5 + 0.5);
-        vec3 sealedCaveFloor = vec3(0.0025, 0.0028, 0.0038) * (ddgiEnabled ? 0.0 : clamp(caveAmbientScale, 0.0, 10.0));
+        vec3 sealedCaveFloor = vec3(0.0025, 0.0028, 0.0038) * clamp(caveAmbientScale, 0.0, 10.0);
         ambient = albedo * mix(sealedCaveFloor, openSkyAmbient, skyFactor);
     } else if (skyType == 0u) {
         // Nether hemisphere ambient.
@@ -162,12 +164,9 @@ vec3 hybridShadeSurface(vec3 albedo,
         ambient = albedo * mix(botFill, topFill, N.y * 0.5 + 0.5);
     }
 
-    // Signed confidence selects one grid level. A valid black sample is still authoritative.
-    // Missing probes retain sky-light occlusion, without adding the stylized cave floor.
-    if (ddgiEnabled) {
-        if (indirectLight.w != 0.0) ambient = indirectLight.rgb;
-        else if (skyType != 1u) ambient *= skyFactor;
-    }
+    // Resolve supplies either probe light or the separately enabled sky estimate
+    // on missing cells. A valid black sample is always authoritative.
+    if (ddgiEnabled) ambient = indirectLight.rgb;
 
     float emitVal = max(emission, 0.0);
     // Glowing texels self-dominate instead of catching full sunlight/local light on top of their emission (pt_material).

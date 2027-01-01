@@ -187,6 +187,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::atomic<bool> softShadows_{true};
     std::atomic<bool> ddgi_{false};
     std::atomic<bool> ddgiFeedback_{false};
+    std::atomic<bool> ddgiSkyAssist_{false};
     std::atomic<float> caveAmbientBrightness_{1.0f};
     std::atomic<float> waterEffectStrength_{1.0f};
     std::atomic<uint32_t> debugView_{static_cast<uint32_t>(hybrid_core::HybridDebugView::Off)};
@@ -262,6 +263,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     bool ddgiWasActive_ = false;
     bool ddgiWasRequested_ = false;
     bool ddgiFeedbackActive_ = false;
+    bool ddgiSkyAssistActive_ = false;
     uint32_t ddgiReadbacks_ = 0;
     uint32_t ddgiResets_ = 0;
     uint32_t ddgiPreviousSky_ = ~0u;

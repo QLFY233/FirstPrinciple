@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- With Hybrid DDGI enabled, surfaces without valid probes no longer receive automatic ambient fill. **Sky Light Assist** under Advanced lighting can add a little sky light on these surfaces in the Overworld after a visibility check. It is off by default. The `sky_assist` debug view isolates the added light.
 - Hybrid has an experimental **Indirect Light (DDGI)** switch under Lighting. It replaces ambient fill with one bounce of diffuse lighting. Enable **Multiple Diffuse Bounces** in Advanced to estimate extra bounces using previous probe updates. Both switches are off by default.
 - On Linux with an NVIDIA card the game no longer closes at start-up, right after `Enabling optional FeatureSet`. NVIDIA's DLSS library needs more stack than Java gives the game on Linux; it is now called with enough. Until you update, the Java argument `-Xss4M` does the same.
 

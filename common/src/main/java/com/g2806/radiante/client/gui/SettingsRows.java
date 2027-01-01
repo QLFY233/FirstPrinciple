@@ -469,7 +469,7 @@ abstract class SettingsRows extends SettingsUpscalerRows {
         if (hybrid() && Pipeline.getHybridModule() != null) {
             group("hybrid_style");
             addRows(hybridDdgiOption(), tunable(Tunable.HYBRID_CAVE_AMBIENT, false));
-            addAdvanced(hybridDdgiFeedbackOption());
+            addAdvanced(hybridDdgiFeedbackOption(), hybridDdgiSkyAssistOption());
         }
         group("light_sources");
         addAdvanced(
@@ -699,6 +699,21 @@ abstract class SettingsRows extends SettingsUpscalerRows {
             tooltip("options.radiante.hybrid_ddgi_feedback"),
             this.pendingHybridDdgiFeedback,
             value -> this.pendingHybridDdgiFeedback = value);
+    }
+
+    private OptionInstance<Boolean> hybridDdgiSkyAssistOption() {
+        String stored = PipelineSettings.getModuleValue(Pipeline.HYBRID_MODULE_NAME,
+            Pipeline.HYBRID_DDGI_SKY_ASSIST_ATTR);
+        if (stored == null) {
+            return null;
+        }
+        if (this.pendingHybridDdgiSkyAssist == null) {
+            this.pendingHybridDdgiSkyAssist = "render_pipeline.true".equals(stored);
+        }
+        return OptionInstance.createBoolean("options.radiante.hybrid_ddgi_sky_assist",
+            tooltip("options.radiante.hybrid_ddgi_sky_assist"),
+            this.pendingHybridDdgiSkyAssist,
+            value -> this.pendingHybridDdgiSkyAssist = value);
     }
 
     private OptionInstance<Boolean> hybridSoftShadowsOption() {

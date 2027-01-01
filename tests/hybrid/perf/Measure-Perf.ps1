@@ -183,8 +183,11 @@ $records = @(foreach ($entry in $plan.entries) {
     if ($ddgiMode -ne 'Default' -or $yaml -match 'module\.hybrid\.attribute\.ddgi\s') {
         $settings.ddgi = 'render_pipeline.' + $ddgiEnabled.ToString().ToLowerInvariant()
     }
-    if ($feedback -or ($ddgiEnabled -and $yaml -match 'module\.hybrid\.attribute\.ddgi_feedback\s')) {
+    if ($feedback -or ($ddgiMode -ne 'Default' -and $yaml -match 'module\.hybrid\.attribute\.ddgi_feedback\s')) {
         $settings.ddgi_feedback = 'render_pipeline.' + $feedback.ToString().ToLowerInvariant()
+    }
+    if ($ddgiMode -ne 'Default' -and $yaml -match 'module\.hybrid\.attribute\.ddgi_sky_assist\s') {
+        $settings.ddgi_sky_assist = 'render_pipeline.false'
     }
     foreach ($key in $settings.Keys) {
         $field = [regex]::Match($yaml,"(?m)module\.hybrid\.attribute\.$key\s+type: [^\r\n]+\s+value: '?([^'\s]+)'?\r?$")
@@ -216,6 +219,7 @@ $records = @(foreach ($entry in $plan.entries) {
     }
     if ($to.truncated -ne 'false' -or $to.dropped -ne '0') { throw "Truncated recording $label" }
     $body = $log.Substring($start[0].Index,$stop[0].Index-$start[0].Index)
+    if ($body -match '\[HybridSkyAssist\] enabled=1') { throw "Sky assist active in $label" }
     if ($ddgiEnabled) {
         $ddgiStates = [regex]::Matches($before,'\[HybridDDGI\] enabled=[^\r\n]+')
         $expectedState = "[HybridDDGI] enabled=1 requested=1 ready=1 size=$expectedSize"

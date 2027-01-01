@@ -9,7 +9,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $dir = (Resolve-Path -LiteralPath $Directory).Path
-$ddgi = (Get-Content -Raw -LiteralPath "$dir/steps.txt").Contains('.ddgi:render_pipeline.true')
+$steps = Get-Content -Raw -LiteralPath "$dir/steps.txt"
+$ddgi = $steps.Contains('.ddgi:render_pipeline.true')
+$assist = $steps.Contains('.ddgi_sky_assist:render_pipeline.true')
 Add-Type -AssemblyName System.Drawing
 
 function Read-DdgiPixels([string]$Name) {
@@ -123,6 +125,7 @@ $cornell = [ordered]@{
 $rows = @(
     $views = @('final')
     if ($ddgi) { $views += 'indirect','probes' }
+    if ($assist) { $views += 'sky_assist' }
     foreach ($view in $views) {
         Measure-DdgiGroup @('d03_dark','d03_lamp','d03_extinguished','d03_open','d03_shut') $view $room
         Measure-DdgiGroup @('d03b_dark','d03b_lamp','d03b_extinguished') $view $room
@@ -130,6 +133,13 @@ $rows = @(
     }
     Measure-DdgiGroup @('d04_gray','d04_color','d04_gray_again') albedo $cornell
     Measure-DdgiGroup @('d04_gray','d04_color') depth $cornell
+    if ($assist) {
+        # Two equal patches on the same white wall. The right patch is under a roof.
+        $far = [ordered]@{ exposed=770,460,885,520; roofed=1035,460,1150,520 }
+        foreach ($view in 'final','probes','indirect','sky_assist','albedo','depth') {
+            Measure-DdgiGroup @('assist_off','assist_on') $view $far
+        }
+    }
 )
 if (!$NoExport) { $rows | Export-Csv -LiteralPath "$dir/measurements.csv" }
 $sample = @{}
@@ -160,6 +170,30 @@ foreach ($label in 'd03_dark','d03_lamp','d03_extinguished','d03_open','d03_shut
             $probe = $sample["${label}_probes/$region"]
             if ($probe.GreenDominant + $probe.BlueDominant -eq 0) { throw "No probe coverage for $label/$region" }
         }
+    }
+    if ($assist -and $sample["${label}_sky_assist/frame"].Luma -ne 0) {
+        throw "Unexpected sky estimate on a covered room surface at $label"
+    }
+}
+
+if ($assist) {
+    foreach ($region in 'exposed','roofed') {
+        foreach ($state in 'on','off') {
+            $coverage = $sample["assist_${state}_probes/$region"]
+            if ($coverage.RedDominant -ne $coverage.Pixels -or $sample["assist_${state}_indirect/$region"].Luma -ne 0) {
+                throw "The distant receiver has probe evidence at $region"
+            }
+        }
+        if ($sample["assist_on_albedo/$region"].MaxDelta -gt 1 -or $sample["assist_on_depth/$region"].MaxDelta -gt 1) {
+            throw "Distant receiver geometry or material changed at $region"
+        }
+        if ($sample["assist_off_sky_assist/$region"].Luma -ne 0) { throw "Sky estimate survived deactivation at $region" }
+    }
+    if ($sample['assist_on_sky_assist/roofed'].Luma -ne 0 -or $sample['assist_on_final/roofed'].MaxDelta -gt 1) {
+        throw 'Sky estimate leaked through the roof'
+    }
+    if ($sample['assist_on_sky_assist/exposed'].Luma -le 0 -or $sample['assist_on_final/exposed'].DeltaLuma -le 0) {
+        throw 'No sky estimate on the exposed far receiver'
     }
 }
 
@@ -200,6 +234,7 @@ $colors = foreach ($region in $cornell.Keys) {
 if (!$NoExport) { $colors | Export-Csv -LiteralPath "$dir/d04-color.csv" }
 if ($ColorReport) { return $colors }
 $rows | Where-Object {
+    $_.Shot -like 'assist_on_*' -or
     ($_.Shot -like 'd03*' -and $_.Region -eq 'frame') -or
     ($_.Shot -like 'd04_color*' -and $_.Region -match '_(box|floor)$')
 } | Select-Object Shot,Region,Luma,DeltaLuma,DeltaRedMinusGreen,RGB_MAE,MaxDelta

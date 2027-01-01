@@ -22,6 +22,8 @@
 
 **Rebotes Múltiples de Luz Difusa** (Avanzado) usa los últimos resultados de las sondas para estimar rebotes adicionales. Consume más tiempo de GPU y los cambios de luz pueden verse con retraso. Esta opción está desactivada por defecto. Al desactivar DDGI, el control se bloquea y conserva tu elección para cuando vuelvas a activarlo.
 
+**Apoyo de Luz del Cielo** (Avanzado) está desactivado por defecto. Con DDGI activo, las superficies sin sondas válidas ya no reciben luz ambiental de forma automática. Activa esta opción para añadir un poco de luz a esas superficies en el mundo principal. La luz del cielo de Minecraft limita el aporte y un rayo adicional comprueba si hay obstáculos. La luz de bloques no influye. Las superficies con sondas válidas conservan su iluminación. Al desactivar DDGI se conserva tu elección. La vista de depuración `sky_assist` muestra solo la luz que añade esta opción.
+
 ## Cambiar la luz en la mano
 
 Cambiar la luz efectiva de cualquiera de las manos borra una vez el historial del reductor de ruido y del escalador,

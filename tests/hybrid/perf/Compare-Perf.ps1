@@ -7,6 +7,11 @@ $right = Get-Content -LiteralPath "$After/report.json" -Raw | ConvertFrom-Json -
 $left = if ($Before) { Get-Content -LiteralPath "$Before/report.json" -Raw | ConvertFrom-Json -AsHashtable } else { $right }
 if ($left.schema -ne 'radiante.hybrid.perf/1' -or $right.schema -ne $left.schema -or
     $left.route -ne $right.route -or $left.seed -ne $right.seed) { throw 'Incompatible benchmark schema or route' }
+$beforeGi = if ($left.ddgi -in 'On','Feedback') { $left.ddgi } else { 'Off' }
+$afterGi = if ($right.ddgi -in 'On','Feedback') { $right.ddgi } else { 'Off' }
+if ($beforeGi -ne $afterGi -and $left.jar -ne $right.jar) {
+    throw 'Measure a DDGI setting change on the same build.'
+}
 
 function Get-Median([double[]]$Values) {
     [array]::Sort($Values)
@@ -49,6 +54,7 @@ $deltas = @(foreach ($group in ($right.results | Group-Object { "$($_.scene)/$($
     $change=[math]::Round(($b.meanMs/$a.meanMs-1)*100,2)
     $tail=[math]::Round(($b.p99Ms/$a.p99Ms-1)*100,2)
     $note = if (!$Before) { 'mode_comparison' }
+        elseif ($beforeGi -ne $afterGi) { 'ddgi_comparison' }
         elseif ($a.rounds -lt 3 -or $b.rounds -lt 3 -or @($all | Where-Object { $_.frame.seconds -lt 30 }).Count) { 'exploratory' }
         elseif ($change -gt 5 -or $tail -gt 10) { 'retest' } else { 'within_threshold' }
     $passDelta = [ordered]@{}
@@ -62,6 +68,6 @@ $deltas = @(foreach ($group in ($right.results | Group-Object { "$($_.scene)/$($
 })
 if (!$deltas.Count) { throw 'Need both modes for a within-run comparison' }
 $file = if ($Before) { 'versions' } else { 'modes' }
-@{ beforeSha=$left.sha; afterSha=$right.sha; route=$right.route; differences=$deltas } |
+@{ beforeSha=$left.sha; afterSha=$right.sha; beforeDdgi=$beforeGi; afterDdgi=$afterGi; route=$right.route; differences=$deltas } |
     ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$After/$file.json"
 $deltas | Format-Table scene, fpsDelta, meanChangePct, p99ChangePct, assessment

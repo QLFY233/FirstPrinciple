@@ -3,11 +3,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RenderLab,
-    [Parameter(Mandatory)][string]$OutDir
+    [Parameter(Mandatory)][string]$OutDir,
+    [switch]$Feedback
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $RenderLab).Path
+$feedbackArgs = @()
+if ($Feedback) { $feedbackArgs += '--ddgi-feedback' }
 $root = [IO.Path]::GetFullPath($OutDir, $PWD.Path)
 if (Test-Path -LiteralPath $root) { throw "Choose a fresh output directory for this run ($root)." }
 $scene = Join-Path $root 'scene'
@@ -18,9 +21,11 @@ $frames = @(0,15,16,31,47,48,63,64,79,95,96,111,112,127,128,143,144,159,160,175,
 if ($LASTEXITCODE) { throw 'Could not create the M5 fixture.' }
 & $exe validate --scene $scene
 if ($LASTEXITCODE) { throw 'Invalid fixture.' }
-& $exe replay --scene $scene --require-renderer hybrid --ddgi --dump-frames ($frames -join ',') --out $out
+& $exe replay --scene $scene --require-renderer hybrid --ddgi @feedbackArgs --dump-frames ($frames -join ',') --out $out
 if ($LASTEXITCODE) { throw 'DDGI replay failed.' }
 $run = Get-Content -Raw -LiteralPath "$out/run.json" | ConvertFrom-Json
+$enabled = $run.PSObject.Properties['ddgiFeedback'] -and $run.ddgiFeedback
+if ($enabled -ne $Feedback.IsPresent) { throw 'Unexpected DDGI feedback mode.' }
 if (!$run.ddgi -or $run.frameGeneration -or $run.activeRenderer -ne 'hybrid' -or $run.framesRendered -ne 256 -or
     $run.eventsApplied -ne 27 -or $run.resolution.width -ne 1280 -or $run.resolution.height -ne 720) {
     throw 'Unexpected renderer, frame range, event count or dimensions.'

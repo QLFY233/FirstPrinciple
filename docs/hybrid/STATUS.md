@@ -6,13 +6,13 @@
 
 | 字段 | 当前值 |
 |---|---|
-| 当前里程碑 | M0–M4 已通过（M3d 的 DLSS 对照待补）· **M5 单跳 DDGI 离屏回归通过，游戏内接入中** |
+| 当前里程碑 | M0–M4 已通过（M3d 的 DLSS 对照待补）· **M5 单跳 DDGI 已接入，离屏多次反弹通过，实机彩墙待验收** |
 | 当前任务 | [M5 采光和间接光](experiments/20261231-M5-ddgi-renderlab.md)，双室、洞口、真实区块已离屏回放。游戏画质基线仍为 [M4](experiments/20261231-M4-lighting-regression.md)，[Hybrid RR 四档对照](experiments/20261231-hybrid-rr-gpu.md)已完成。 |
 | 成品目标 | Hybrid 默认最高画质，可调性能与风格 · RTX 5060 Laptop · 原生 1080p · RD=12 · 关 FG 真实平均 **≥ 100 FPS**（完整画面待验收，见[预算](guides/architecture-and-pipeline.md)与[采样规则](guides/renderlab-and-testing.md)） |
 | 开发仓库 / 分支 | `QLFY233/FirstPrinciple`（公开，所有者于 2026-12-29 授权） / `hybrid/dev` |
 | 上游锁定基线 | `Gabrieli2806/Radiante` @ `mc/26.4` (`8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`) |
-| 最后通过的轻量 RenderLab CI | Run [53031443051](https://github.com/QLFY233/FirstPrinciple/actions/runs/53031443051) · SHA `2b2e004d965ceb88cca4484efdf30a88c9751658`（13 文件校验，双室、洞口、开窗移动灯和真实区块通过） |
-| 最后通过的全量 Fabric CI | Run [53030634024](https://github.com/QLFY233/FirstPrinciple/actions/runs/53030634024) · SHA `1e81ccca0f085d2fa804b7a997fe84a45a9014db`（原生构建、CPU 测试、PT 着色器矩阵、Java 测试、打包与本地验包通过） |
+| 最后通过的轻量 RenderLab CI | Run [53066656837](https://github.com/QLFY233/FirstPrinciple/actions/runs/53066656837) · SHA `69dbe9cca3514cdda1078c81d881200703ddf185`（13 文件校验，双室、洞口、持灯和真实区块的单跳与多次反弹对照通过） |
+| 最后通过的全量 Fabric CI | Run [53066653471](https://github.com/QLFY233/FirstPrinciple/actions/runs/53066653471) · SHA `69dbe9cca3514cdda1078c81d881200703ddf185`（含多次反弹设置，打包与本地验包通过） |
 | 可回退基线 | `99b024859cd89d732a60068bc3d3777fe82123f2`（M4b 活跃簇裁剪、可见性缓存、RT 软影与降噪通过） / `18d4d43ae359bb70aa694713972c37ab5a608535`（M4a 局部直接光与 RT 硬影通过） / `cae1cf6d26d2086947b309aa7d819f038b0e1da1`（固定双层树冠通过） / `0750471f6e70355e1a7943d647e29948437ecd39`（M3 全部通过 + 7 项实机体验修复） / `e1aacb557dfe902ff8887bc990da9e315e87d209`（M3c T17 通过） / `92912ae30d4bc5cc6b5db893a03ff766009f3482`（M3c T16 通过） / `11860d47918eb02e05a9eb70f563b0a6550309e4`（M3b 全部通过） / `7b27dc74eda9d22fdcdd66d4eb633834ad9e7052`（M3a 全部通过） / `837f0d75f5280d00febf17b52b90f7bc2e658647`（M2 验收通过） / `8dfb2a7ed42e5d85160aebf2b907ea65d414aa47`（纯净上游） |
 | 本机测试硬件 | Win11 26300 · Ryzen 9 7845HX · 16 GB RAM · **RTX 5060 Laptop GPU**（API `1.4.351`, drv `617.14`, `7899 MiB` VRAM, budget `7131 MiB`, `timestampPeriod 1.0 ns`, RayQuery/AS/BDA 全支持）+ AMD Radeon 610M · Vulkan Loader `1.4.341.0` · Java `25.0.1 LTS` |
 | 最后更新日期 | `2027-01-01` |
@@ -90,7 +90,7 @@
 
 ## 下一步 · M5（采光与间接光 DDGI）
 
-将探针更新和查询接入 `HybridModule`，默认关闭。先在固定曝光下对照 `d03`、`d03b`、`d04`，再验证主路线。继续解决移动灯连续全量失效和树冠缺样，复测双室、洞口与真实快照，并按[渲染指南](guides/rendering-and-lod.md)独立验证多跳和受限暗部辅助。
+固定曝光复核多次反弹的游戏画面和 d04 色溢，独立测试缺样区天空光辅助。按[渲染指南](guides/rendering-and-lod.md)继续验证主路线、树冠缺样和控件切换。
 
 
 [通用渲染与天气设计决策](experiments/20261230-weather-rendering-principles.md)已将无场景标签的 RenderLab 验收纳入计划。[天气与体积云](guides/weather-and-clouds.md)覆盖原版天气约束、立体积雨云和分阶段优化。云与云影零硬件光追，雾仅近景精细光束可追加限额查询。均待实现，末地天空风格待定，云雾、晴雨和灯海增量尚未实测。

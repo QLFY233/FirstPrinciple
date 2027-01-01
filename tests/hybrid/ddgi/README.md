@@ -3,13 +3,17 @@
 仅使用已经按仓库、提交、Run ID 和逐文件 SHA-256 校验过的 Windows RenderLab 包。脚本要求 PowerShell 7.2+、Windows 和支持 Ray Query 的 Vulkan 设备，不使用 Java、游戏进程或个人存档。
 
 ```powershell
-$runId = '53031443051'
+$runId = '53066656837'
 $exe = (Get-ChildItem -Path "downloads/$runId" -Filter renderlab.exe -Recurse).FullName
 $out = "results/renderlab/m5-$(Get-Date -Format yyyyMMdd-HHmmss)"
 ./tests/hybrid/ddgi/Test-Ddgi.ps1 -RenderLab $exe -OutDir $out
 ./tests/hybrid/ddgi/Test-Cave.ps1 -RenderLab $exe -OutDir "$out/cave"
 ./tests/hybrid/ddgi/Test-MovingLight.ps1 -RenderLab $exe -OutDir "$out/mixed"
 ./tests/hybrid/ddgi/Measure-Coverage.ps1 -Directory "$out/ddgi" | Format-Table
+./tests/hybrid/ddgi/Test-Ddgi.ps1 -RenderLab $exe -OutDir "$out/feedback" -Feedback
+./tests/hybrid/ddgi/Test-Cave.ps1 -RenderLab $exe -OutDir "$out/feedback/cave" -Feedback
+./tests/hybrid/ddgi/Test-MovingLight.ps1 -RenderLab $exe -OutDir "$out/feedback/mixed" -Feedback
+./tests/hybrid/ddgi/Compare-Feedback.ps1 -Single $out -Feedback "$out/feedback" | Format-Table
 ```
 
 脚本要求新的输出目录，先生成并严格校验 256 帧的 `m5-ddgi` 夹具，再回放 27 个事件。通过 `replay --ddgi` 启用单跳漫反射，关闭时保留原来的常量环境光。保存的 `effective-config.json` 可直接传给下次 `replay --config`。场景和事件沿用 `.rlscene` v1，未新增场景分类。
@@ -41,6 +45,12 @@ CSV 的 `probesTraced` 和 `probesDisabled` 每帧合计 2,048。`probesRelocate
 
 `Measure-Coverage.ps1` 读取回放的相机、反向深度和浮点层，输出 `coverage.csv`。非天空像素中没有置信度的点分为近层范围内、仅中层范围内、两层之外和边界不确定四组。边界预留 0.016 格覆盖法线偏移与浮点误差。范围统计不能证明具体射线的遮挡原因。
 
+## 多次漫反射
+
+使用 `replay --ddgi --ddgi-feedback` 启用。默认关闭。每次探针更新只从上一批已完成的探针读取间接光，按命中面的传输率及漫反射率衰减。反馈反射率上限为 0.95。环境与局部灯的反馈保持分离。首帧、换墙、封窗或切换算法时没有旧样本，持灯移动时不延用旧局部光。
+
+`Compare-Feedback.ps1` 检查同一构建的两次回放。两组须有相同的场景、事件和着色器哈希。逐帧比较抽样的深度、反照率和探针图，冷启动与环境重置帧还要比较完整浮点间接光。指定的稳定光照帧必须有额外的地板反弹，密闭无光与隔墙接收区不能出现残光。输出 `feedback-comparison.csv`。开关灯后的复用检查、换色和洞口测试仍然适用。
+
 ## S04 洞口
 
-`Test-Cave.ps1` 独立生成 128 帧通道序列。它延长合成盒体，将相机朝向 +X 并从洞外移动到深处，全程关闭直射太阳。第 40 帧封口，第 48–79 帧持灯往返，第 80 帧灭灯，第 88 帧重新打开入口，第 96 帧起原路退回。脚本检查进出相同位置的深度哈希、天空梯度、持灯反弹和密闭时零残光。该测试不覆盖游戏内动态对象、原版亮度辅助或多跳反馈。
+`Test-Cave.ps1` 独立生成 128 帧通道序列。它延长合成盒体，将相机朝向 +X 并从洞外移动到深处，全程关闭直射太阳。第 40 帧封口，第 48–79 帧持灯往返，第 80 帧灭灯，第 88 帧重新打开入口，第 96 帧起原路退回。脚本检查进出相同位置的深度哈希、天空梯度、持灯反弹和密闭时零残光。该测试不覆盖游戏内动态对象或原版亮度辅助。

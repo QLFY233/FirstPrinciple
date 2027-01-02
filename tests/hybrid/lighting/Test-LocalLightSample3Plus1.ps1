@@ -15,7 +15,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $exe = (Resolve-Path -LiteralPath $RenderLab).Path
-$root = [IO.Path]::GetFullPath($OutDir, $PWD.Path)
+$root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 if (Test-Path -LiteralPath $root) {
     throw "Use a fresh output directory ($root)."
 }
@@ -674,7 +674,12 @@ if (-not $SkipLegacyRegression) {
     Write-Host '=== [5/5] Full P0-1 + Visibility Cache Regression Protection (Test-FullLightReference.ps1) ==='
     $p01Script = Join-Path $PSScriptRoot 'Test-FullLightReference.ps1'
     $p01Out = Join-Path $root 'p0-1-regression'
-    & $p01Script -RenderLab $exe -OutDir $p01Out
+    $pwshExe = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($pwshExe) {
+        & $pwshExe.Source -NoProfile -File $p01Script -RenderLab $exe -OutDir $p01Out | Out-Host
+    } else {
+        & $p01Script -RenderLab $exe -OutDir $p01Out
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Regression Test-FullLightReference.ps1 failed with exit $LASTEXITCODE"
     }

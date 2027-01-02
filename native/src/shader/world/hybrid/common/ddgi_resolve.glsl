@@ -55,52 +55,105 @@ vec4 resolveLevel(uint level, vec3 p, vec3 n, bool history, out vec3 localFlux) 
     vec3 f = fract(g);
     vec3 flux = vec3(0);
     float total = 0.0;
-    vec2 uv = octUV(n);
-    // A thin cutout can hide every corner on the facing side of a coarse
-    // cell. Only when both grids would miss, test the nearest probe beyond
-    // each face with a wider tent. Never mix this ring with valid corners.
-    for (int corner = 0; corner < 14; ++corner) {
-        if (corner == 8 && (level == 0u || total > 1e-6)) break;
-        ivec3 off = (ivec3(corner) >> ivec3(0, 1, 2)) & 1;
-        if (corner >= 8) {
-            off = ivec3(step(vec3(0.5), f));
-            off[(corner - 8) / 2] = (corner & 1) == 0 ? -1 : 2;
-        }
-        ivec3 cell = base + off;
-        if (corner >= 8 && (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, ddgiSize)))) continue;
-        uint i = level * ddgiCount + uint(cell.x + 24 * (cell.y + 12 * cell.z));
-        uint id;
-        bool hasLocal;
-        if (history) {
+    if (history) {
+        // Multi-bounce feedback only inspects the 8 cell corners (no 6-probe
+        // outer ring). Rank valid corners by scalar weight and accept at most
+        // the top 2 visibility-verified probes to cut ray queries without leaks.
+        float weights[8];
+        uint validMask = 0u;
+        for (int corner = 0; corner < 8; ++corner) {
+            weights[corner] = 0.0;
+            ivec3 off = (ivec3(corner) >> ivec3(0, 1, 2)) & 1;
+            ivec3 cell = base + off;
+            uint i = level * ddgiCount + uint(cell.x + 24 * (cell.y + 12 * cell.z));
             uint source = grid.previous[i];
             if ((source & 0x40000000u) == 0u) continue;
-            id = source & 0x3fffffffu;
-            hasLocal = (source & 0x80000000u) != 0u;
-        } else {
+            uint id = source & 0x3fffffffu;
+            vec4 move = probes[id].offsetValid;
+            if (move.w == 0.0) continue;
+            vec3 delta = ddgiCenter(i) + move.xyz - p;
+            float d = max(length(delta), 1e-5);
+            vec3 dir = delta / d;
+            vec3 tri = mix(1.0 - f, f, vec3(off));
+            float w = tri.x * tri.y * tri.z * max(dot(n, dir), 0.0);
+            if (w <= 1e-6) continue;
+            vec2 moments = sampleMoments(id, octUV(-dir));
+            float variance = max(moments.y - moments.x * moments.x, 1e-4);
+            float excess = max(d - moments.x, 0.0);
+            float vis = variance / (variance + excess * excess);
+            w *= vis * vis * vis;
+            if (w < 1e-6) continue;
+            weights[corner] = w;
+            validMask |= 1u << uint(corner);
+        }
+        if (validMask == 0u) return vec4(0);
+        vec2 uv = octUV(n);
+        uint accepted = 0u;
+        while (validMask != 0u && accepted < 2u) {
+            int best = -1;
+            float w = 0.0;
+            for (int c = 0; c < 8; ++c) {
+                if ((validMask & (1u << uint(c))) != 0u && weights[c] > w) {
+                    w = weights[c];
+                    best = c;
+                }
+            }
+            if (best < 0) break;
+            validMask &= ~(1u << uint(best));
+            ivec3 off = (ivec3(best) >> ivec3(0, 1, 2)) & 1;
+            ivec3 cell = base + off;
+            uint i = level * ddgiCount + uint(cell.x + 24 * (cell.y + 12 * cell.z));
+            uint source = grid.previous[i];
+            uint id = source & 0x3fffffffu;
+            vec4 move = probes[id].offsetValid;
+            vec3 delta = ddgiCenter(i) + move.xyz - p;
+            float d = max(length(delta), 1e-5);
+            vec3 dir = delta / d;
+            if (!visible(p, dir, d)) continue;
+            bool hasLocal = ((source & 0x80000000u) != 0u) && DDGI_CLUSTER.activeLightCount != 0u;
+            flux += w * sampleDiffuse(id, uv, false, false);
+            if (hasLocal) localFlux += w * sampleDiffuse(id, uv, false, true);
+            total += w;
+            ++accepted;
+        }
+    } else {
+        vec2 uv = octUV(n);
+        // A thin cutout can hide every corner on the facing side of a coarse
+        // cell. Only when both grids would miss, test the nearest probe beyond
+        // each face with a wider tent. Never mix this ring with valid corners.
+        for (int corner = 0; corner < 14; ++corner) {
+            if (corner == 8 && (level == 0u || total > 1e-6)) break;
+            ivec3 off = (ivec3(corner) >> ivec3(0, 1, 2)) & 1;
+            if (corner >= 8) {
+                off = ivec3(step(vec3(0.5), f));
+                off[(corner - 8) / 2] = (corner & 1) == 0 ? -1 : 2;
+            }
+            ivec3 cell = base + off;
+            if (corner >= 8 && (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, ddgiSize)))) continue;
+            uint i = level * ddgiCount + uint(cell.x + 24 * (cell.y + 12 * cell.z));
             uvec2 entry = grid.lookup[i];
             if (entry.y == 0u) continue;
-            id = entry.x;
-            hasLocal = grid.localSamples[i] != 0u;
+            uint id = entry.x;
+            bool hasLocal = grid.localSamples[i] != 0u;
+            vec4 move = probes[id].offsetValid;
+            if (move.w == 0.0) continue;
+            vec3 delta = ddgiCenter(i) + move.xyz - p;
+            float d = max(length(delta), 1e-5);
+            vec3 dir = delta / d;
+            vec3 tri = mix(1.0 - f, f, vec3(off));
+            if (corner >= 8) tri = 1.0 - 0.5 * abs(vec3(off) - f);
+            float w = tri.x * tri.y * tri.z * max(dot(n, dir), 0.0);
+            if (w <= 1e-6) continue;
+            vec2 moments = sampleMoments(id, octUV(-dir));
+            float variance = max(moments.y - moments.x * moments.x, 1e-4);
+            float excess = max(d - moments.x, 0.0);
+            float vis = variance / (variance + excess * excess);
+            w *= vis * vis * vis;
+            if (w < 1e-6 || !visible(p, dir, d)) continue;
+            hasLocal = hasLocal && DDGI_CLUSTER.activeLightCount != 0u;
+            flux += w * sampleDiffuse(id, uv, hasLocal, false);
+            total += w;
         }
-        vec4 move = probes[id].offsetValid;
-        if (move.w == 0.0) continue;
-        vec3 delta = ddgiCenter(i) + move.xyz - p;
-        float d = max(length(delta), 1e-5);
-        vec3 dir = delta / d;
-        vec3 tri = mix(1.0 - f, f, vec3(off));
-        if (corner >= 8) tri = 1.0 - 0.5 * abs(vec3(off) - f);
-        float w = tri.x * tri.y * tri.z * max(dot(n, dir), 0.0);
-        if (w <= 1e-6) continue;
-        vec2 moments = sampleMoments(id, octUV(-dir));
-        float variance = max(moments.y - moments.x * moments.x, 1e-4);
-        float excess = max(d - moments.x, 0.0);
-        float vis = variance / (variance + excess * excess);
-        w *= vis * vis * vis;
-        if (w < 1e-6 || !visible(p, dir, d)) continue;
-        hasLocal = hasLocal && DDGI_CLUSTER.activeLightCount != 0u;
-        flux += w * sampleDiffuse(id, uv, !history && hasLocal, false);
-        if (history && hasLocal) localFlux += w * sampleDiffuse(id, uv, false, true);
-        total += w;
     }
     if (total <= 1e-6) {
         localFlux = vec3(0);

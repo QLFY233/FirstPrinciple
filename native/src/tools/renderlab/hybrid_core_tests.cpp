@@ -1738,7 +1738,7 @@ void testP01LocalLightReferenceContractAndFixtures() {
             l.posRange = glm::vec4(1.8f * std::cos(angle), 2.0f + 1.8f * std::sin(angle), -2.0f, 16.0f);
             l.colorRadius = glm::vec4(6.0f, 5.0f, 4.0f, 0.10f);
             l.flagsAndKind = hybrid_core::packHybridLightFlags(
-                hybrid_core::HybridLocalLightKind::BlockPoint,
+                hybrid_core::HybridLocalLightKind::BlockPointLight,
                 hybrid_core::HybridLocalLightFalloff::Flame, 0u, 1u);
             l.priorityBias = 1.0f;
             const glm::vec3 c = hybrid_core::evalHybridLocalLightUnshadowedCpu(l, surfPos, N, V, albedo, roughness, 0.0f);

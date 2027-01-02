@@ -92,65 +92,6 @@ bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiHit h
     return true;
 }
 
-bool ddgiReplayInterpolationBlocker(rayQueryEXT rq) {
-    uint instance = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-    uint base = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false) * 3u;
-    uvec4 addr = ddgiSections.addresses[instance];
-    DdgiReplayVertices vb = DdgiReplayVertices(addr.xy);
-    DdgiReplayIndices ib = DdgiReplayIndices(addr.zw);
-    DdgiReplayVertex a = vb.vertices[ib.indices[base]];
-    uint flags = a.colorTextureMaterialFlags.w;
-    if ((flags & DDGI_CUTOUT) == 0u) return true;
-
-    DdgiReplayVertex b = vb.vertices[ib.indices[base + 1u]];
-    DdgiReplayVertex c = vb.vertices[ib.indices[base + 2u]];
-    vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-    vec3 w = vec3(1.0 - bc.x - bc.y, bc);
-    uint texId = a.colorTextureMaterialFlags.y;
-    float alpha = 1.0;
-    if ((flags & DDGI_USE_TEXTURE) != 0u && texId < 64u) {
-        vec2 uv = a.normalYZUv.zw * w.x + b.normalYZUv.zw * w.y + c.normalYZUv.zw * w.z;
-        alpha = textureLod(uTextures[nonuniformEXT(texId)], uv, 0.0).a;
-    }
-    if ((flags & DDGI_USE_COLOR) != 0u) {
-        float ca = unpackUnorm4x8(a.colorTextureMaterialFlags.x).a * w.x
-                 + unpackUnorm4x8(b.colorTextureMaterialFlags.x).a * w.y
-                 + unpackUnorm4x8(c.colorTextureMaterialFlags.x).a * w.z;
-        alpha *= ca;
-    }
-    return alpha >= 0.5;
-}
-
-bool ddgiInterpolationVisible(vec3 origin, vec3 dir, float maxT) {
-    if (maxT <= 0.0001) return true;
-    rayQueryEXT rq;
-    rayQueryInitializeEXT(
-        rq, uTopLevelAS,
-        gl_RayFlagsNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-        0xffu, origin, 0.0001, dir, maxT);
-    uint candidates = 0u;
-    bool blocked = false;
-    bool overflow = false;
-    while (rayQueryProceedEXT(rq)) {
-        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
-        if (ddgiReplayInterpolationBlocker(rq)) {
-            rayQueryConfirmIntersectionEXT(rq);
-            blocked = true;
-            break;
-        }
-        if (++candidates >= 64u) {
-            overflow = true;
-            break;
-        }
-    }
-    if (blocked) return false;
-    if (overflow) {
-        DdgiHit hit;
-        return !ddgiFindSurface(origin, dir, maxT, DDGI_INTERPOLATION, hit);
-    }
-    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
-}
-
 const uint DDGI_SHADOW = DDGI_TRANSPORT;
 #define DDGI_CLUSTER uCluster
 #define DDGI_CLUSTERS uClusters

@@ -1,0 +1,84 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#define RADIANTE_NO_FLOAT64 1
+#include "common/shared.hpp"
+#include "util/alpha_mode.glsl"
+#include "util/color_space.glsl"
+#include "world/hybrid/common/hybrid_material.glsl"
+#include "world/hybrid/common/hybrid_local_light.glsl"
+#include "world/hybrid/common/hybrid_ray_inputs.glsl"
+#define DDGI_GRID_BINDING 31
+#define DDGI_ATLAS_BINDING 32
+#include "world/hybrid/common/ddgi_grid.glsl"
+#include "world/hybrid/common/hybrid_ddgi_trace.glsl"
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 33) writeonly buffer DdgiLighting {
+    vec4 indirect[];
+};
+layout(std430, set = 0, binding = 37) readonly buffer DdgiFallbackQueue {
+    uint dispatchX;
+    uint dispatchY;
+    uint dispatchZ;
+    uint count;
+    uint pixels[];
+} fallback;
+
+#include "world/hybrid/common/ddgi_resolve.glsl"
+
+// Missing probes only. Matches hybrid_ddgi_resolve.comp for zero-weight edge fallbacks.
+vec3 missingSkyEstimate(vec3 p, vec3 n, vec3 albedo, float skyLight) {
+    if (skyUBO.skyType != 1u || skyLight <= 0.0 || n.y <= -0.65) return vec3(0.0);
+    vec3 dir = normalize(vec3(0.0, 1.0, 0.0) + 0.65 * n);
+    vec3 visibility = ddgiVisibility(p, dir, hybridUBO.jitterAndBias.w);
+    if (all(lessThanEqual(visibility, vec3(0.0)))) return vec3(0.0);
+    vec3 sun = length(skyUBO.sunDirection) > 1e-6 ? normalize(skyUBO.sunDirection) : vec3(0.0, 1.0, 0.0);
+    vec3 sky = hybridSkyRadiance(dir, skyUBO.baseColor, skyUBO.horizonColor, sun,
+                                 skyUBO.skyType, skyUBO.rainGradient, false);
+    float weight = 0.2 * pow(clamp(skyLight, 0.0, 1.0), 1.6) * max(dot(n, dir), 0.0);
+    return albedo * clamp(sky * visibility * weight, vec3(0.0), vec3(0.06));
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= fallback.count) return;
+    uvec2 size = uvec2(hybridUBO.width, hybridUBO.height);
+    if (idx >= size.x * size.y) return;
+
+    uint packed = fallback.pixels[idx];
+    uvec2 px = uvec2(packed & 0xffffu, packed >> 16u);
+    if (any(greaterThanEqual(px, size))) return;
+
+    uint outIdx = px.y * size.x + px.x;
+    uint matWord = texelFetch(uMaterialIdTex, ivec2(px), 0).r;
+    float depth = texelFetch(uDepthTex, ivec2(px), 0).r;
+    if ((matWord & 0xffffu) == 0u || depth <= 0.0) {
+        indirect[outIdx] = vec4(0.0);
+        return;
+    }
+
+    bool hand = (matWord & HYBRID_MAT_FLAG_HAND) != 0u;
+    vec2 ndc = (vec2(px) + 0.5) / vec2(size) * 2.0 - 1.0;
+    vec3 p = hybridRasterPosition(ndc, depth, hand);
+    if (hand) {
+        vec3 eye = worldUBO.cameraEffectedViewMatInv[3].xyz;
+        vec3 toHand = p - eye;
+        float d = length(toHand);
+        hybridClampHand(eye, p, toHand, d);
+    }
+    vec3 normal = texelFetch(uNormalRoughnessTex, ivec2(px), 0).xyz;
+    vec3 n = length(normal) > 1e-6 ? normalize(normal) : vec3(0.0, 1.0, 0.0);
+    vec3 albedo = texelFetch(uAlbedoEmissionTex, ivec2(px), 0).rgb * (1.0 - hybridUnpackMetallic(matWord));
+    vec3 receiver = p + n * 0.015;
+    vec4 sampleGi = ddgiResolve(receiver, n, albedo);
+    if (sampleGi.w == 0.0 && (hybridUBO.lightingFlags & HYBRID_LIGHTING_FLAG_DDGI_SKY_ASSIST) != 0u &&
+        (matWord & (HYBRID_MAT_FLAG_HAND | HYBRID_MAT_FLAG_DYNAMIC_MOTION)) == 0u) {
+        sampleGi.rgb = missingSkyEstimate(receiver, n, albedo, hybridUnpackSkyLight(matWord));
+    }
+    indirect[outIdx] = sampleGi;
+}

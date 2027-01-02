@@ -70,6 +70,9 @@ class Buffers : public SharedObject<Buffers> {
     // The incident light meter: the ray generation shader writes one sample per cell of a 16 x 16 grid each frame,
     // tone mapping's exposure pass reads them (metering mode "incident"). Shared by both modules, made on first use.
     std::shared_ptr<gpu::DeviceLocalBuffer> lightMeterBuffer();
+    // Marks the incident light meter to be zeroed on the next upload before any shader reads it (first creation,
+    // renderer switch, or pipeline close).
+    void requestLightMeterClear();
 
   private:
     glm::vec3 lastSunDirection_{0.0f};
@@ -102,6 +105,7 @@ class Buffers : public SharedObject<Buffers> {
     std::ranlux48 seedEngine_;
     std::uniform_int_distribution<int32_t> seedDistribution_;
     std::shared_ptr<gpu::DeviceLocalBuffer> lightMeter_;
+    bool lightMeterNeedsClear_ = false;
 
     struct QueuedUpload {
         std::shared_ptr<gpu::DeviceLocalBuffer> buffer;

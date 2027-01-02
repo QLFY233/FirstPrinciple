@@ -31,7 +31,9 @@ class ImageProbe {
     struct Slot {
         std::shared_ptr<gpu::HostVisibleBuffer> buffer;
         std::vector<Copy> copies;
-        size_t meter = 0; // where the light meter's two last vectors are (exposure.comp)
+        size_t meter = 0;    // where the light meter's samples, daylight and bedrockMeter are (exposure.comp)
+        size_t exposure = 0; // where ToneMappingModuleExposureData is copied when a tone mapping module is present
+        bool hasExposure = false;
     };
 
     void report(Slot &slot);

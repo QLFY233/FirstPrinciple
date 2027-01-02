@@ -102,6 +102,17 @@ void registerWorldModule() {
         name, std::pair<uint32_t, uint32_t>{Module::inputImageNum, Module::outputImageNum});
 }
 
+Pipeline::RendererKind detectRendererKind(const WorldPipelineBlueprint &blueprint,
+                                          const std::shared_ptr<ShaderPack> &shaderPack) {
+    if (shaderPack != nullptr) {
+        return shaderPack->shaderPack().flux ? Pipeline::RendererKind::Flux : Pipeline::RendererKind::PathTracing;
+    }
+    if (blueprint.attributesOf(HybridModule::NAME) != nullptr) {
+        return Pipeline::RendererKind::Hybrid;
+    }
+    return Pipeline::RendererKind::Other;
+}
+
 } // namespace
 
 // ---- WorldPipelineBlueprint
@@ -325,6 +336,9 @@ void WorldPipeline::init(std::shared_ptr<Framework> framework, std::shared_ptr<P
     if (loadShaderPack(framework, activeBlueprint)) {
         radiante::out() << "[Rebuild] shader pack " << msSince(initStart) << " ms" << std::endl;
     }
+
+    // Switching renderers invalidates shared metering and exposure history before modules acquire kept buffers.
+    pipeline->onRendererSelected(detectRendererKind(activeBlueprint, shaderPack_));
 
     // Last to first: a module's outputs are the images the modules after it read, already made at the size those
     // need, and it makes the inputs that no module made yet.
@@ -756,6 +770,7 @@ void Pipeline::recreate(std::shared_ptr<Framework> framework) {
         // The pipeline this replaces is closed and its successor is not whole: frames draw no world until a build
         // succeeds.
         retainer.retain(std::exchange(worldPipeline_, nullptr));
+        activeRenderer_ = RendererKind::None;
         failure = std::current_exception();
     }
 
@@ -771,6 +786,12 @@ void Pipeline::close() {
     }
     for (auto &[name, release] : worldModuleStaticPreCloser) release();
     keptBuffers_.clear();
+    activeRenderer_ = RendererKind::None;
+    if (auto *renderer = Renderer::try_instance()) {
+        if (auto buffers = renderer->buffers()) {
+            buffers->requestLightMeterClear();
+        }
+    }
 }
 
 std::shared_ptr<PipelineContext> Pipeline::acquirePipelineContext(std::shared_ptr<FrameworkContext> context) {
@@ -804,6 +825,18 @@ Pipeline::keptBuffer(Framework &framework, const std::string &name, VkDeviceSize
                                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     }
     return kept;
+}
+
+void Pipeline::onRendererSelected(RendererKind renderer) {
+    if (activeRenderer_ != renderer) {
+        keptBuffers_.clear();
+        if (auto *instance = Renderer::try_instance()) {
+            if (auto buffers = instance->buffers()) {
+                buffers->requestLightMeterClear();
+            }
+        }
+        activeRenderer_ = renderer;
+    }
 }
 
 // ---- PipelineContext

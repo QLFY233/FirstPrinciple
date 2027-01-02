@@ -1,6 +1,7 @@
 #include "prism/render/image_probe.hpp"
 
 #include "prism/render/buffers.hpp"
+#include "prism/render/modules/world/tone_mapping/tone_mapping_module.hpp"
 #include "prism/render/pipeline.hpp"
 #include "prism/render/render_framework.hpp"
 #include "prism/render/renderer.hpp"
@@ -89,8 +90,20 @@ void ImageProbe::record(Framework &framework,
         slot.copies.push_back({i, width, height, {image->width(), image->height()}, image->vkFormat(), size});
         size += (static_cast<size_t>(width) * height * texel.channels * texel.bytes + 15) & ~size_t(15);
     }
+    std::shared_ptr<gpu::DeviceLocalBuffer> exposureBuffer;
+    for (const auto &module : pipeline.worldModules()) {
+        if (auto toneMapping = std::dynamic_pointer_cast<ToneMappingModule>(module)) {
+            exposureBuffer = toneMapping->exposureBuffer();
+            break;
+        }
+    }
     slot.meter = size;
     size += kMeterBytes;
+    slot.exposure = size;
+    slot.hasExposure = exposureBuffer != nullptr && exposureBuffer->size() >= sizeof(ToneMappingModuleExposureData);
+    if (slot.hasExposure) {
+        size += sizeof(ToneMappingModuleExposureData);
+    }
     if (slot.buffer == nullptr || slot.buffer->size() < size) {
         slot.buffer = gpu::HostVisibleBuffer::create(framework.vma(), framework.device(), size,
                                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -113,6 +126,11 @@ void ImageProbe::record(Framework &framework,
     const VkBufferCopy meter{0, slot.meter, kMeterBytes};
     vkCmdCopyBuffer(commandBuffer.vkCommandBuffer(), Renderer::instance().buffers()->lightMeterBuffer()->vkBuffer(),
                     slot.buffer->vkBuffer(), 1, &meter);
+    if (slot.hasExposure) {
+        const VkBufferCopy exposureCopy{0, slot.exposure, sizeof(ToneMappingModuleExposureData)};
+        vkCmdCopyBuffer(commandBuffer.vkCommandBuffer(), exposureBuffer->vkBuffer(), slot.buffer->vkBuffer(), 1,
+                        &exposureCopy);
+    }
     commandBuffer.memoryBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                 VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
 }
@@ -135,8 +153,27 @@ void ImageProbe::report(Slot &slot) {
         std::ofstream file(folder / (numbered + "meter.raw"), std::ios::binary | std::ios::trunc);
         file.write(reinterpret_cast<const char *>(data + slot.meter), static_cast<std::streamsize>(kMeterSamples));
     }
-    log << "[Probe] metered " << meter[4] << " stops, curve " << meter[5] << ", day " << meter[0] << ", held at " << meter[1]
-        << "\n";
+    double weightSum = 0.0;
+    uint32_t nonZeroCells = 0;
+    for (uint32_t i = 0; i < 256; i++) {
+        float sample[4];
+        std::memcpy(sample, data + slot.meter + static_cast<size_t>(i) * sizeof(sample), sizeof(sample));
+        if (std::isfinite(sample[3])) {
+            weightSum += sample[3];
+            if (sample[3] > 0.0f) nonZeroCells++;
+        }
+    }
+    log << "[Probe] metered " << meter[4] << " stops, curve " << meter[5] << ", day " << meter[0] << ", held at "
+        << meter[1] << ", weightSum " << weightSum << ", nonZeroCells " << nonZeroCells << "/256, daylight.zw "
+        << meter[2] << " " << meter[3] << ", bedrockMeter.zw " << meter[6] << " " << meter[7];
+    if (slot.hasExposure) {
+        ToneMappingModuleExposureData exposure{};
+        std::memcpy(&exposure, data + slot.exposure, sizeof(exposure));
+        log << ", exposure " << exposure.exposure << ", avgLogLum " << exposure.avgLogLum;
+    } else {
+        log << ", exposure n/a, avgLogLum n/a";
+    }
+    log << "\n";
     for (const Copy &copy : slot.copies) {
         const Texel texel = texelOf(copy.format);
         double sum[4] = {};
@@ -185,4 +222,5 @@ void ImageProbe::report(Slot &slot) {
     }
     log << std::flush;
     slot.copies.clear();
+    slot.hasExposure = false;
 }

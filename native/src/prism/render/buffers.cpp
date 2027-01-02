@@ -153,14 +153,23 @@ void Buffers::performQueuedUpload() {
     const std::shared_ptr<gpu::CommandBuffer> &commandBuffer = context->uploadCommandBuffer;
 
     std::scoped_lock lock(mutex_);
-    if (importantUploads_.empty()) return;
+    const bool clearLightMeter = lightMeterNeedsClear_ && lightMeter_ != nullptr;
+    if (importantUploads_.empty() && !clearLightMeter) return;
 
-    // Earlier transfers out of these buffers finish before they are overwritten.
+    // Earlier transfers out of these buffers (and earlier shader or probe uses of the light meter) finish before they
+    // are overwritten.
     uploadBarriers_.clear();
     for (const auto &upload : importantUploads_) {
         uploadBarriers_.push_back(bufferBarrier(upload.buffer->vkBuffer(), queueFamily, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                                                 VK_ACCESS_2_MEMORY_READ_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                                                 VK_ACCESS_2_MEMORY_WRITE_BIT));
+    }
+    if (clearLightMeter) {
+        const VkPipelineStageFlags2 meterStages = gpu::Device::tracingStages() | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        constexpr VkAccessFlags2 meterAccess = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                                               VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        uploadBarriers_.push_back(bufferBarrier(lightMeter_->vkBuffer(), queueFamily, meterStages, meterAccess,
+                                                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT));
     }
     recordBarriers(commandBuffer->vkCommandBuffer(), uploadBarriers_);
 
@@ -170,6 +179,10 @@ void Buffers::performQueuedUpload() {
         } else {
             upload.buffer->uploadToBuffer(commandBuffer);
         }
+    }
+    if (clearLightMeter) {
+        vkCmdFillBuffer(commandBuffer->vkCommandBuffer(), lightMeter_->vkBuffer(), 0, VK_WHOLE_SIZE, 0);
+        lightMeterNeedsClear_ = false;
     }
 
     // World geometry feeds acceleration structure builds and ray tracing, and the stages that read it as plain data.
@@ -184,6 +197,13 @@ void Buffers::performQueuedUpload() {
     for (const auto &upload : importantUploads_) {
         uploadBarriers_.push_back(bufferBarrier(upload.buffer->vkBuffer(), queueFamily, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                                                 readWrite, worldReaders, readWrite));
+    }
+    if (clearLightMeter) {
+        const VkPipelineStageFlags2 meterReaders = gpu::Device::tracingStages() | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        constexpr VkAccessFlags2 meterReaderAccess =
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+        uploadBarriers_.push_back(bufferBarrier(lightMeter_->vkBuffer(), queueFamily, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                                VK_ACCESS_2_TRANSFER_WRITE_BIT, meterReaders, meterReaderAccess));
     }
     recordBarriers(commandBuffer->vkCommandBuffer(), uploadBarriers_);
     importantUploads_.clear();
@@ -402,6 +422,12 @@ std::shared_ptr<gpu::DeviceLocalBuffer> Buffers::lightMeterBuffer() {
                                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        lightMeterNeedsClear_ = true;
     }
     return lightMeter_;
+}
+
+void Buffers::requestLightMeterClear() {
+    std::scoped_lock lock(mutex_);
+    lightMeterNeedsClear_ = true;
 }

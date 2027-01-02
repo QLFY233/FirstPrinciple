@@ -176,6 +176,14 @@ struct WorldPipelineContext : public SharedObject<WorldPipelineContext> {
 // Owns the world pipeline across rebuilds, and the registry of the modules a pipeline can be made of.
 class Pipeline : public SharedObject<Pipeline> {
   public:
+    enum class RendererKind {
+        None,
+        PathTracing,
+        Flux,
+        Hybrid,
+        Other,
+    };
+
     using WorldModuleConstructor =
         std::function<std::shared_ptr<WorldModule>(std::shared_ptr<Framework>, std::shared_ptr<WorldPipeline>)>;
 
@@ -229,6 +237,9 @@ class Pipeline : public SharedObject<Pipeline> {
     // eye has come to is in one; starting over, it flashed and took seconds to settle.
     std::shared_ptr<gpu::DeviceLocalBuffer>
     keptBuffer(Framework &framework, const std::string &name, VkDeviceSize size, bool &isNew);
+    // Resets cross-pipeline metering and tone-mapping state when switching between renderers (PT, Flux, Hybrid), while
+    // preserving it across same-renderer rebuilds such as window resizes or setting edits.
+    void onRendererSelected(RendererKind renderer);
 
     bool isRecreationNeeded = false;
 
@@ -244,6 +255,7 @@ class Pipeline : public SharedObject<Pipeline> {
     std::shared_ptr<WorldPipelineBlueprint> worldPipelineBlueprint_;
 
     std::map<std::string, std::shared_ptr<gpu::DeviceLocalBuffer>> keptBuffers_;
+    RendererKind activeRenderer_ = RendererKind::None;
 
     // Shared so that a rebuild can retire the old set whole while frames in flight may still use it.
     std::shared_ptr<std::vector<std::shared_ptr<PipelineContext>>> contexts_;

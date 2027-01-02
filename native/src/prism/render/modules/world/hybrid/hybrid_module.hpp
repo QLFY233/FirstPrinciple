@@ -240,6 +240,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::shared_ptr<gpu::ComputePipeline> lightClusterPipeline_;
     std::shared_ptr<gpu::ComputePipeline> ddgiUpdatePipeline_;
     std::shared_ptr<gpu::ComputePipeline> ddgiResolvePipeline_;
+    std::shared_ptr<gpu::ComputePipeline> ddgiUpsamplePipeline_;
     std::shared_ptr<gpu::ComputePipeline> lightingPipeline_;
     std::shared_ptr<gpu::ComputePipeline> visCacheCommitPipeline_;
     std::shared_ptr<gpu::ComputePipeline> shadowTemporalPipeline_;
@@ -272,6 +273,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     std::unique_ptr<hybrid_core::DdgiGrid::Frame> ddgiUpload_;
     std::shared_ptr<gpu::DeviceLocalBuffer> ddgiAtlas_;
     std::shared_ptr<gpu::DeviceLocalBuffer> ddgiIndirect_;
+    std::shared_ptr<gpu::DeviceLocalBuffer> ddgiIndirectHalf_;
     bool ddgiWasActive_ = false;
     bool ddgiWasRequested_ = false;
     bool ddgiFeedbackActive_ = false;

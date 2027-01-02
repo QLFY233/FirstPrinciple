@@ -1,0 +1,166 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#define RADIANTE_NO_FLOAT64 1
+#include "common/shared.hpp"
+#include "util/alpha_mode.glsl"
+#include "util/color_space.glsl"
+#include "world/hybrid/common/hybrid_material.glsl"
+#include "world/hybrid/common/hybrid_local_light.glsl"
+#include "world/hybrid/common/hybrid_ray_inputs.glsl"
+#define DDGI_GRID_BINDING 31
+#define DDGI_ATLAS_BINDING 32
+#include "world/hybrid/common/ddgi_grid.glsl"
+#include "world/hybrid/common/hybrid_ddgi_trace.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 33) writeonly buffer DdgiLighting {
+    vec4 indirect[];
+};
+layout(std430, set = 0, binding = 36) readonly buffer DdgiLightingHalf {
+    vec4 indirectHalf[];
+};
+
+#include "world/hybrid/common/ddgi_resolve.glsl"
+
+// Missing probes only. Matches hybrid_ddgi_resolve.comp for zero-weight edge fallbacks.
+vec3 missingSkyEstimate(vec3 p, vec3 n, vec3 albedo, float skyLight) {
+    if (skyUBO.skyType != 1u || skyLight <= 0.0 || n.y <= -0.65) return vec3(0.0);
+    vec3 dir = normalize(vec3(0.0, 1.0, 0.0) + 0.65 * n);
+    vec3 visibility = ddgiVisibility(p, dir, hybridUBO.jitterAndBias.w);
+    if (all(lessThanEqual(visibility, vec3(0.0)))) return vec3(0.0);
+    vec3 sun = length(skyUBO.sunDirection) > 1e-6 ? normalize(skyUBO.sunDirection) : vec3(0.0, 1.0, 0.0);
+    vec3 sky = hybridSkyRadiance(dir, skyUBO.baseColor, skyUBO.horizonColor, sun,
+                                 skyUBO.skyType, skyUBO.rainGradient, false);
+    float weight = 0.2 * pow(clamp(skyLight, 0.0, 1.0), 1.6) * max(dot(n, dir), 0.0);
+    return albedo * clamp(sky * visibility * weight, vec3(0.0), vec3(0.06));
+}
+
+void main() {
+    uvec2 px = gl_GlobalInvocationID.xy;
+    uvec2 size = uvec2(hybridUBO.width, hybridUBO.height);
+    if (any(greaterThanEqual(px, size))) return;
+    uint outIdx = px.y * size.x + px.x;
+
+    uint matWord_p = texelFetch(uMaterialIdTex, ivec2(px), 0).r;
+    float depth_p = texelFetch(uDepthTex, ivec2(px), 0).r;
+    if ((matWord_p & 0xffffu) == 0u || depth_p <= 0.0) {
+        indirect[outIdx] = vec4(0.0);
+        return;
+    }
+
+    uvec2 halfSize = (size + 1u) >> 1u;
+    vec3 albedo_p = texelFetch(uAlbedoEmissionTex, ivec2(px), 0).rgb * (1.0 - hybridUnpackMetallic(matWord_p));
+
+    // 25% exact anchor fast path: zero upsampling error and zero extra rays.
+    if ((px.x & 1u) == 0u && (px.y & 1u) == 0u) {
+        uvec2 hp = px >> 1u;
+        vec4 gi = indirectHalf[hp.y * halfSize.x + hp.x];
+        indirect[outIdx] = vec4(albedo_p * gi.rgb, gi.w);
+        return;
+    }
+
+    bool hand_p = (matWord_p & HYBRID_MAT_FLAG_HAND) != 0u;
+    vec2 invSize = 1.0 / vec2(size);
+    vec2 ndc_p = (vec2(px) + 0.5) * invSize * 2.0 - 1.0;
+    vec3 pos_p = hybridRasterPosition(ndc_p, depth_p, hand_p);
+    float linDepth_p = max(-(hybridUBO.rasterView * vec4(pos_p, 1.0)).z, 0.01);
+    vec3 rawN_p = texelFetch(uNormalRoughnessTex, ivec2(px), 0).xyz;
+    vec3 N_p = length(rawN_p) > 1e-6 ? normalize(rawN_p) : vec3(0.0, 1.0, 0.0);
+    uint matKey_p = matWord_p & 0x3ffffu;
+    int skyLight_p = int((matWord_p >> HYBRID_MAT_SKYLIGHT_SHIFT) & 0x3fu);
+    float maxLinDepthDiff = max(0.08, 0.02 * linDepth_p);
+
+    ivec2 baseH = ivec2(px >> 1u);
+    ivec2 halfMax = ivec2(halfSize);
+    ivec2 fullMax = ivec2(size) - ivec2(1);
+
+    vec4 sum0 = vec4(0.0);
+    float wSum0 = 0.0;
+    vec4 sum1 = vec4(0.0);
+    float wSum1 = 0.0;
+    vec3 sumMiss = vec3(0.0);
+    float wSumMiss = 0.0;
+
+    for (int ky = 0; ky < 2; ++ky) {
+        int hy = baseH.y + ky;
+        if (hy >= halfMax.y) continue;
+        for (int kx = 0; kx < 2; ++kx) {
+            int hx = baseH.x + kx;
+            if (hx >= halfMax.x) continue;
+            ivec2 src_k = min(ivec2(hx * 2, hy * 2), fullMax);
+
+            uint matWord_q = texelFetch(uMaterialIdTex, src_k, 0).r;
+            float depth_q = texelFetch(uDepthTex, src_k, 0).r;
+            if ((matWord_q & 0xffffu) == 0u || depth_q <= 0.0) continue;
+            if ((matWord_q & 0x3ffffu) != matKey_p) continue;
+            int skyLight_q = int((matWord_q >> HYBRID_MAT_SKYLIGHT_SHIFT) & 0x3fu);
+            if (abs(skyLight_q - skyLight_p) > 2) continue;
+
+            vec3 rawN_q = texelFetch(uNormalRoughnessTex, src_k, 0).xyz;
+            vec3 N_q = length(rawN_q) > 1e-6 ? normalize(rawN_q) : vec3(0.0, 1.0, 0.0);
+            float ndot = dot(N_p, N_q);
+            if (ndot < 0.90) continue;
+
+            vec2 ndc_q = (vec2(src_k) + 0.5) * invSize * 2.0 - 1.0;
+            vec3 pos_q = hybridRasterPosition(ndc_q, depth_q, hand_p);
+            if (abs(dot(pos_q - pos_p, N_p)) > 0.12) continue;
+            float linDepth_q = max(-(hybridUBO.rasterView * vec4(pos_q, 1.0)).z, 0.01);
+            if (abs(linDepth_q - linDepth_p) > maxLinDepthDiff) continue;
+
+            float wN = ndot * ndot;
+            wN *= wN;
+            wN *= wN;
+            wN *= wN;
+            wN *= wN;
+            vec2 dPx = vec2(src_k - ivec2(px));
+            float w = wN / (1.0 + dot(dPx, dPx));
+
+            vec4 gi_k = indirectHalf[uint(hy) * halfSize.x + uint(hx)];
+            if (gi_k.w > 0.0) {
+                sum0 += gi_k * w;
+                wSum0 += w;
+            } else if (gi_k.w < 0.0) {
+                sum1 += gi_k * w;
+                wSum1 += w;
+            } else {
+                sumMiss += gi_k.rgb * w;
+                wSumMiss += w;
+            }
+        }
+    }
+
+    vec4 outGi;
+    if (wSum0 > 0.0) {
+        outGi = sum0 / wSum0;
+        outGi.w = max(outGi.w, 1e-6);
+    } else if (wSum1 > 0.0) {
+        outGi = sum1 / wSum1;
+        outGi.w = min(outGi.w, -1e-6);
+    } else if (wSumMiss > 0.0) {
+        // Same-plane anchors are all valid probe misses (e.g. far canopy/wall): reuse their
+        // sky-assist instead of re-running 22 failed probe visibility queries on every pixel.
+        outGi = vec4(sumMiss / wSumMiss, 0.0);
+    } else {
+        // True geometric/material/skyLight edge (no anchor passed bilateral constraints): exact fallback.
+        vec3 p = pos_p;
+        if (hand_p) {
+            vec3 eye = worldUBO.cameraEffectedViewMatInv[3].xyz;
+            vec3 toHand = p - eye;
+            float d = length(toHand);
+            hybridClampHand(eye, p, toHand, d);
+        }
+        vec3 receiver = p + N_p * 0.015;
+        outGi = ddgiResolve(receiver, N_p, vec3(1.0));
+        if (outGi.w == 0.0 && (hybridUBO.lightingFlags & HYBRID_LIGHTING_FLAG_DDGI_SKY_ASSIST) != 0u &&
+            (matWord_p & (HYBRID_MAT_FLAG_HAND | HYBRID_MAT_FLAG_DYNAMIC_MOTION)) == 0u) {
+            outGi.rgb = missingSkyEstimate(receiver, N_p, vec3(1.0), hybridUnpackSkyLight(matWord_p));
+        }
+    }
+
+    indirect[outIdx] = vec4(albedo_p * outGi.rgb, outGi.w);
+}

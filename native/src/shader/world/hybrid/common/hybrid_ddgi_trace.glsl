@@ -104,6 +104,67 @@ bool ddgiFindSurface(vec3 origin, vec3 dir, float maxT, uint mode, out DdgiHit h
     return ddgiGameSurface(origin, dir, maxT, mode, hit, unused);
 }
 
+// Binary occlusion for probe interpolation candidates. WORLD_SOLID opaque hits and
+// OMM-resolved cutouts resolve in hardware without invoking this candidate helper.
+bool ddgiGameInterpolationBlocker(rayQueryEXT rq) {
+    uint instance = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+    uint geom = uBlasOffsets.offsets[instance] + rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+    if ((uIndexAddrs.addrs[geom] & ~kCompactAddressTag) == 0ul ||
+        (uMaterialAddrs.addrs[geom] & ~kCompactAddressTag) == 0ul) return true;
+    uint primId = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+    uint flags, texId;
+    loadCandidateMaterialHeader(geom, primId, flags, texId);
+    uint alphaMode = (flags >> HYBRID_SURF_ALPHA_SHIFT) & 0xfu;
+    if (alphaMode == ALPHA_MODE_ADDITIVE || alphaMode == ALPHA_MODE_GLASS_FROST) return false;
+    bool pane = (flags & (HYBRID_SURF_GLASS | HYBRID_SURF_BLEND | HYBRID_SURF_WATER)) != 0u ||
+                alphaMode == ALPHA_MODE_TRANSPARENT;
+    if (pane || alphaMode == ALPHA_MODE_OPAQUE) return true;
+
+    bool useTexture = (flags & HYBRID_SURF_USE_TEXTURE) != 0u && texId < 4096u;
+    bool useColor = (flags & HYBRID_SURF_USE_COLOR) != 0u;
+    vec2 uv;
+    float vertexAlpha;
+    vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+    loadCandidateAlphaInputs(geom, primId, vec3(1.0 - bc.x - bc.y, bc), useTexture, useColor, uv, vertexAlpha);
+    vec4 texel = useTexture ? textureLod(uTextures[nonuniformEXT(texId)], uv, 0.0) : vec4(1.0);
+    float alpha = clamp(texel.a * vertexAlpha, 0.0, 1.0);
+    if (alphaMode == ALPHA_MODE_DECAL) {
+        return decalAlpha(alpha, texel.rgb) >= 0.05;
+    }
+    return alpha >= CUTOUT_ALPHA_THRESHOLD;
+}
+
+bool ddgiInterpolationVisible(vec3 origin, vec3 dir, float maxT) {
+    if (maxT <= 0.0001) return true;
+    uint rayFlags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
+    if (hybridUBO.hasGeometryTables == 0u) {
+        rayFlags |= gl_RayFlagsOpaqueEXT;
+    }
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTopLevelAS, rayFlags, uint(WORLD_MASK), origin, 0.0001, dir, maxT);
+    uint candidates = 0u;
+    bool blocked = false;
+    bool overflow = false;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        if (ddgiGameInterpolationBlocker(rq)) {
+            rayQueryConfirmIntersectionEXT(rq);
+            blocked = true;
+            break;
+        }
+        if (++candidates >= 64u) {
+            overflow = true;
+            break;
+        }
+    }
+    if (blocked) return false;
+    if (overflow) {
+        DdgiHit hit;
+        return !ddgiFindSurface(origin, dir, maxT, DDGI_INTERPOLATION, hit);
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
 #define DDGI_CLUSTER uClusterUBO
 #define DDGI_CLUSTERS uClusters.clusters
 #define DDGI_LIGHTS uLocalLights.lights

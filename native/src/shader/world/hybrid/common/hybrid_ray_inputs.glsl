@@ -159,6 +159,74 @@ void loadCandidateMaterial(uint geomBufIdx,
     }
 }
 
+void loadCandidateMaterialHeader(uint geomBufIdx, uint primId, out uint packedData, out uint textureId) {
+    uint64_t addr = uMaterialAddrs.addrs[geomBufIdx];
+    if ((addr & kCompactAddressTag) != 0ul) {
+        UintBuffer words = UintBuffer(addr & ~kCompactAddressTag);
+        textureId = words.w[0] & 0xFFFFu;
+        packedData = words.w[4];
+    } else {
+        uint i0, i1, i2;
+        loadCandidateIndices(geomBufIdx, primId, i0, i1, i2);
+        UintBuffer words = UintBuffer(addr);
+        uint b0 = i0 * 10u;
+        textureId = words.w[b0 + 1u] & 0xFFFFu;
+        packedData = words.w[b0 + 9u];
+    }
+}
+
+void loadCandidateAlphaInputs(uint geomBufIdx,
+                              uint primId,
+                              vec3 bary,
+                              bool needUv,
+                              bool needColor,
+                              out vec2 uv,
+                              out float vertexAlpha) {
+    uv = vec2(0.0);
+    vertexAlpha = 1.0;
+    if (!needUv && !needColor) {
+        return;
+    }
+    uint i0, i1, i2;
+    loadCandidateIndices(geomBufIdx, primId, i0, i1, i2);
+    uint64_t addr = uMaterialAddrs.addrs[geomBufIdx];
+    if ((addr & kCompactAddressTag) != 0ul) {
+        UintBuffer words = UintBuffer(addr & ~kCompactAddressTag);
+        uint b0 = 5u + i0 * 5u;
+        uint b1 = 5u + i1 * 5u;
+        uint b2 = 5u + i2 * 5u;
+        if (needUv) {
+            vec2 uv0 = vec2(uintBitsToFloat(words.w[b0 + 2u]), uintBitsToFloat(words.w[b0 + 3u]));
+            vec2 uv1 = vec2(uintBitsToFloat(words.w[b1 + 2u]), uintBitsToFloat(words.w[b1 + 3u]));
+            vec2 uv2 = vec2(uintBitsToFloat(words.w[b2 + 2u]), uintBitsToFloat(words.w[b2 + 3u]));
+            uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+        }
+        if (needColor) {
+            float a0 = unpackUnorm4x8(words.w[b0 + 1u]).a;
+            float a1 = unpackUnorm4x8(words.w[b1 + 1u]).a;
+            float a2 = unpackUnorm4x8(words.w[b2 + 1u]).a;
+            vertexAlpha = a0 * bary.x + a1 * bary.y + a2 * bary.z;
+        }
+    } else {
+        UintBuffer words = UintBuffer(addr);
+        uint b0 = i0 * 10u;
+        uint b1 = i1 * 10u;
+        uint b2 = i2 * 10u;
+        if (needUv) {
+            vec2 uv0 = vec2(uintBitsToFloat(words.w[b0 + 3u]), uintBitsToFloat(words.w[b0 + 4u]));
+            vec2 uv1 = vec2(uintBitsToFloat(words.w[b1 + 3u]), uintBitsToFloat(words.w[b1 + 4u]));
+            vec2 uv2 = vec2(uintBitsToFloat(words.w[b2 + 3u]), uintBitsToFloat(words.w[b2 + 4u]));
+            uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+        }
+        if (needColor) {
+            float a0 = unpackUnorm4x8(words.w[b0 + 2u]).a;
+            float a1 = unpackUnorm4x8(words.w[b1 + 2u]).a;
+            float a2 = unpackUnorm4x8(words.w[b2 + 2u]).a;
+            vertexAlpha = a0 * bary.x + a1 * bary.y + a2 * bary.z;
+        }
+    }
+}
+
 // Primary shadow candidates and committed DDGI intersections must agree on cutouts and glass.
 bool hybridShadowSurface(uint geomBufIdx, uint i0, uint i1, uint i2, uint packedData, uint textureId,
                          vec2 uv, vec4 vertexColor, vec3 sunDir, float candT, vec3 objRayDir,

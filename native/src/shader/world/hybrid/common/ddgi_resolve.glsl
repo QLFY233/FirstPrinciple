@@ -40,10 +40,9 @@ vec2 sampleMoments(uint id, vec2 uv) {
 // visibility to the actual relocated center before admitting a contribution.
 bool visible(vec3 p, vec3 dir, float distanceToProbe) {
     if (distanceToProbe <= 0.002) return true;
-    // Share alpha rejection with the update pass. Keep panes as boundaries
-    // here: only the transport rays should apply their spectral transmission.
-    DdgiHit hit;
-    return !ddgiFindSurface(p, dir, distanceToProbe - 0.001, DDGI_INTERPOLATION, hit);
+    // Binary segment visibility against solid blockers and translucent panes.
+    // Ordered spectral transmission stays in the probe update transport rays.
+    return ddgiInterpolationVisible(p, dir, distanceToProbe - 0.001);
 }
 
 vec4 resolveLevel(uint level, vec3 p, vec3 n, bool history, out vec3 localFlux) {

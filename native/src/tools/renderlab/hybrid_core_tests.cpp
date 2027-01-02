@@ -1807,6 +1807,135 @@ void testP01LocalLightReferenceContractAndFixtures() {
     fs::remove_all(baseTmp, ec);
 }
 
+void testP04Sample3Plus1ContractAndFixture() {
+    namespace fs = std::filesystem;
+    using namespace hybrid_core;
+
+    // 1. Parameter validation & JSON round-trip for game-sample3plus1 and sample_alpha.
+    {
+        HybridSceneParams p{};
+        std::string err;
+        CHECK(std::fabs(p.sampleUniformAlpha - kHybridSample3Plus1DefaultAlpha) < 1e-6f);
+        CHECK(applySceneParamOverride(p, "local_light.mode=game-sample3plus1", err));
+        CHECK(p.localLightMode == "game-sample3plus1");
+        CHECK(applySceneParamOverride(p, "local_light.sample_alpha=0.0", err));
+        CHECK(std::fabs(p.sampleUniformAlpha - 0.0f) < 1e-6f);
+        CHECK(applySceneParamOverride(p, "local_light.sample_alpha=1.0", err));
+        CHECK(std::fabs(p.sampleUniformAlpha - 1.0f) < 1e-6f);
+        CHECK(applySceneParamOverride(p, "local_light.sample_alpha=0.25", err));
+        CHECK(std::fabs(p.sampleUniformAlpha - 0.25f) < 1e-6f);
+
+        CHECK(!applySceneParamOverride(p, "local_light.sample_alpha=-0.01", err));
+        CHECK(!applySceneParamOverride(p, "local_light.sample_alpha=1.01", err));
+        CHECK(!applySceneParamOverride(p, "local_light.sample_alpha=nan", err));
+        CHECK(!applySceneParamOverride(p, "local_light.sample_alpha=abc", err));
+
+        const auto j = toJson(p);
+        CHECK(j.contains("local_light.sample_alpha"));
+        CHECK(std::fabs(j["local_light.sample_alpha"].get<float>() - 0.25f) < 1e-6f);
+        CHECK(std::string(hybridProbeSkipReasonName(kHybridProbeSkipNotSampledTail)) == "not_sampled_tail");
+    }
+
+    // 2. Defensive mixture probability normalization, positive lower bound, inverse-weight cap, and exact unbiasedness.
+    {
+        const float alphas[] = {0.0f, 0.25f, 0.5f, 1.0f};
+        const float extremeLumas[5] = {100.0f, 10.0f, 1.0f, 0.05f, 1e-5f};
+        const float visPatterns[3][5] = {
+            {1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, // all visible
+            {0.0f, 0.0f, 0.0f, 0.0f, 1.0f}, // only weakest tail light visible (worst-case occlusion)
+            {0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, // all occluded (must be exact 0)
+        };
+        for (uint32_t m = 2u; m <= 5u; ++m) {
+            for (float alpha : alphas) {
+                float probs[5] = {};
+                computeHybridSample3Plus1TailProbsCpu(extremeLumas, m, alpha, probs);
+                double sumP = 0.0;
+                for (uint32_t t = 0u; t < m; ++t) {
+                    sumP += probs[t];
+                    CHECK(probs[t] > 0.0f);
+                    if (alpha > 0.0f) {
+                        const float minFloor = alpha / static_cast<float>(m);
+                        CHECK(probs[t] >= minFloor - 1e-7f);
+                        const float invWeight = 1.0f / probs[t];
+                        const float maxWeight = static_cast<float>(m) / alpha;
+                        CHECK(invWeight <= maxWeight + 1e-4f);
+                    }
+                }
+                CHECK(std::fabs(sumP - 1.0) < 1e-6);
+
+                // Unbiased expectation check across all visibility patterns (when alpha > 0, no floor clamping).
+                for (const auto &vis : visPatterns) {
+                    double exactSum = 0.0;
+                    double expectedEst = 0.0;
+                    double maxOccludedContrib = 0.0;
+                    for (uint32_t t = 0u; t < m; ++t) {
+                        const double trueC = static_cast<double>(extremeLumas[t]) * static_cast<double>(vis[t]);
+                        exactSum += trueC;
+                        const double sampleContrib = trueC / std::max(static_cast<double>(probs[t]), 1e-6);
+                        expectedEst += static_cast<double>(probs[t]) * sampleContrib;
+                        if (vis[t] == 0.0f) {
+                            maxOccludedContrib = std::max(maxOccludedContrib, std::fabs(sampleContrib));
+                        }
+                    }
+                    CHECK(maxOccludedContrib == 0.0);
+                    if (alpha > 0.0f) {
+                        CHECK(std::fabs(expectedEst - exactSum) <= 1e-4 * std::max(1.0, exactSum));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Validate 'all-occluded' fixture: 8 bright lights behind 1-block solid wall, all in frustum and NdotL > 0.
+    {
+        const fs::path tmpDir = fs::temp_directory_path() / "radiante_p04_all_occluded_test";
+        std::error_code ec;
+        fs::remove_all(tmpDir, ec);
+
+        std::string err;
+        CHECK_MSG(generateLocalLightDiagFixture(tmpDir.string(), "all-occluded", 8u, 16u, err), err);
+        RlValidationReport rep{};
+        CHECK_MSG(validateRlScene(tmpDir.string(), rep, err), err);
+        CHECK(rep.valid);
+        CHECK(rep.frameCount == 16u);
+        CHECK(rep.initialLightCount == 8u);
+
+        RlScene scene{};
+        CHECK_MSG(loadRlScene(tmpDir.string(), scene, err), err);
+        CHECK(scene.initialLights.size() == 8u);
+        const auto &fr0 = scene.frames[0];
+        glm::mat4 viewMat(1.0f), projMat(1.0f);
+        std::memcpy(&viewMat[0][0], fr0.cameraViewMat, 16u * sizeof(float));
+        std::memcpy(&projMat[0][0], fr0.cameraProjMat, 16u * sizeof(float));
+        projMat = normalizeVulkanReverseZProj(projMat);
+        const auto frustum = HybridFrustum::extractVulkan(projMat * viewMat);
+
+        const glm::vec3 surfPosCamRel(0.0f, 0.0f, -8.0f); // (0,2,-4) - eye(0,2,4)
+        const glm::vec3 N(0.0f, 0.0f, 1.0f);
+        const glm::vec3 V(0.0f, 0.0f, 1.0f);
+        const glm::vec3 albedo(0.8f, 0.8f, 0.8f);
+        for (const auto &l : scene.initialLights) {
+            const glm::vec3 relPos(
+                static_cast<float>(l.position[0] - fr0.cameraPos[0]),
+                static_cast<float>(l.position[1] - fr0.cameraPos[1]),
+                static_cast<float>(l.position[2] - fr0.cameraPos[2]));
+            // Strictly behind camera & behind 1-block solid wall at z in [5, 6] (camRel z in [1, 2]).
+            CHECK(relPos.z > 2.5f);
+            CHECK(frustum.intersectsSphere(relPos, l.range));
+            HybridLocalLight gpu{};
+            gpu.posRange = glm::vec4(relPos, l.range);
+            gpu.colorRadius = glm::vec4(l.color[0], l.color[1], l.color[2], l.radius);
+            gpu.flagsAndKind = packHybridLightFlags(
+                HybridLocalLightKind::BlockPointLight, HybridLocalLightFalloff::Flame, 0u, 1u);
+            gpu.priorityBias = 1.0f;
+            const glm::vec3 unshadowed = evalHybridLocalLightUnshadowedCpu(gpu, surfPosCamRel, N, V, albedo, 0.875f, 0.0f);
+            CHECK(hybridLocalLumaCpu(unshadowed) > 1e-3f);
+        }
+
+        fs::remove_all(tmpDir, ec);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1828,6 +1957,7 @@ int main() {
     testDdgiGrid();
     testM5DdgiFixture();
     testP01LocalLightReferenceContractAndFixtures();
+    testP04Sample3Plus1ContractAndFixture();
 
     if (gFailures != 0) {
         std::cerr << "hybrid_core_tests: " << gFailures << " failure(s)\n";

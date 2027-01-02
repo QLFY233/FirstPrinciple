@@ -305,11 +305,20 @@ bool applySceneParamOverride(HybridSceneParams &params,
         return true;
     }
     if (key == "local_light.mode") {
-        if (val != "legacy" && val != "game" && val != "reference") {
-            errorOut = "Invalid local_light.mode (expected 'legacy', 'game', or 'reference'): '" + val + "'.";
+        if (val != "legacy" && val != "game" && val != "reference" && val != "game-sample3plus1") {
+            errorOut = "Invalid local_light.mode (expected 'legacy', 'game', 'reference', or 'game-sample3plus1'): '" + val + "'.";
             return false;
         }
         params.localLightMode = val;
+        return true;
+    }
+    if (key == "local_light.sample_alpha") {
+        float f = 0.0f;
+        if (!parseFloat(val, f) || f < 0.0f || f > 1.0f) {
+            errorOut = "Invalid local_light.sample_alpha (must be in [0, 1]): '" + val + "'.";
+            return false;
+        }
+        params.sampleUniformAlpha = f;
         return true;
     }
     if (key == "local_light.max_rays") {
@@ -460,6 +469,7 @@ nlohmann::json toJson(const HybridSceneParams &params) {
         {"local_light.ref_spp", params.refSpp},
         {"local_light.ref_seed", params.refSeed},
         {"local_light.game_quad_rot", params.gameQuadRot},
+        {"local_light.sample_alpha", params.sampleUniformAlpha},
     };
 }
 
@@ -978,13 +988,14 @@ bool generateLocalLightDiagFixture(const std::string &outDir,
         return false;
     }
     if (scenario != "equal" && scenario != "front6-occluded" &&
-        scenario != "global-cap" && scenario != "soft-penumbra") {
+        scenario != "global-cap" && scenario != "soft-penumbra" &&
+        scenario != "all-occluded") {
         errorOut = "Unknown local-light-diag scenario '" + scenario +
-                   "'. Supported: equal, front6-occluded, global-cap, soft-penumbra.";
+                   "'. Supported: equal, front6-occluded, global-cap, soft-penumbra, all-occluded.";
         return false;
     }
-    if (scenario == "equal" && (lightCount < 1u || lightCount > 2048u)) {
-        errorOut = "Scenario 'equal' requires lightCount in [1, 2048].";
+    if ((scenario == "equal" || scenario == "all-occluded") && (lightCount < 1u || lightCount > 2048u)) {
+        errorOut = "Scenario '" + scenario + "' requires lightCount in [1, 2048].";
         return false;
     }
     if (scenario == "global-cap" && (lightCount < 2u || lightCount > 2048u)) {
@@ -1177,6 +1188,24 @@ bool generateLocalLightDiagFixture(const std::string &outDir,
         appendRlBoxLocal(verts, idxs, {0.8f, 0.2f, -3.0f}, {1.4f, 3.8f, -2.2f}, kBlockerColor, 2u, 0.875f);
         initialLights.push_back(makeWorldLight(3001ull, 2.8, 2.2, -1.2, 16.0f, 13.0f, 9.0f, 18.0f, 0.25f,
                                                rlscene_v1::kLightFalloffInvSq));
+    } else if (scenario == "all-occluded") {
+        // Full-screen receiving wall at z = -4.0 (normal +Z) and a full-extent 1-block-thick solid opaque wall
+        // strictly behind the camera at z in [5.0, 6.0]. All lights sit at z = 7.0 (in front of receiving wall so
+        // NdotL > 0 and candCount == lightCount == 8 > 4 across the entire frame, while 100% occluded by the solid wall).
+        appendRlBoxLocal(verts, idxs, {-10.0f, -4.0f, -4.5f}, {10.0f, 8.0f, -4.0f}, kWallColor, 1u, kWallRoughness);
+        appendRlBoxLocal(verts, idxs, {-30.0f, -24.0f, 5.0f}, {30.0f, 28.0f, 6.0f}, kBlockerColor, 2u, 0.875f);
+
+        constexpr double kRingR = 1.5;
+        constexpr double kTwoPi = 6.2831853071795864769;
+        initialLights.reserve(lightCount);
+        for (uint32_t i = 0; i < lightCount; ++i) {
+            const double angle = kTwoPi * static_cast<double>(i) / static_cast<double>(lightCount);
+            const double lx = kRingR * std::cos(angle);
+            const double ly = 2.0 + kRingR * std::sin(angle);
+            const float scale = std::max(1.0f - 0.1f * static_cast<float>(i), 0.25f);
+            initialLights.push_back(makeWorldLight(4001ull + i, lx, ly, 7.0,
+                                                   16.0f * scale, 14.0f * scale, 12.0f * scale, 24.0f, 0.10f));
+        }
     }
 
     const std::vector<uint8_t> secV = encodeVerts(verts);

@@ -12,6 +12,8 @@ const uint HYBRID_GAME_MAX_PROBE_COUNT = 6u;
 const float HYBRID_GAME_MIN_LUMA = 1e-5;
 const float HYBRID_GAME_MIN_PROBE_RATIO = 0.025;
 const float HYBRID_GAME_SMALL_FLAME_MAX_DISK_RADIUS = 0.04;
+const float HYBRID_SAMPLE3PLUS1_DEFAULT_ALPHA = 0.25;
+const float HYBRID_SAMPLE3PLUS1_WEIGHT_FLOOR = 1e-5;
 
 // Per-light probe diagnostic skip reasons (must match local_light_contract.hpp).
 const uint HYBRID_PROBE_SKIP_NONE_RAY = 0u;
@@ -27,6 +29,7 @@ const uint HYBRID_PROBE_SKIP_CACHE_MISS_NO_BUDGET = 9u;
 const uint HYBRID_PROBE_SKIP_NO_RAY_BUDGET = 10u;
 const uint HYBRID_PROBE_SKIP_OCCLUDED_BY_RAY = 11u;
 const uint HYBRID_PROBE_SKIP_OCCLUDED_BY_CACHE = 12u;
+const uint HYBRID_PROBE_SKIP_NOT_SAMPLED_TAIL = 13u;
 
 // Per-light probe diagnostic bit flags (must match local_light_contract.hpp).
 const uint HYBRID_PROBE_FLAG_IN_CLUSTER = 1u << 0u;
@@ -35,12 +38,14 @@ const uint HYBRID_PROBE_FLAG_VIS_CACHE_HIT = 1u << 2u;
 const uint HYBRID_PROBE_FLAG_VIS_CACHE_MISS = 1u << 3u;
 const uint HYBRID_PROBE_FLAG_VIS_CACHE_REFRESH = 1u << 4u;
 const uint HYBRID_PROBE_FLAG_SKIPPED_NO_EVIDENCE = 1u << 5u;
+const uint HYBRID_PROBE_FLAG_SAMPLED_TAIL = 1u << 6u;
 
 // Pass flags in HybridReplayDiagUBO::diag2.w.
 const uint HYBRID_DIAG_FLAG_FIRST_PASS = 1u << 0u;
 const uint HYBRID_DIAG_FLAG_LAST_PASS = 1u << 1u;
 const uint HYBRID_DIAG_FLAG_WRITE_LINEAR_LOCAL = 1u << 2u;
 const uint HYBRID_DIAG_FLAG_GAME_QUAD_ROT = 1u << 3u;
+const uint HYBRID_DIAG_FLAG_SAMPLE_3PLUS1 = 1u << 4u;
 
 struct HybridProbePixelHeader {
     vec4 camRelPosAndLinearDepth;
@@ -239,6 +244,15 @@ vec2 hybridRefSoftShadowSample(uvec2 px, uint stableIdLo, uint stableIdHi, uint 
     vec2 shift = vec2(float(s0 & 0xFFFFFFu), float(s1 & 0xFFFFFFu)) * (1.0 / 16777216.0);
     uint idx1 = sampleIdx + 1u;
     return fract(vec2(hybridRefRadicalInverse2(idx1), hybridRefRadicalInverse3(idx1)) + shift);
+}
+
+// Independent per-(pixel, frame, seed) i.i.d. uniform scalar in [0, 1) for 3+1 tail sampling.
+// Depends on frameIndex so multi-frame Monte Carlo estimation is stripe-free and unbiased.
+float hybridSampleTailU01(uvec2 px, uint frameIndex, uint seed) {
+    uint h = hybridRefPcg(px.x ^ hybridRefPcg(px.y + 0x9E3779B9u));
+    h = hybridRefPcg(h ^ hybridRefPcg(frameIndex + 0x85EBCA6Bu));
+    h = hybridRefPcg(h ^ seed ^ 0xC2B2AE35u);
+    return float(h >> 8u) * (1.0 / 16777216.0);
 }
 
 #endif

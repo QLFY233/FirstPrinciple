@@ -50,7 +50,7 @@ struct HybridSceneParams {
     bool wallPresent = true;
     bool pillarPresent = true;
     std::string debugView = "off"; // matches HybridDebugView names
-    std::string localLightMode = "legacy"; // "legacy" | "game" | "reference"
+    std::string localLightMode = "legacy"; // "legacy" | "game" | "reference" | "game-sample3plus1"
     uint32_t maxLocalRaysPerPx = 2u;
     bool maxLocalRaysExplicit = false;
     bool softShadows = false;
@@ -59,6 +59,7 @@ struct HybridSceneParams {
     uint32_t refSpp = 16u;
     uint32_t refSeed = 0u;
     bool gameQuadRot = false;
+    float sampleUniformAlpha = 0.25f; // [0, 1] defensive uniform mixture floor for game-sample3plus1
 };
 
 struct ProceduralSceneData {
@@ -118,6 +119,7 @@ bool generateM4bSoftShadowCacheFixture(const std::string &outDir,
 //   - "front6-occluded": 6 bright occluded lights behind a solid divider wall + 1 weaker unobstructed 7th light (Counterexample A)
 //   - "global-cap": (N-1) near-camera high-rank decoy lights (out of back-wall range) + 1 visible back-wall light (1024/1025 Counterexample B)
 //   - "soft-penumbra": off-axis area light + floating occluder casting a centered penumbra for SPP doubling convergence
+//   - "all-occluded": 8 bright lights strictly behind a 1-block solid opaque wall (verifies candCount=8 > 4 with 0 light leak)
 bool generateLocalLightDiagFixture(const std::string &outDir,
                                    const std::string &scenario,
                                    uint32_t lightCount,

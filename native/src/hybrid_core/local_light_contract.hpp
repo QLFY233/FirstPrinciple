@@ -284,9 +284,10 @@ inline uint64_t getHybridLightStableId(const HybridLocalLight &light) noexcept {
 
 // Local-light evaluation path selector for RenderLab diagnostics & reference calibration.
 enum class HybridLocalLightMode : uint32_t {
-    Legacy = 0u,    // Original M4a/M4b m1c_sun_shadow.comp path (preserved bit-for-bit for regressions)
-    Game = 1u,      // In-game hybrid_lighting.comp homologous selection/cache/sampling path
-    Reference = 2u, // Pre-truncation full-light linear FP32 reference (no 1024/cluster/4-ray/top-6 cap)
+    Legacy = 0u,           // Original M4a/M4b m1c_sun_shadow.comp path (preserved bit-for-bit for regressions)
+    Game = 1u,             // In-game hybrid_lighting.comp homologous selection/cache/sampling path
+    Reference = 2u,        // Pre-truncation full-light linear FP32 reference (no 1024/cluster/4-ray/top-6 cap)
+    GameSample3Plus1 = 3u, // Experimental 3 top-ranked + 1 positive-probability tail sampled light (cache disabled)
 };
 
 // Constants matching hybrid_lighting.comp lines 250-372 and 553-583.
@@ -295,6 +296,8 @@ inline constexpr uint32_t kHybridGameMaxProbeCount = 6u;
 inline constexpr float kHybridGameMinLuma = 1e-5f;
 inline constexpr float kHybridGameMinProbeScoreRatio = 0.025f;
 inline constexpr float kHybridGameSmallFlameMaxDiskRadius = 0.04f;
+inline constexpr float kHybridSample3Plus1DefaultAlpha = 0.25f;
+inline constexpr float kHybridSample3Plus1WeightFloor = 1e-5f;
 
 // Per-light probe diagnostic skip reasons (shared between C++ and GLSL).
 inline constexpr uint32_t kHybridProbeSkipNoneRay = 0u;
@@ -310,6 +313,7 @@ inline constexpr uint32_t kHybridProbeSkipCacheMissNoBudget = 9u;
 inline constexpr uint32_t kHybridProbeSkipNoRayBudget = 10u;
 inline constexpr uint32_t kHybridProbeSkipOccludedByRay = 11u;
 inline constexpr uint32_t kHybridProbeSkipOccludedByCache = 12u;
+inline constexpr uint32_t kHybridProbeSkipNotSampledTail = 13u;
 
 // Per-light probe diagnostic bit flags (shared between C++ and GLSL).
 inline constexpr uint32_t kHybridProbeFlagInCluster = 1u << 0u;
@@ -318,6 +322,7 @@ inline constexpr uint32_t kHybridProbeFlagVisCacheHit = 1u << 2u;
 inline constexpr uint32_t kHybridProbeFlagVisCacheMiss = 1u << 3u;
 inline constexpr uint32_t kHybridProbeFlagVisCacheRefresh = 1u << 4u;
 inline constexpr uint32_t kHybridProbeFlagSkippedNoEvidence = 1u << 5u;
+inline constexpr uint32_t kHybridProbeFlagSampledTail = 1u << 6u;
 
 inline const char *hybridProbeSkipReasonName(uint32_t reason) noexcept {
     switch (reason) {
@@ -334,6 +339,7 @@ inline const char *hybridProbeSkipReasonName(uint32_t reason) noexcept {
         case kHybridProbeSkipNoRayBudget: return "skipped_no_ray_budget";
         case kHybridProbeSkipOccludedByRay: return "occluded_by_ray";
         case kHybridProbeSkipOccludedByCache: return "occluded_by_cache";
+        case kHybridProbeSkipNotSampledTail: return "not_sampled_tail";
         default: return "unknown";
     }
 }
@@ -369,7 +375,7 @@ static_assert(sizeof(HybridProbePixelHeader) == 176);
 // 64-byte std430 per-light probe diagnostic record populated by replay_local_game / replay_local_reference.
 struct alignas(16) HybridProbeLightRecord {
     glm::vec4 unshadowedAndScore{0.0f}; // rgb = unshadowed contrib, w = pixelScore
-    glm::vec4 visAndPad{0.0f};          // rgb = visibility, w = 0
+    glm::vec4 visAndPad{0.0f};          // rgb = visibility, w = proposalProb (0 in non-sampling modes)
     glm::vec4 contributedAndPad{0.0f};  // rgb = contributed linear RGB, w = 0
     uint32_t lightIndex = 0u;
     uint32_t pixelRank = 0xFFFFFFFFu;
@@ -387,11 +393,11 @@ struct alignas(16) HybridReplayDiagUBO {
     uint32_t totalAllLights = 0u;
     uint32_t batchLightOffset = 0u;
     uint32_t batchLightCount = 0u;
-    uint32_t sampleOffset = 0u;
+    uint32_t sampleOffset = 0u; // in sample3Plus1 mode: floatBitsToUint(sampleUniformAlpha)
     uint32_t sampleCount = 1u;
     uint32_t totalSpp = 1u;
     uint32_t refSeed = 0u;
-    uint32_t passFlags = 0u; // bit0=firstPass, bit1=lastPass, bit2=writeLinearLocal, bit3=gameQuadRot
+    uint32_t passFlags = 0u; // bit0=firstPass, bit1=lastPass, bit2=writeLinearLocal, bit3=gameQuadRot, bit4=sample3Plus1
 };
 static_assert(sizeof(HybridReplayDiagUBO) == 48);
 
@@ -399,6 +405,26 @@ inline constexpr uint32_t kHybridDiagFlagFirstPass = 1u << 0u;
 inline constexpr uint32_t kHybridDiagFlagLastPass = 1u << 1u;
 inline constexpr uint32_t kHybridDiagFlagWriteLinearLocal = 1u << 2u;
 inline constexpr uint32_t kHybridDiagFlagGameQuadRot = 1u << 3u;
+inline constexpr uint32_t kHybridDiagFlagSample3Plus1 = 1u << 4u;
+
+// Defensive mixture proposal distribution for 3+1 positive-probability tail sampling (CPU mirror of GLSL).
+inline void computeHybridSample3Plus1TailProbsCpu(const float *tailLumas,
+                                                  uint32_t tailCount,
+                                                  float sampleUniformAlpha,
+                                                  float *outProbs) noexcept {
+    if (tailCount == 0u || tailLumas == nullptr || outProbs == nullptr) return;
+    const float alpha = std::clamp(sampleUniformAlpha, 0.0f, 1.0f);
+    float sumW = 0.0f;
+    for (uint32_t t = 0u; t < tailCount; ++t) {
+        sumW += std::max(tailLumas[t], kHybridSample3Plus1WeightFloor);
+    }
+    const float invSumW = 1.0f / std::max(sumW, 1e-12f);
+    const float invTail = 1.0f / static_cast<float>(tailCount);
+    for (uint32_t t = 0u; t < tailCount; ++t) {
+        const float w = std::max(tailLumas[t], kHybridSample3Plus1WeightFloor);
+        outProbs[t] = (1.0f - alpha) * (w * invSumW) + alpha * invTail;
+    }
+}
 
 // Exact CPU mirror of hybrid_local_light.glsl evaluation functions for analytical cross-checking and L0 tests.
 inline float hybridLocalLumaCpu(const glm::vec3 &c) noexcept {

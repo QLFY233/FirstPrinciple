@@ -448,6 +448,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         localMode = HybridLocalLightMode::Game;
     } else if (config.params.localLightMode == "reference") {
         localMode = HybridLocalLightMode::Reference;
+    } else if (config.params.localLightMode == "game-sample3plus1") {
+        localMode = HybridLocalLightMode::GameSample3Plus1;
     } else if (config.params.localLightMode != "legacy") {
         result.status = "ERROR";
         result.exitCode = ExitCode::InvalidArgsOrScene;
@@ -456,16 +458,26 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         return result;
     }
     const bool isGameMode = (localMode == HybridLocalLightMode::Game);
+    const bool isSample3Plus1Mode = (localMode == HybridLocalLightMode::GameSample3Plus1);
+    const bool isGamePipelineMode = isGameMode || isSample3Plus1Mode;
     const bool isRefMode = (localMode == HybridLocalLightMode::Reference);
-    if (!isGameMode && !isRefMode && (config.dumpLinearLocal || config.hasProbePixel)) {
+    if (isSample3Plus1Mode && config.params.maxLocalRaysExplicit &&
+        config.params.maxLocalRaysPerPx != kHybridDefaultMaxLocalRaysPerPx) {
         result.status = "ERROR";
         result.exitCode = ExitCode::InvalidArgsOrScene;
-        result.errorMessage = "--dump-linear-local and --probe-pixel require --local-light-mode game or reference.";
+        result.errorMessage = "local_light.mode=game-sample3plus1 requires local_light.max_rays=4.";
         writeRunJsonSafe();
         return result;
     }
-    const bool enableLinearLocal = isGameMode || isRefMode;
-    const bool enableProbeDiag = isGameMode || isRefMode;
+    if (!isGamePipelineMode && !isRefMode && (config.dumpLinearLocal || config.hasProbePixel)) {
+        result.status = "ERROR";
+        result.exitCode = ExitCode::InvalidArgsOrScene;
+        result.errorMessage = "--dump-linear-local and --probe-pixel require --local-light-mode game, game-sample3plus1, or reference.";
+        writeRunJsonSafe();
+        return result;
+    }
+    const bool enableLinearLocal = isGamePipelineMode || isRefMode;
+    const bool enableProbeDiag = isGamePipelineMode || isRefMode;
     const uint32_t probeX = config.hasProbePixel ? config.probeX : (renderW / 2u);
     const uint32_t probeY = config.hasProbePixel ? config.probeY : (renderH / 2u);
     if (config.hasProbePixel && (probeX >= renderW || probeY >= renderH)) {
@@ -477,12 +489,17 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         return result;
     }
     const uint32_t effectiveMaxLocalRays =
-        isGameMode
-            ? (config.params.maxLocalRaysExplicit
-                   ? std::min(config.params.maxLocalRaysPerPx, kHybridGameMaxLocalRays)
-                   : kHybridDefaultMaxLocalRaysPerPx)
-            : config.params.maxLocalRaysPerPx;
+        isSample3Plus1Mode
+            ? kHybridDefaultMaxLocalRaysPerPx
+            : (isGameMode
+                   ? (config.params.maxLocalRaysExplicit
+                          ? std::min(config.params.maxLocalRaysPerPx, kHybridGameMaxLocalRays)
+                          : kHybridDefaultMaxLocalRaysPerPx)
+                   : config.params.maxLocalRaysPerPx);
     result.effectiveParams.maxLocalRaysPerPx = effectiveMaxLocalRays;
+    if (isSample3Plus1Mode) {
+        result.effectiveParams.visCacheEnabled = false;
+    }
     result.dumpLinearLocal = enableLinearLocal;
     result.probeEnabled = enableProbeDiag;
     result.probeX = probeX;
@@ -530,7 +547,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     if ((config.ddgi &&
          (!loadSpirvFile(shaderDir / "replay_ddgi_update_comp.spv", updateSpv, result.ddgiUpdateSha256, spvErr) ||
           !loadSpirvFile(shaderDir / "replay_ddgi_resolve_comp.spv", resolveSpv, result.ddgiResolveSha256, spvErr))) ||
-        (isGameMode &&
+        (isGamePipelineMode &&
          !loadSpirvFile(shaderDir / "replay_local_game_comp.spv", localGameSpv, result.localGameCompSha256, spvErr)) ||
         (isRefMode &&
          !loadSpirvFile(shaderDir / "replay_local_reference_comp.spv", localRefSpv, result.localRefCompSha256, spvErr)) ||
@@ -1238,7 +1255,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     if (!makeShaderMod(gbufVertSpv, gbufVertMod) ||
         !makeShaderMod(gbufFragSpv, gbufFragMod) ||
         !makeShaderMod(shadowCompSpv, shadowCompMod) ||
-        (isGameMode && !makeShaderMod(localGameSpv, localGameCompMod)) ||
+        (isGamePipelineMode && !makeShaderMod(localGameSpv, localGameCompMod)) ||
         (isRefMode && !makeShaderMod(localRefSpv, localRefCompMod)) ||
         !makeShaderMod(cacheCommitSpv, cacheCommitMod) ||
         !makeShaderMod(clusterMarkCompSpv, clusterMarkCompMod) ||
@@ -1661,7 +1678,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         compPipeInfo.stage.module = cacheCommitMod;
         if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &cacheCommitPipeline) != VK_SUCCESS)
             return fail(ExitCode::ShaderOrInterfaceMismatch, "Failed to create visibility cache commit pipeline.");
-        if (isGameMode) {
+        if (isGamePipelineMode) {
             compPipeInfo.stage.module = localGameCompMod;
             if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &localGamePipeline) != VK_SUCCESS)
                 return fail(ExitCode::ShaderOrInterfaceMismatch, "Failed to create replay_local_game pipeline.");
@@ -2371,7 +2388,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         }
 
         const uint32_t clusterFlags = config.params.activeClusterMask ? kHybridClusterFlagActiveMaskEnabled : 0u;
-        const uint32_t visCacheMask = (!isRefMode && config.params.visCacheEnabled) ? kHybridVisCacheMask : 0u;
+        const uint32_t visCacheMask = (!isRefMode && !isSample3Plus1Mode && config.params.visCacheEnabled) ? kHybridVisCacheMask : 0u;
         const HybridClusterUBO clusterUbo = makeHybridClusterUBO(
             projMat,
             viewMat,
@@ -2758,15 +2775,23 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                                          0, 1, &passBarrier, 0, nullptr, 0, nullptr);
                 }
             }
-        } else if (isGameMode) {
+        } else if (isGamePipelineMode) {
             HybridReplayDiagUBO diagUbo{};
             diagUbo.probeX = probeX;
             diagUbo.probeY = probeY;
             diagUbo.probeEnabled = (enableProbeDiag && isDumpFrame) ? 1u : 0u;
             diagUbo.maxProbeRecords = maxProbeRecords;
             diagUbo.totalAllLights = activeAllCount;
+            if (isSample3Plus1Mode) {
+                const float clampedAlpha = std::clamp(config.params.sampleUniformAlpha, 0.0f, 1.0f);
+                uint32_t alphaBits = 0u;
+                std::memcpy(&alphaBits, &clampedAlpha, sizeof(uint32_t));
+                diagUbo.sampleOffset = alphaBits;
+                diagUbo.refSeed = config.params.refSeed;
+            }
             diagUbo.passFlags = kHybridDiagFlagFirstPass | kHybridDiagFlagLastPass | kHybridDiagFlagWriteLinearLocal;
             if (config.params.gameQuadRot) diagUbo.passFlags |= kHybridDiagFlagGameQuadRot;
+            if (isSample3Plus1Mode) diagUbo.passFlags |= kHybridDiagFlagSample3Plus1;
 
             vkCmdUpdateBuffer(commandBuffer, diagUboBuf.buffer, 0, sizeof(HybridReplayDiagUBO), &diagUbo);
             VkBufferMemoryBarrier uboBarrier{};
@@ -2785,7 +2810,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
 
             vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, localGamePipeline);
             vkCmdDispatch(commandBuffer, dispatchW, dispatchH, 1u);
-            if (visCacheMask && activeLocalCount && clusterUbo.maxLocalRaysPerPx) {
+            if (!isSample3Plus1Mode && visCacheMask && activeLocalCount && clusterUbo.maxLocalRaysPerPx) {
                 VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                 ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -3226,6 +3251,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                     bool cacheMiss = false;
                     bool cacheRefresh = false;
                     bool skippedNoEvidence = false;
+                    bool sampledTail = false;
+                    float proposalProb = 0.0f;
                     uint32_t skipReason = kHybridProbeSkipZeroOrBelowThreshold;
                     glm::vec3 visRgb(0.0f);
                     glm::vec3 contribRgb(0.0f);
@@ -3293,6 +3320,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                                     cacheMiss = (rec.flags & kHybridProbeFlagVisCacheMiss) != 0u;
                                     cacheRefresh = (rec.flags & kHybridProbeFlagVisCacheRefresh) != 0u;
                                     skippedNoEvidence = (rec.flags & kHybridProbeFlagSkippedNoEvidence) != 0u;
+                                    sampledTail = (rec.flags & kHybridProbeFlagSampledTail) != 0u;
+                                    proposalProb = rec.visAndPad.w;
                                     skipReason = rec.skipReason;
                                     visRgb = glm::vec3(rec.visAndPad);
                                     contribRgb = glm::vec3(rec.contributedAndPad);
@@ -3330,6 +3359,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                         {"visCacheMiss", cacheMiss},
                         {"visCacheRefresh", cacheRefresh},
                         {"skippedNoEvidence", skippedNoEvidence},
+                        {"sampledTail", sampledTail},
+                        {"proposalProb", proposalProb},
                         {"skipReason", reasonStr},
                         {"analyticalUnshadowedRgb", {cpuUnshadowed.r, cpuUnshadowed.g, cpuUnshadowed.b}},
                         {"visibilityRgb", {visRgb.r, visRgb.g, visRgb.b}},
@@ -3357,18 +3388,20 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                         {"globalMaxActiveLightsCap", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(kHybridMaxActiveLights)},
                         {"clusterMaxLightsCap", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(kHybridClusterMaxLights)},
                         {"maxLocalRaysPerPx", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(effectiveMaxLocalRays)},
-                        {"maxProbeRankCount", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(kHybridGameMaxProbeCount)},
-                        {"minProbeScoreRatio", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(kHybridGameMinProbeScoreRatio)},
-                        {"visCacheConfigured", !isRefMode && config.params.visCacheEnabled},
+                        {"maxProbeRankCount", (isRefMode || isSample3Plus1Mode) ? nlohmann::json(nullptr) : nlohmann::json(kHybridGameMaxProbeCount)},
+                        {"minProbeScoreRatio", (isRefMode || isSample3Plus1Mode) ? nlohmann::json(nullptr) : nlohmann::json(kHybridGameMinProbeScoreRatio)},
+                        {"visCacheConfigured", !isRefMode && !isSample3Plus1Mode && config.params.visCacheEnabled},
                         {"visCacheOnlyOverBudget", isGameMode},
                         {"perPixelRotation", isGameMode},
                         {"subsampledCacheRefresh", isGameMode},
+                        {"sample3Plus1", isSample3Plus1Mode},
+                        {"sampleUniformAlpha", isSample3Plus1Mode ? nlohmann::json(config.params.sampleUniformAlpha) : nlohmann::json(nullptr)},
                         {"smallFlameMaxDiskRadius", kHybridGameSmallFlameMaxDiskRadius},
                         {"softShadows", config.params.softShadows},
                         {"softShadowSampler", isRefMode ? "halton23_pcg_cranley_patterson_fp32" : "hybridStableShadowSample"},
                         {"refSpp", isRefMode ? (config.params.softShadows ? config.params.refSpp : 1u) : 1u},
-                        {"refSeed", isRefMode ? config.params.refSeed : 0u},
-                        {"gameQuadRot", isGameMode && config.params.gameQuadRot},
+                        {"refSeed", (isRefMode || isSample3Plus1Mode) ? config.params.refSeed : 0u},
+                        {"gameQuadRot", isGamePipelineMode && config.params.gameQuadRot},
                         {"activeClusterMask", !isRefMode && config.params.activeClusterMask},
                     }},
                     {"frameLightCounts", {

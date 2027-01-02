@@ -165,7 +165,7 @@ void printHelp() {
         << "  renderlab doctor [--json <path>] [--device <index>]\n"
         << "  renderlab validate --scene <dir> [--json <path>]\n"
         << "  renderlab generate-fixture --out <dir> [--preset default|m4a-local-light|m4b-soft-shadow-cache|m5-ddgi|local-light-diag]\n"
-        << "                             [--scenario equal|front6-occluded|global-cap|soft-penumbra] [--lights N] [--frames N]\n"
+        << "                             [--scenario equal|front6-occluded|global-cap|soft-penumbra|all-occluded] [--lights N] [--frames N]\n"
         << "  renderlab render [--scene triangle|single-block|room] [--width 1280] [--height 720]\n"
         << "                   [--frames 5] [--device <index>] [--shader-dir <dir>] [--out <dir>]\n"
         << "                   [--config <json>] [--set key=value ...] [--dump all]\n"
@@ -173,7 +173,7 @@ void printHelp() {
         << "  renderlab replay --scene <dir> [--frames A:B] [--dump-frames 0,60,120,179]\n"
         << "                   [--width W] [--height H] [--device <index>] [--shader-dir <dir>]\n"
         << "                   [--config <json>] [--set key=value ...] [--soft-shadows [on|off]]\n"
-        << "                   [--local-light-mode legacy|game|reference] [--ref-spp N] [--ref-seed N]\n"
+        << "                   [--local-light-mode legacy|game|game-sample3plus1|reference] [--ref-spp N] [--ref-seed N]\n"
         << "                   [--probe-pixel X,Y] [--dump-linear-local]\n"
         << "                   [--active-cluster-mask on|off] [--ddgi [--ddgi-feedback]] [--require-renderer hybrid]\n"
         << "                   --out <dir>\n"
@@ -800,6 +800,7 @@ int cmdGenerateFixture(int argc, char **argv) {
         if (lights == 0) {
             if (scenario == "global-cap") lights = 1025u;
             else if (scenario == "front6-occluded") lights = 7u;
+            else if (scenario == "all-occluded") lights = 8u;
             else if (scenario == "soft-penumbra") lights = 1u;
             else lights = 4u;
         }

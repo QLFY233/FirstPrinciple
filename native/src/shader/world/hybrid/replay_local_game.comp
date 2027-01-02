@@ -117,6 +117,8 @@ void main() {
     uint debugView = ubo.flags.w;
     bool writeLinearLocal = (uDiag.diag2.w & HYBRID_DIAG_FLAG_WRITE_LINEAR_LOCAL) != 0u;
     bool gameQuadRot = (uDiag.diag2.w & HYBRID_DIAG_FLAG_GAME_QUAD_ROT) != 0u;
+    bool sample3Plus1 = (uDiag.diag2.w & HYBRID_DIAG_FLAG_SAMPLE_3PLUS1) != 0u;
+    float sampleUniformAlpha = clamp(uintBitsToFloat(uDiag.diag1.w), 0.0, 1.0);
     bool isProbePx = (uDiag.diag0.z != 0u) && (uint(px.x) == uDiag.diag0.x) && (uint(px.y) == uDiag.diag0.y);
 
     if (px.x < int(width) && px.y < int(height)) {
@@ -251,6 +253,7 @@ void main() {
 
                 uint candLightIdx[8];
                 float candScore[8];
+                float candLuma[8];
                 for (uint ci = 0u; ci < clusterCount; ++ci) {
                     uint lightIdx = hybridUnpackClusterLightIndex(cluster.packedIdx, ci);
                     if (lightIdx >= uCluster.activeLightCount) {
@@ -268,21 +271,25 @@ void main() {
                     while (pos > 0u && candScore[pos - 1u] < score) {
                         candLightIdx[pos] = candLightIdx[pos - 1u];
                         candScore[pos] = candScore[pos - 1u];
+                        candLuma[pos] = candLuma[pos - 1u];
                         pos--;
                     }
                     candLightIdx[pos] = lightIdx;
                     candScore[pos] = score;
+                    candLuma[pos] = luma;
                     candCount++;
                 }
 
                 // Exact hybrid_lighting.comp line 287: cache only active when candCount > maxLocalRays.
-                visCacheEnabled = (uCluster.visCacheMask != 0u) && (maxLocalRays > 0u) && (candCount > maxLocalRays);
+                // Hard-disabled in sample3Plus1 mode (zero read, zero write).
+                visCacheEnabled = (!sample3Plus1) && (uCluster.visCacheMask != 0u) && (maxLocalRays > 0u) && (candCount > maxLocalRays);
                 uint clusterFrameIdx = uCluster.frameIndex;
                 uint sceneVer = uCluster.sceneVersion;
                 uint maxCacheAge = max(uCluster.visCacheMaxAge, 1u);
 
                 uint traceLightIdx[4];
                 uint traceRank[4];
+                float traceProb[4];
                 uint traceCount = 0u;
                 uint traceWasHitMask = 0u;
                 vec3 cachedDirectLocal = vec3(0.0);
@@ -295,130 +302,211 @@ void main() {
                 vec3 pUnshadowed[8];
                 vec3 pVis[8];
                 vec3 pContrib[8];
+                float pProb[8];
                 for (uint k = 0u; k < 8u; ++k) {
                     pFlags[k] = HYBRID_PROBE_FLAG_IN_CLUSTER;
                     pSkipReason[k] = HYBRID_PROBE_SKIP_NO_RAY_BUDGET;
                     pUnshadowed[k] = vec3(0.0);
                     pVis[k] = vec3(0.0);
                     pContrib[k] = vec3(0.0);
+                    pProb[k] = 0.0;
                 }
 
                 if (candCount > 0u && maxLocalRays > 0u) {
-                    // Matches hybrid_lighting.comp line 306 (exact half-cell quantization).
-                    worldHalfCell = ubo.cameraCellOrigin.xyz +
-                                    ivec3(floor(camRelPos * 2.0 + ubo.cameraCellFrac.xyz));
-                    normalAxis = hybridNormalAxis6(N);
+                    if (sample3Plus1) {
+                        maxProbeCount = candCount;
+                        minProbeScore = 0.0;
+                        rotCand = 0u;
 
-                    // Slot 0 (top-1 candidate) always traces a fresh RT ray.
-                    traceRank[traceCount] = 0u;
-                    traceLightIdx[traceCount++] = candLightIdx[0];
-
-                    maxProbeCount = min(candCount, HYBRID_GAME_MAX_PROBE_COUNT);
-                    minProbeScore = hybridGameMinProbeScore(candScore[0], uLocalLights[candLightIdx[0]].priorityBias);
-                    rotCand = hybridGameRotCand(clusterFrameIdx, uvec2(px), maxProbeCount);
-
-                    bool rotHit = false;
-                    vec3 rotCachedVis = vec3(0.0);
-                    uint rotLightIdx = 0u;
-                    uint rotRank = 0u;
-
-                    for (uint i = 1u; i < candCount; ++i) {
-                        uint lightIdx = candLightIdx[i];
-                        bool withinProbeLimit = (i < maxProbeCount);
-                        bool aboveMinScore = (candScore[i] >= minProbeScore);
-                        bool eligible = visCacheEnabled && withinProbeLimit && aboveMinScore;
-
-                        if (eligible) {
-                            HybridLocalLight l = uLocalLights[lightIdx];
-                            uvec2 h = hybridVisCacheHash(l.stableIdLo, l.stableIdHi, worldHalfCell, normalAxis);
-                            uint tag = h.y;
-                            uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(l));
-                            HybridVisCacheEntry entry;
-                            findVisCacheSlot(h, entry);
-                            uint age = clusterFrameIdx - entry.lastFrame;
-                            vec3 unpackedVis;
-                            if (entry.keyTag == tag && entry.versionEpoch == verEpoch && age <= maxCacheAge &&
-                                hybridUnpackVisCacheValue(entry.packedVisConf, tag, verEpoch, unpackedVis)) {
-                                if (i == rotCand) {
-                                    rotHit = true;
-                                    rotCachedVis = unpackedVis;
-                                    rotLightIdx = lightIdx;
-                                    rotRank = i;
-                                } else {
-                                    vec3 contrib = hybridEvalLocalLightUnshadowed(l, camRelPos, N, V, albedo, roughness, 0.0);
-                                    vec3 added = contrib * unpackedVis;
-                                    cachedDirectLocal += added;
-                                    atomicAdd(sVisCacheHits, 1u);
-                                    if (isProbePx) {
-                                        pFlags[i] |= HYBRID_PROBE_FLAG_VIS_CACHE_HIT;
-                                        pUnshadowed[i] = contrib;
-                                        pVis[i] = unpackedVis;
-                                        pContrib[i] = added;
-                                        pSkipReason[i] = (max(unpackedVis.r, max(unpackedVis.g, unpackedVis.b)) > 1e-4)
-                                                             ? HYBRID_PROBE_SKIP_NONE_CACHE
-                                                             : HYBRID_PROBE_SKIP_OCCLUDED_BY_CACHE;
-                                    }
-                                }
-                                continue;
-                            }
-                            // Cache miss: prioritize into remaining RT ray budget, otherwise strictly 0 (iron law).
-                            if (traceCount < maxLocalRays) {
+                        if (candCount <= maxLocalRays) {
+                            for (uint i = 0u; i < candCount; ++i) {
                                 traceRank[traceCount] = i;
-                                traceLightIdx[traceCount++] = lightIdx;
-                                if (isProbePx) {
-                                    pFlags[i] |= HYBRID_PROBE_FLAG_VIS_CACHE_MISS;
+                                traceLightIdx[traceCount] = candLightIdx[i];
+                                traceProb[traceCount] = 1.0;
+                                traceCount++;
+                                pProb[i] = 1.0;
+                            }
+                        } else {
+                            // Top-3 ranked lights traced directly (prob = 1.0).
+                            for (uint i = 0u; i < 3u; ++i) {
+                                traceRank[traceCount] = i;
+                                traceLightIdx[traceCount] = candLightIdx[i];
+                                traceProb[traceCount] = 1.0;
+                                traceCount++;
+                                pProb[i] = 1.0;
+                            }
+
+                            // Strictly disjoint tail [3 .. candCount-1]: defensive mixture proposal over unbiased candLuma.
+                            uint tailCount = candCount - 3u;
+                            float tailW[5];
+                            float sumW = 0.0;
+                            for (uint t = 0u; t < tailCount; ++t) {
+                                float w = max(candLuma[3u + t], HYBRID_SAMPLE3PLUS1_WEIGHT_FLOOR);
+                                tailW[t] = w;
+                                sumW += w;
+                            }
+                            float invSumW = 1.0 / max(sumW, 1e-12);
+                            float invTail = 1.0 / float(tailCount);
+                            float tailP[5];
+                            for (uint t = 0u; t < tailCount; ++t) {
+                                float p = (1.0 - sampleUniformAlpha) * (tailW[t] * invSumW) + sampleUniformAlpha * invTail;
+                                tailP[t] = p;
+                                pProb[3u + t] = p;
+                            }
+
+                            float u = hybridSampleTailU01(uvec2(px), clusterFrameIdx, uDiag.diag2.z);
+                            uint pickedT = tailCount - 1u;
+                            float cdf = 0.0;
+                            for (uint t = 0u; t < tailCount; ++t) {
+                                cdf += tailP[t];
+                                if (u < cdf) {
+                                    pickedT = t;
+                                    break;
                                 }
-                            } else {
-                                atomicAdd(sVisCacheMisses, 1u);
+                            }
+
+                            uint pickedRank = 3u + pickedT;
+                            traceRank[traceCount] = pickedRank;
+                            traceLightIdx[traceCount] = candLightIdx[pickedRank];
+                            traceProb[traceCount] = tailP[pickedT];
+                            traceCount++;
+                            if (isProbePx) {
+                                pFlags[pickedRank] |= HYBRID_PROBE_FLAG_SAMPLED_TAIL;
+                            }
+
+                            for (uint t = 0u; t < tailCount; ++t) {
+                                if (t == pickedT) continue;
+                                uint r = 3u + t;
                                 atomicAdd(sLocalSkipped, 1u);
                                 if (isProbePx) {
-                                    pFlags[i] |= (HYBRID_PROBE_FLAG_VIS_CACHE_MISS | HYBRID_PROBE_FLAG_SKIPPED_NO_EVIDENCE);
-                                    pUnshadowed[i] = hybridEvalLocalLightUnshadowed(l, camRelPos, N, V, albedo, roughness, 0.0);
-                                    pSkipReason[i] = HYBRID_PROBE_SKIP_CACHE_MISS_NO_BUDGET;
-                                }
-                            }
-                        } else if (i < maxLocalRays && traceCount < maxLocalRays) {
-                            traceRank[traceCount] = i;
-                            traceLightIdx[traceCount++] = lightIdx;
-                        } else {
-                            atomicAdd(sLocalSkipped, 1u);
-                            if (isProbePx) {
-                                HybridLocalLight l = uLocalLights[lightIdx];
-                                pFlags[i] |= HYBRID_PROBE_FLAG_SKIPPED_NO_EVIDENCE;
-                                pUnshadowed[i] = hybridEvalLocalLightUnshadowed(l, camRelPos, N, V, albedo, roughness, 0.0);
-                                if (!withinProbeLimit) {
-                                    pSkipReason[i] = HYBRID_PROBE_SKIP_OVER_PROBE_LIMIT_6;
-                                } else if (visCacheEnabled && !aboveMinScore) {
-                                    pSkipReason[i] = HYBRID_PROBE_SKIP_BELOW_MIN_PROBE_SCORE;
-                                } else {
-                                    pSkipReason[i] = HYBRID_PROBE_SKIP_NO_RAY_BUDGET;
+                                    HybridLocalLight l = uLocalLights[candLightIdx[r]];
+                                    pFlags[r] |= HYBRID_PROBE_FLAG_SKIPPED_NO_EVIDENCE;
+                                    pUnshadowed[r] = hybridEvalLocalLightUnshadowed(l, camRelPos, N, V, albedo, roughness, 0.0);
+                                    pSkipReason[r] = HYBRID_PROBE_SKIP_NOT_SAMPLED_TAIL;
                                 }
                             }
                         }
-                    }
+                    } else {
+                        // Matches hybrid_lighting.comp line 306 (exact half-cell quantization).
+                        worldHalfCell = ubo.cameraCellOrigin.xyz +
+                                        ivec3(floor(camRelPos * 2.0 + ubo.cameraCellFrac.xyz));
+                        normalAxis = hybridNormalAxis6(N);
 
-                    if (rotHit) {
-                        if (traceCount < maxLocalRays) {
-                            traceWasHitMask |= (1u << traceCount);
-                            traceRank[traceCount] = rotRank;
-                            traceLightIdx[traceCount++] = rotLightIdx;
-                            if (isProbePx) {
-                                pFlags[rotRank] |= (HYBRID_PROBE_FLAG_VIS_CACHE_HIT | HYBRID_PROBE_FLAG_VIS_CACHE_REFRESH);
+                        // Slot 0 (top-1 candidate) always traces a fresh RT ray.
+                        traceRank[traceCount] = 0u;
+                        traceProb[traceCount] = 1.0;
+                        traceLightIdx[traceCount++] = candLightIdx[0];
+
+                        maxProbeCount = min(candCount, HYBRID_GAME_MAX_PROBE_COUNT);
+                        minProbeScore = hybridGameMinProbeScore(candScore[0], uLocalLights[candLightIdx[0]].priorityBias);
+                        rotCand = hybridGameRotCand(clusterFrameIdx, uvec2(px), maxProbeCount);
+
+                        bool rotHit = false;
+                        vec3 rotCachedVis = vec3(0.0);
+                        uint rotLightIdx = 0u;
+                        uint rotRank = 0u;
+
+                        for (uint i = 1u; i < candCount; ++i) {
+                            uint lightIdx = candLightIdx[i];
+                            bool withinProbeLimit = (i < maxProbeCount);
+                            bool aboveMinScore = (candScore[i] >= minProbeScore);
+                            bool eligible = visCacheEnabled && withinProbeLimit && aboveMinScore;
+
+                            if (eligible) {
+                                HybridLocalLight l = uLocalLights[lightIdx];
+                                uvec2 h = hybridVisCacheHash(l.stableIdLo, l.stableIdHi, worldHalfCell, normalAxis);
+                                uint tag = h.y;
+                                uint verEpoch = hybridVisCacheVersionEpoch(sceneVer, hybridLightEpochLo(l));
+                                HybridVisCacheEntry entry;
+                                findVisCacheSlot(h, entry);
+                                uint age = clusterFrameIdx - entry.lastFrame;
+                                vec3 unpackedVis;
+                                if (entry.keyTag == tag && entry.versionEpoch == verEpoch && age <= maxCacheAge &&
+                                    hybridUnpackVisCacheValue(entry.packedVisConf, tag, verEpoch, unpackedVis)) {
+                                    if (i == rotCand) {
+                                        rotHit = true;
+                                        rotCachedVis = unpackedVis;
+                                        rotLightIdx = lightIdx;
+                                        rotRank = i;
+                                    } else {
+                                        vec3 contrib = hybridEvalLocalLightUnshadowed(l, camRelPos, N, V, albedo, roughness, 0.0);
+                                        vec3 added = contrib * unpackedVis;
+                                        cachedDirectLocal += added;
+                                        atomicAdd(sVisCacheHits, 1u);
+                                        if (isProbePx) {
+                                            pFlags[i] |= HYBRID_PROBE_FLAG_VIS_CACHE_HIT;
+                                            pUnshadowed[i] = contrib;
+                                            pVis[i] = unpackedVis;
+                                            pContrib[i] = added;
+                                            pSkipReason[i] = (max(unpackedVis.r, max(unpackedVis.g, unpackedVis.b)) > 1e-4)
+                                                                 ? HYBRID_PROBE_SKIP_NONE_CACHE
+                                                                 : HYBRID_PROBE_SKIP_OCCLUDED_BY_CACHE;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                // Cache miss: prioritize into remaining RT ray budget, otherwise strictly 0 (iron law).
+                                if (traceCount < maxLocalRays) {
+                                    traceRank[traceCount] = i;
+                                    traceProb[traceCount] = 1.0;
+                                    traceLightIdx[traceCount++] = lightIdx;
+                                    if (isProbePx) {
+                                        pFlags[i] |= HYBRID_PROBE_FLAG_VIS_CACHE_MISS;
+                                    }
+                                } else {
+                                    atomicAdd(sVisCacheMisses, 1u);
+                                    atomicAdd(sLocalSkipped, 1u);
+                                    if (isProbePx) {
+                                        pFlags[i] |= (HYBRID_PROBE_FLAG_VIS_CACHE_MISS | HYBRID_PROBE_FLAG_SKIPPED_NO_EVIDENCE);
+                                        pUnshadowed[i] = hybridEvalLocalLightUnshadowed(l, camRelPos, N, V, albedo, roughness, 0.0);
+                                        pSkipReason[i] = HYBRID_PROBE_SKIP_CACHE_MISS_NO_BUDGET;
+                                    }
+                                }
+                            } else if (i < maxLocalRays && traceCount < maxLocalRays) {
+                                traceRank[traceCount] = i;
+                                traceProb[traceCount] = 1.0;
+                                traceLightIdx[traceCount++] = lightIdx;
+                            } else {
+                                atomicAdd(sLocalSkipped, 1u);
+                                if (isProbePx) {
+                                    HybridLocalLight l = uLocalLights[lightIdx];
+                                    pFlags[i] |= HYBRID_PROBE_FLAG_SKIPPED_NO_EVIDENCE;
+                                    pUnshadowed[i] = hybridEvalLocalLightUnshadowed(l, camRelPos, N, V, albedo, roughness, 0.0);
+                                    if (!withinProbeLimit) {
+                                        pSkipReason[i] = HYBRID_PROBE_SKIP_OVER_PROBE_LIMIT_6;
+                                    } else if (visCacheEnabled && !aboveMinScore) {
+                                        pSkipReason[i] = HYBRID_PROBE_SKIP_BELOW_MIN_PROBE_SCORE;
+                                    } else {
+                                        pSkipReason[i] = HYBRID_PROBE_SKIP_NO_RAY_BUDGET;
+                                    }
+                                }
                             }
-                        } else {
-                            HybridLocalLight rl = uLocalLights[rotLightIdx];
-                            vec3 contrib = hybridEvalLocalLightUnshadowed(rl, camRelPos, N, V, albedo, roughness, 0.0);
-                            vec3 added = contrib * rotCachedVis;
-                            cachedDirectLocal += added;
-                            atomicAdd(sVisCacheHits, 1u);
-                            if (isProbePx) {
-                                pFlags[rotRank] |= HYBRID_PROBE_FLAG_VIS_CACHE_HIT;
-                                pUnshadowed[rotRank] = contrib;
-                                pVis[rotRank] = rotCachedVis;
-                                pContrib[rotRank] = added;
-                                pSkipReason[rotRank] = (max(rotCachedVis.r, max(rotCachedVis.g, rotCachedVis.b)) > 1e-4)
-                                                           ? HYBRID_PROBE_SKIP_NONE_CACHE
-                                                           : HYBRID_PROBE_SKIP_OCCLUDED_BY_CACHE;
+                        }
+
+                        if (rotHit) {
+                            if (traceCount < maxLocalRays) {
+                                traceWasHitMask |= (1u << traceCount);
+                                traceRank[traceCount] = rotRank;
+                                traceProb[traceCount] = 1.0;
+                                traceLightIdx[traceCount++] = rotLightIdx;
+                                if (isProbePx) {
+                                    pFlags[rotRank] |= (HYBRID_PROBE_FLAG_VIS_CACHE_HIT | HYBRID_PROBE_FLAG_VIS_CACHE_REFRESH);
+                                }
+                            } else {
+                                HybridLocalLight rl = uLocalLights[rotLightIdx];
+                                vec3 contrib = hybridEvalLocalLightUnshadowed(rl, camRelPos, N, V, albedo, roughness, 0.0);
+                                vec3 added = contrib * rotCachedVis;
+                                cachedDirectLocal += added;
+                                atomicAdd(sVisCacheHits, 1u);
+                                if (isProbePx) {
+                                    pFlags[rotRank] |= HYBRID_PROBE_FLAG_VIS_CACHE_HIT;
+                                    pUnshadowed[rotRank] = contrib;
+                                    pVis[rotRank] = rotCachedVis;
+                                    pContrib[rotRank] = added;
+                                    pSkipReason[rotRank] = (max(rotCachedVis.r, max(rotCachedVis.g, rotCachedVis.b)) > 1e-4)
+                                                               ? HYBRID_PROBE_SKIP_NONE_CACHE
+                                                               : HYBRID_PROBE_SKIP_OCCLUDED_BY_CACHE;
+                                }
                             }
                         }
                     }
@@ -442,13 +530,14 @@ void main() {
                         HybridLocalLight light = uLocalLights[traceLightIdx[w]];
                         uint rankIdx = traceRank[w];
                         vec3 contrib = hybridEvalLocalLightUnshadowed(light, camRelPos, N, V, albedo, roughness, 0.0);
+                        vec3 weightedContrib = sample3Plus1 ? (contrib / max(traceProb[w], 1e-6)) : contrib;
                         vec3 toLightCenter = light.posRange.xyz - shadowOrigin;
                         float centerDist = length(toLightCenter);
                         vec3 localVis = vec3(0.0);
 
                         if (centerDist <= 1e-4) {
                             localVis = vec3(1.0);
-                            localDirect += contrib;
+                            localDirect += weightedContrib;
                             bool doWrite = visCacheEnabled && (((traceWasHitMask & (1u << w)) == 0u) || refreshWritePixel);
                             if (doWrite) {
                                 uvec2 h = hybridVisCacheHash(light.stableIdLo, light.stableIdHi, worldHalfCell, normalAxis);
@@ -462,7 +551,7 @@ void main() {
                                 pFlags[rankIdx] |= HYBRID_PROBE_FLAG_RAY_TRACED;
                                 pUnshadowed[rankIdx] = contrib;
                                 pVis[rankIdx] = vec3(1.0);
-                                pContrib[rankIdx] = contrib;
+                                pContrib[rankIdx] = weightedContrib;
                                 pSkipReason[rankIdx] = HYBRID_PROBE_SKIP_NONE_RAY;
                             }
                             continue;
@@ -491,7 +580,7 @@ void main() {
                             }
                             if (rayQueryGetIntersectionTypeEXT(lrq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
                                 localVis = vec3(1.0);
-                                localDirect += contrib;
+                                localDirect += weightedContrib;
                                 atomicAdd(sLocalLit, 1u);
                             } else {
                                 localVis = vec3(0.0);
@@ -499,7 +588,7 @@ void main() {
                             }
                         } else {
                             localVis = vec3(1.0);
-                            localDirect += contrib;
+                            localDirect += weightedContrib;
                             atomicAdd(sLocalLit, 1u);
                         }
 
@@ -507,7 +596,7 @@ void main() {
                             pFlags[rankIdx] |= HYBRID_PROBE_FLAG_RAY_TRACED;
                             pUnshadowed[rankIdx] = contrib;
                             pVis[rankIdx] = localVis;
-                            pContrib[rankIdx] = contrib * localVis;
+                            pContrib[rankIdx] = weightedContrib * localVis;
                             pSkipReason[rankIdx] = (localVis.r > 0.5)
                                                        ? HYBRID_PROBE_SKIP_NONE_RAY
                                                        : HYBRID_PROBE_SKIP_OCCLUDED_BY_RAY;
@@ -529,7 +618,7 @@ void main() {
                     probeRecordCount = min(candCount, uDiag.diag0.w);
                     for (uint i = 0u; i < probeRecordCount; ++i) {
                         uProbeDiag.records[i].unshadowedAndScore = vec4(pUnshadowed[i], candScore[i]);
-                        uProbeDiag.records[i].visAndPad = vec4(pVis[i], 0.0);
+                        uProbeDiag.records[i].visAndPad = vec4(pVis[i], sample3Plus1 ? pProb[i] : 0.0);
                         uProbeDiag.records[i].contributedAndPad = vec4(pContrib[i], 0.0);
                         uProbeDiag.records[i].lightIndex = candLightIdx[i];
                         uProbeDiag.records[i].pixelRank = i;

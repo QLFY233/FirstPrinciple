@@ -1,11 +1,13 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 #define RADIANTE_NO_FLOAT64 1
 #include "common/shared.hpp"
 #include "world/hybrid/common/hybrid_material.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepthTex;
 layout(set = 0, binding = 2) uniform sampler2D uAlbedoEmissionTex;
@@ -45,7 +47,7 @@ layout(std430, set = 0, binding = 33) writeonly buffer DdgiLighting {
     vec4 indirect[];
 };
 layout(std430, set = 0, binding = 36) readonly buffer DdgiLightingHalf {
-    vec4 indirectHalf[];
+    uvec2 indirectHalf[];
 };
 layout(std430, set = 0, binding = 37) buffer DdgiFallbackQueue {
     uint dispatchX;
@@ -57,20 +59,23 @@ layout(std430, set = 0, binding = 37) buffer DdgiFallbackQueue {
 
 const ivec3 ddgiSize = ivec3(24, 12, 24);
 
-shared uint sMatWord[25];
-shared float sDepth[25];
-shared vec3 sNormal[25];
-shared vec3 sPos[25];
-shared float sLinDepth[25];
-shared vec4 sGi[25];
-shared uint sWgFallbackCount;
-shared uint sWgBaseOffset;
+shared uint sMatWord[45];
+shared float sDepth[45];
+shared vec4 sNormal[45];
+shared vec4 sPosLin[45];
+shared uvec2 sGi[45];
 
 vec3 upsampleRasterPosition(vec2 ndcXY, float depth, bool isHand) {
     float ndcZ = isHand ? clamp((depth - 0.5) * 2.0, 0.0, 1.0) : clamp(depth * 2.0, 0.0, 1.0);
     mat4 invVP = isHand ? hybridUBO.handRasterViewProjInv : hybridUBO.rasterViewProjInv;
     vec4 camRelH = invVP * vec4(ndcXY, ndcZ, 1.0);
     return (abs(camRelH.w) > 1e-6) ? (camRelH.xyz / camRelH.w) : vec3(0.0);
+}
+
+vec4 unpackDdgiHalf(uvec2 packed) {
+    vec2 rg = unpackHalf2x16(packed.x);
+    vec2 bw = unpackHalf2x16(packed.y);
+    return vec4(rg, bw.x, bw.y);
 }
 
 bool inDdgiRange(vec3 p) {
@@ -93,16 +98,13 @@ void main() {
     ivec2 halfMax = ivec2(halfSize);
     ivec2 fullMax = ivec2(size) - ivec2(1);
     vec2 invSize = 1.0 / vec2(size);
-    ivec2 baseHalfOrigin = ivec2((gl_WorkGroupID.xy * 8u) >> 1u);
+    ivec2 baseHalfOrigin = ivec2((gl_WorkGroupID.xy * uvec2(16u, 8u)) >> 1u);
 
-    // Collaboratively load the 5x5 half-resolution anchor neighborhood once per 8x8 workgroup.
+    // Collaboratively load the 9x5 half-resolution anchor neighborhood once per 16x8 workgroup.
     uint tid = gl_LocalInvocationIndex;
-    if (tid == 0u) {
-        sWgFallbackCount = 0u;
-    }
-    if (tid < 25u) {
-        int lx = int(tid % 5u);
-        int ly = int(tid / 5u);
+    if (tid < 45u) {
+        int lx = int(tid % 9u);
+        int ly = int(tid / 9u);
         ivec2 h = baseHalfOrigin + ivec2(lx, ly);
         if (h.x < halfMax.x && h.y < halfMax.y) {
             ivec2 src = min(h * 2, fullMax);
@@ -112,11 +114,12 @@ void main() {
             sDepth[tid] = d;
             if ((mw & 0xffffu) != 0u && d > 0.0) {
                 vec3 rawN = texelFetch(uNormalRoughnessTex, src, 0).xyz;
-                sNormal[tid] = length(rawN) > 1e-6 ? normalize(rawN) : vec3(0.0, 1.0, 0.0);
+                vec3 n = length(rawN) > 1e-6 ? normalize(rawN) : vec3(0.0, 1.0, 0.0);
                 vec2 ndc = (vec2(src) + 0.5) * invSize * 2.0 - 1.0;
                 vec3 pos = upsampleRasterPosition(ndc, d, (mw & HYBRID_MAT_FLAG_HAND) != 0u);
-                sPos[tid] = pos;
-                sLinDepth[tid] = max(-(hybridUBO.rasterView * vec4(pos, 1.0)).z, 0.01);
+                float linDepth = max(-(hybridUBO.rasterView * vec4(pos, 1.0)).z, 0.01);
+                sNormal[tid] = vec4(n, 0.0);
+                sPosLin[tid] = vec4(pos, linDepth);
                 sGi[tid] = indirectHalf[uint(h.y) * halfSize.x + uint(h.x)];
             }
         } else {
@@ -127,24 +130,24 @@ void main() {
     barrier();
 
     uvec2 px = gl_GlobalInvocationID.xy;
-    bool inBounds = all(lessThan(px, size));
     bool needFallback = false;
-    uint localSlot = 0u;
 
-    if (inBounds) {
+    if (all(lessThan(px, size))) {
         uint outIdx = px.y * size.x + px.x;
-        uint matWord_p = texelFetch(uMaterialIdTex, ivec2(px), 0).r;
-        float depth_p = texelFetch(uDepthTex, ivec2(px), 0).r;
-        if ((matWord_p & 0xffffu) == 0u || depth_p <= 0.0) {
-            indirect[outIdx] = vec4(0.0);
-        } else {
+        uint bx = gl_LocalInvocationID.x >> 1u;
+        uint by = gl_LocalInvocationID.y >> 1u;
+        bool isAnchor = ((px.x & 1u) == 0u && (px.y & 1u) == 0u);
+
+        uint matWord_p = isAnchor ? sMatWord[by * 9u + bx] : texelFetch(uMaterialIdTex, ivec2(px), 0).r;
+        float depth_p = isAnchor ? sDepth[by * 9u + bx] : texelFetch(uDepthTex, ivec2(px), 0).r;
+
+        // Sky / invalid pixels are never read by lighting or shadow_atrous, so skip writes.
+        if ((matWord_p & 0xffffu) != 0u && depth_p > 0.0) {
             vec3 albedo_p = texelFetch(uAlbedoEmissionTex, ivec2(px), 0).rgb * (1.0 - hybridUnpackMetallic(matWord_p));
-            uint bx = gl_LocalInvocationID.x >> 1u;
-            uint by = gl_LocalInvocationID.y >> 1u;
 
             // 25% exact anchor fast path: zero upsampling error and zero extra rays.
-            if ((px.x & 1u) == 0u && (px.y & 1u) == 0u) {
-                vec4 gi = sGi[by * 5u + bx];
+            if (isAnchor) {
+                vec4 gi = unpackDdgiHalf(sGi[by * 9u + bx]);
                 indirect[outIdx] = vec4(albedo_p * gi.rgb, gi.w);
             } else {
                 bool hand_p = (matWord_p & HYBRID_MAT_FLAG_HAND) != 0u;
@@ -174,7 +177,7 @@ void main() {
 
                 for (uint ky = 0u; ky < 2u; ++ky) {
                     for (uint kx = 0u; kx < 2u; ++kx) {
-                        uint aIdx = (by + ky) * 5u + (bx + kx);
+                        uint aIdx = (by + ky) * 9u + (bx + kx);
                         uint matWord_q = sMatWord[aIdx];
                         float depth_q = sDepth[aIdx];
                         if ((matWord_q & 0xffffu) == 0u || depth_q <= 0.0) continue;
@@ -182,14 +185,14 @@ void main() {
                         int skyLight_q = int((matWord_q >> HYBRID_MAT_SKYLIGHT_SHIFT) & 0x3fu);
                         if (abs(skyLight_q - skyLight_p) > 2) continue;
 
-                        vec3 N_q = sNormal[aIdx];
+                        vec3 N_q = sNormal[aIdx].xyz;
                         float ndot = dot(N_p, N_q);
                         if (ndot < 0.90) continue;
 
-                        vec3 pos_q = sPos[aIdx];
-                        if (abs(dot(pos_q - pos_p, N_p)) > 0.12) continue;
-                        if (abs(dot(pos_p - pos_q, N_q)) > 0.12) continue;
-                        if (abs(sLinDepth[aIdx] - linDepth_p) > maxLinDepthDiff) continue;
+                        vec4 posLin_q = sPosLin[aIdx];
+                        if (abs(dot(posLin_q.xyz - pos_p, N_p)) > 0.12) continue;
+                        if (abs(dot(pos_p - posLin_q.xyz, N_q)) > 0.12) continue;
+                        if (abs(posLin_q.w - linDepth_p) > maxLinDepthDiff) continue;
 
                         float wN = ndot * ndot;
                         wN *= wN;
@@ -201,7 +204,7 @@ void main() {
                         vec2 dPx = vec2(src_k - ivec2(px));
                         float w = wN / (1.0 + dot(dPx, dPx));
 
-                        vec4 gi_k = sGi[aIdx];
+                        vec4 gi_k = unpackDdgiHalf(sGi[aIdx]);
                         if (gi_k.w > 0.0) {
                             sum0 += gi_k * w;
                             wSum0 += w;
@@ -236,7 +239,6 @@ void main() {
                                          skyUBO.skyType == 1u && hybridUnpackSkyLight(matWord_p) > 0.0 && N_p.y > -0.65;
                     if (hand_p || needSkyAssist || inDdgiRange(receiver)) {
                         needFallback = true;
-                        localSlot = atomicAdd(sWgFallbackCount, 1u);
                     } else {
                         indirect[outIdx] = vec4(0.0);
                     }
@@ -245,18 +247,21 @@ void main() {
         }
     }
 
-    barrier();
-    if (tid == 0u && sWgFallbackCount > 0u) {
-        uint base = atomicAdd(fallback.count, sWgFallbackCount);
-        sWgBaseOffset = base;
-        uint groups = (base + sWgFallbackCount + 63u) >> 6u;
-        atomicMax(fallback.dispatchX, groups);
-    }
-    barrier();
-    if (needFallback) {
-        uint dst = sWgBaseOffset + localSlot;
-        if (dst < size.x * size.y) {
-            fallback.pixels[dst] = px.x | (px.y << 16u);
+    // Lock-free subgroup compaction: warps with zero edge pixels pay 1 cycle and zero atomics.
+    uvec4 ballot = subgroupBallot(needFallback);
+    uint sgCount = subgroupBallotBitCount(ballot);
+    if (sgCount > 0u) {
+        uint sgBase = 0u;
+        if (subgroupElect()) {
+            sgBase = atomicAdd(fallback.count, sgCount);
+            atomicMax(fallback.dispatchX, (sgBase + sgCount + 63u) >> 6u);
+        }
+        sgBase = subgroupBroadcastFirst(sgBase);
+        if (needFallback) {
+            uint dst = sgBase + subgroupBallotExclusiveBitCount(ballot);
+            if (dst < size.x * size.y) {
+                fallback.pixels[dst] = px.x | (px.y << 16u);
+            }
         }
     }
 }

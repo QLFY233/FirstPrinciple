@@ -1388,7 +1388,7 @@ void HybridModule::ensureDdgiResources(Framework &framework, Frame &frame) {
         const size_t indirectBytes = static_cast<size_t>(width_) * height_ * sizeof(glm::vec4);
         const uint32_t halfW = (width_ + 1u) / 2u;
         const uint32_t halfH = (height_ + 1u) / 2u;
-        const size_t indirectHalfBytes = static_cast<size_t>(halfW) * halfH * sizeof(glm::vec4);
+        const size_t indirectHalfBytes = static_cast<size_t>(halfW) * halfH * sizeof(glm::uvec2);
         const size_t fallbackBytes = 4u * sizeof(uint32_t) + static_cast<size_t>(width_) * height_ * sizeof(uint32_t);
         if (std::max({atlasBytes, indirectBytes, indirectHalfBytes, fallbackBytes}) >
             framework.physicalDevice()->properties().limits.maxStorageBufferRange) {
@@ -1399,8 +1399,7 @@ void HybridModule::ensureDdgiResources(Framework &framework, Frame &frame) {
         ddgiIndirect_ = gpu::DeviceLocalBuffer::create(vma, device, false, indirectBytes, storage);
         ddgiIndirectHalf_ = gpu::DeviceLocalBuffer::create(vma, device, false, indirectHalfBytes, storage);
         ddgiFallbackBuffer_ = gpu::DeviceLocalBuffer::create(
-            vma, device, false, fallbackBytes,
-            storage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            vma, device, false, fallbackBytes, storage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
         ddgiAtlas_ = gpu::DeviceLocalBuffer::create(vma, device, false, atlasBytes, storage);
     }
 
@@ -2917,9 +2916,7 @@ void HybridModule::render(HybridModuleContext &context) {
         cmd->memoryBarrier(kCompute | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
                                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
-                           VK_PIPELINE_STAGE_2_TRANSFER_BIT | kCompute,
-                           VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT |
-                               VK_ACCESS_2_SHADER_WRITE_BIT);
+                           kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
         cmd->bindDescriptorTable(frame.lightingTable, VK_PIPELINE_BIND_POINT_COMPUTE)
             ->bindComputePipeline(ddgiUpdatePipeline_);
         vkCmdDispatch(vkCmd, hybrid_core::DdgiGrid::budget, 1u, 1u);
@@ -2929,14 +2926,11 @@ void HybridModule::render(HybridModuleContext &context) {
         const uint32_t halfH = (height_ + 1u) / 2u;
         cmd->bindComputePipeline(ddgiResolvePipeline_);
         vkCmdDispatch(vkCmd, (halfW + 7u) / 8u, (halfH + 7u) / 8u, 1u);
-        cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT);
-        GpuProfiler::mark(vkCmd, "hybrid:ddgi_resolve");
-        const std::array<uint32_t, 4> fallbackHeader{0u, 1u, 1u, 0u};
-        vkCmdUpdateBuffer(vkCmd, ddgiFallbackBuffer_->vkBuffer(), 0, sizeof(fallbackHeader), fallbackHeader.data());
-        cmd->memoryBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute,
+        cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute,
                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        GpuProfiler::mark(vkCmd, "hybrid:ddgi_resolve");
         cmd->bindComputePipeline(ddgiUpsamplePipeline_);
-        vkCmdDispatch(vkCmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
+        vkCmdDispatch(vkCmd, (width_ + 15u) / 16u, (height_ + 7u) / 8u, 1u);
         cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT,
                            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | kCompute,
                            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |

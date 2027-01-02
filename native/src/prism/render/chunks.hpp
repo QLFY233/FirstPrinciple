@@ -289,6 +289,8 @@ class Chunks : public SharedObject<Chunks> {
     // Bumped only when visible section geometry changes (reset, install or clear), ignoring background BLAS compactions.
     static uint64_t geometryVersion();
     static void bumpGeometryVersion();
+    // Monotonic counter bumped whenever an already-visible section is replaced in place (noteLightChange).
+    static uint64_t lightChangeSeq();
     // Where the world's light changed last, for WorldUBO.lightChanges. Called once a frame, which is what it counts in.
     static std::array<glm::vec4, 4> lightChanges(const glm::dvec3 &cameraPos, uint32_t framesSinceTimeSet);
     // Development counters: bytes ever allocated for section geometry (indices, positions and materials share one

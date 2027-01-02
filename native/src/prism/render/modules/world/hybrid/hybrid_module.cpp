@@ -907,7 +907,7 @@ void HybridModule::build() {
     localLightFrameCounter_ = 0u;
     lastGeometryVersion_ = ~0ull;
     lastChunksGeneration_ = ~0ull;
-    prevLightChangeAges_.fill(255.0f);
+    lastLightChangeSeq_ = ~0ull;
     prevActiveLightIds_.clear();
     prevLightStates_.clear();
     activeLocalLightsCpu_.clear();
@@ -1895,22 +1895,15 @@ void HybridModule::render(HybridModuleContext &context) {
                                   (glm::dot(currPrimaryDir, prevPrimaryDir_) < 0.9995f) ||
                                   (buffers->framesSinceTimeSet() <= 1u);
 
-    // Track dynamic scene invalidation: bump localLightSceneVersion_ ONLY when geometry/generation/lightChanges
+    // Track dynamic scene invalidation: bump localLightSceneVersion_ ONLY when geometry/generation/lightChangeSeq
     // actually change or camera teleports (never blindly every frame so the world-space visibility cache stays hot).
     const uint64_t currGeomVersion = Chunks::geometryVersion();
     const uint64_t currChunksGen = chunks->generation();
-    bool lightChangeTriggered = false;
-    for (size_t i = 0; i < 4; ++i) {
-        const float w = worldUbo.lightChanges[i].w;
-        const float reach = std::floor(std::max(w, 0.0f) / 256.0f);
-        const float age = std::fmod(std::max(w, 0.0f), 256.0f);
-        if (reach > 0.0f && (age < 1.5f || age < prevLightChangeAges_[i])) {
-            lightChangeTriggered = true;
-        }
-        prevLightChangeAges_[i] = (reach > 0.0f) ? age : 255.0f;
-    }
+    const uint64_t currLightChangeSeq = Chunks::lightChangeSeq();
     const bool chunksGenChanged = (currChunksGen != lastChunksGeneration_);
-    const bool geometryChanged = currGeomVersion != lastGeometryVersion_;
+    const bool geometryChanged = (currGeomVersion != lastGeometryVersion_);
+    const bool lightChangeTriggered =
+        (lastLightChangeSeq_ != ~0ull) && (currLightChangeSeq != lastLightChangeSeq_);
     const bool sceneInvalidated = !hasPrevCamera_ || geometryChanged || chunksGenChanged ||
                                   cameraTeleported || lightChangeTriggered;
     if (sceneInvalidated) {
@@ -1921,6 +1914,7 @@ void HybridModule::render(HybridModuleContext &context) {
     }
     lastGeometryVersion_ = currGeomVersion;
     lastChunksGeneration_ = currChunksGen;
+    lastLightChangeSeq_ = currLightChangeSeq;
     ++localLightFrameCounter_;
 
     glm::ivec3 camCellOrigin{0};
@@ -2381,6 +2375,7 @@ void HybridModule::render(HybridModuleContext &context) {
     // 3d. Assemble global active local lights (dual held + chunk proxies + entity/dropped-item proxies),
     // update per-light world-space invalidation epochs, mark active depth slices, and dispatch 3D frustum clustering.
     constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    const uint32_t frameMaxLocalRays = maxLocalRaysPerPx_.load(std::memory_order_relaxed);
     bool localLightHistoryChanged = sceneInvalidated;
     {
         if (!hasPrevCamera_ || chunksGenChanged || cameraTeleported) {
@@ -2742,7 +2737,7 @@ void HybridModule::render(HybridModuleContext &context) {
                                       hybrid_core::kHybridClusterFlagDepthPartitioned;
         const hybrid_core::HybridClusterUBO clusterUbo = hybrid_core::makeHybridClusterUBO(
             reverseZProj, rasterView, width_, height_, static_cast<uint32_t>(activeLocalLightsCpu_.size()),
-            maxLocalRaysPerPx_.load(std::memory_order_relaxed), localLightSceneVersion_,
+            frameMaxLocalRays, localLightSceneVersion_,
             hybrid_core::kHybridClusterZNear, hybrid_core::kHybridClusterZFar, hybrid_core::kHybridClusterGridZ,
             clusterFlags, localLightFrameCounter_, hybrid_core::kHybridVisCacheMask,
             hybrid_core::kHybridVisCacheDefaultMaxAge);
@@ -2904,17 +2899,18 @@ void HybridModule::render(HybridModuleContext &context) {
     cmd->bindDescriptorTable(frame.lightingTable, VK_PIPELINE_BIND_POINT_COMPUTE)
         ->bindComputePipeline(lightingPipeline_);
     vkCmdDispatch(vkCmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
-    if (hasTlas && !activeLocalLightsCpu_.empty()) {
+    cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                       VK_ACCESS_2_HOST_READ_BIT);
+    GpuProfiler::mark(vkCmd, "hybrid:lighting");
+    if (hasTlas && !activeLocalLightsCpu_.empty() && frameMaxLocalRays > 0u) {
         cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute,
                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
         cmd->bindComputePipeline(visCacheCommitPipeline_);
         vkCmdDispatch(vkCmd, hybrid_core::kHybridVisCacheCommitGroups, 1u, 1u);
+        GpuProfiler::mark(vkCmd, "hybrid:vis_cache_commit");
         cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, kCompute,
                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     }
-    cmd->memoryBarrier(kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
-                       VK_ACCESS_2_HOST_READ_BIT);
-    GpuProfiler::mark(vkCmd, "hybrid:lighting");
 
     // 4b. Lightweight spatiotemporal shadow denoiser (temporal accumulation + 2-step À-Trous + final shading).
     if (runDenoise) {

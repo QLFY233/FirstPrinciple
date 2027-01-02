@@ -10,6 +10,7 @@ namespace {
 
 std::atomic<uint64_t> g_contentVersion{0};
 std::atomic<uint64_t> g_geometryVersion{0};
+std::atomic<uint64_t> g_lightChangeSeq{0};
 
 // A section that was built anew where one stood.
 struct LightChange {
@@ -26,6 +27,7 @@ std::mutex g_lightChangesMutex;
 std::array<LightChange, 3> g_lightChanges;
 
 void noteLightChange(const glm::ivec3 &section, bool lamps) {
+    g_lightChangeSeq.fetch_add(1, std::memory_order_acq_rel);
     std::scoped_lock lock(g_lightChangesMutex);
     LightChange *place = &g_lightChanges[0];
     for (LightChange &change : g_lightChanges) {
@@ -99,6 +101,10 @@ uint64_t Chunks::geometryVersion() {
 
 void Chunks::bumpGeometryVersion() {
     g_geometryVersion.fetch_add(1, std::memory_order_acq_rel);
+}
+
+uint64_t Chunks::lightChangeSeq() {
+    return g_lightChangeSeq.load(std::memory_order_acquire);
 }
 
 void Chunks::reset(uint32_t numChunks, uint32_t sizeX, uint32_t sizeY, uint32_t sizeZ, int32_t bottomSectionCoord) {

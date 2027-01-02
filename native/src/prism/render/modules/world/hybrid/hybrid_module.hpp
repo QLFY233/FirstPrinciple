@@ -260,7 +260,7 @@ class HybridModule : public WorldModule, public SharedObject<HybridModule> {
     uint32_t localLightFrameCounter_ = 0u;
     uint64_t lastGeometryVersion_ = ~0ull;
     uint64_t lastChunksGeneration_ = ~0ull;
-    std::array<float, 4> prevLightChangeAges_{255.0f, 255.0f, 255.0f, 255.0f};
+    uint64_t lastLightChangeSeq_ = ~0ull;
     std::unordered_set<uint64_t> prevActiveLightIds_;
     std::unordered_map<uint64_t, PrevLightState> prevLightStates_;
     std::vector<hybrid_core::HybridLocalLight> activeLocalLightsCpu_;

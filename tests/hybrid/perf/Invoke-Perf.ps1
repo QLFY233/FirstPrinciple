@@ -7,10 +7,16 @@ param(
     [ValidateRange(1,9)][int]$Rounds = 1,
     [ValidateRange(5,60)][int]$Seconds = 31,
     [ValidateSet('Default','Off','On','Feedback')][string]$Ddgi = 'Default',
-    [string[]]$Scene = @()
+    [string[]]$Scene = @(),
+    [switch]$Quick
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($Quick) {
+    if (!$PSBoundParameters.ContainsKey('Scene')) { $Scene = @('coast','thunder','nether') }
+    if (!$PSBoundParameters.ContainsKey('Seconds')) { $Seconds = 10 }
+    if (!$PSBoundParameters.ContainsKey('Mode')) { $Mode = 'Native' }
+}
 $version = '26.4.1-Fabric_0.20.1'
 $game = Join-Path $McRoot "versions/$version"
 $launcher = Join-Path $McRoot 'launch-m0-test.ps1'
@@ -127,8 +133,10 @@ try {
                 $weather = if ($s.weather) { $s.weather } else { 'clear' }
                 $steps += "$($t):cmd=/weather $weather"
                 $steps += "$($t+3):cmd=/execute in minecraft:$($s.dimension) run tp @s $($s.pose -join ' ')"
-                $steps += "$($t+243):shot=$($tag)_$label"
-                $t += 283
+                $warmupShot = if ($Quick) { 140 } else { 243 }
+                $warmupDone = if ($Quick) { 160 } else { 283 }
+                $steps += "$($t+$warmupShot):shot=$($tag)_$label"
+                $t += $warmupDone
                 $steps += "$($t):fps=begin_$label","$($t):frames=start:$label"
                 $t += $Seconds * 20
                 $steps += "$($t):frames=stop","$($t):fps=end_$label"

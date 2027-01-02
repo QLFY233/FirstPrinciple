@@ -38,6 +38,25 @@ struct MaterialIdDiffMetrics {
     double mismatchedRatio = 0.0;
 };
 
+struct LinearLocalDiffMetrics {
+    bool compared = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t surfacePixels = 0;
+    double meanAbsError = 0.0;
+    double rmse = 0.0;
+    double maxAbsError = 0.0;
+    double meanSignedError = 0.0;
+    double relativeLumaError = 0.0;
+    double signedLumaBiasRatio = 0.0;
+    double refMeanLuma = 0.0;
+    double candMeanLuma = 0.0;
+    double refMaxRgb = 0.0;
+    double candMaxRgb = 0.0;
+    uint64_t leakPixels = 0;
+    uint64_t deficitPixels = 0;
+};
+
 struct CompareOptions {
     std::string referenceDir;
     std::string candidateDir;
@@ -60,6 +79,7 @@ struct CompareResult {
     ImageDiffMetrics sunVisDiff;
     DepthDiffMetrics depthDiff;
     MaterialIdDiffMetrics materialDiff;
+    LinearLocalDiffMetrics linearLocalDiff;
     std::vector<std::string> passedChecks;
     std::vector<std::string> failedChecks;
     std::string errorMessage;
@@ -80,6 +100,13 @@ DepthDiffMetrics compareDepthBuffers(const float *refDepth,
 MaterialIdDiffMetrics compareMaterialIdBuffers(const uint32_t *refIds,
                                                const uint32_t *candIds,
                                                size_t count);
+
+LinearLocalDiffMetrics compareLinearLocalBuffers(uint32_t width,
+                                                 uint32_t height,
+                                                 const float *refRgba32f,
+                                                 const float *candRgba32f,
+                                                 std::vector<uint8_t> *outHeatmapRgba = nullptr,
+                                                 float amplify = 2.0f);
 
 // Directory-level comparison CLI backend for RenderLab outputs.
 CompareResult compareRenderDirectories(const CompareOptions &options);

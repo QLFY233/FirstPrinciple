@@ -50,10 +50,15 @@ struct HybridSceneParams {
     bool wallPresent = true;
     bool pillarPresent = true;
     std::string debugView = "off"; // matches HybridDebugView names
+    std::string localLightMode = "legacy"; // "legacy" | "game" | "reference"
     uint32_t maxLocalRaysPerPx = 2u;
+    bool maxLocalRaysExplicit = false;
     bool softShadows = false;
     bool activeClusterMask = true;
     bool visCacheEnabled = true;
+    uint32_t refSpp = 16u;
+    uint32_t refSeed = 0u;
+    bool gameQuadRot = false;
 };
 
 struct ProceduralSceneData {
@@ -107,5 +112,16 @@ nlohmann::json toJson(const HybridSceneParams &params);
 bool generateM4bSoftShadowCacheFixture(const std::string &outDir,
                                        uint32_t numFrames,
                                        std::string &errorOut);
+
+// Generates label-free P0-1 local-light diagnostic & pre-truncation reference `.rlscene` v1 fixtures:
+//   - "equal": N equal-contribution unoccluded lights on a symmetric ring facing a flat wall (analytical cross-check + 1/4/5/6/7/8/9 breakpoints)
+//   - "front6-occluded": 6 bright occluded lights behind a solid divider wall + 1 weaker unobstructed 7th light (Counterexample A)
+//   - "global-cap": (N-1) near-camera high-rank decoy lights (out of back-wall range) + 1 visible back-wall light (1024/1025 Counterexample B)
+//   - "soft-penumbra": off-axis area light + floating occluder casting a centered penumbra for SPP doubling convergence
+bool generateLocalLightDiagFixture(const std::string &outDir,
+                                   const std::string &scenario,
+                                   uint32_t lightCount,
+                                   uint32_t numFrames,
+                                   std::string &errorOut);
 
 } // namespace hybrid_core

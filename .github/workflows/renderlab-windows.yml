@@ -105,6 +105,8 @@ jobs:
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1c_gbuffer_vert.spv"
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1c_gbuffer_frag.spv"
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/m1c_sun_shadow_comp.spv"
+          test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/replay_local_game_comp.spv"
+          test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/replay_local_reference_comp.spv"
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/replay_vis_cache_commit_comp.spv"
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/replay_ddgi_update_comp.spv"
           test -s "$BUILD_DIR/src/tools/renderlab/Release/shaders/world/hybrid/replay_ddgi_resolve_comp.spv"
@@ -223,6 +225,8 @@ jobs:
               "m1c_gbuffer_vert.spv",
               "m1c_gbuffer_frag.spv",
               "m1c_sun_shadow_comp.spv",
+              "replay_local_game_comp.spv",
+              "replay_local_reference_comp.spv",
               "replay_vis_cache_commit_comp.spv",
           ]
           rel_files = ["renderlab.exe"]

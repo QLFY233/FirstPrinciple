@@ -164,7 +164,8 @@ void printHelp() {
         << "Usage:\n"
         << "  renderlab doctor [--json <path>] [--device <index>]\n"
         << "  renderlab validate --scene <dir> [--json <path>]\n"
-        << "  renderlab generate-fixture --out <dir> [--preset default|m4a-local-light|m4b-soft-shadow-cache|m5-ddgi] [--frames N]\n"
+        << "  renderlab generate-fixture --out <dir> [--preset default|m4a-local-light|m4b-soft-shadow-cache|m5-ddgi|local-light-diag]\n"
+        << "                             [--scenario equal|front6-occluded|global-cap|soft-penumbra] [--lights N] [--frames N]\n"
         << "  renderlab render [--scene triangle|single-block|room] [--width 1280] [--height 720]\n"
         << "                   [--frames 5] [--device <index>] [--shader-dir <dir>] [--out <dir>]\n"
         << "                   [--config <json>] [--set key=value ...] [--dump all]\n"
@@ -172,6 +173,8 @@ void printHelp() {
         << "  renderlab replay --scene <dir> [--frames A:B] [--dump-frames 0,60,120,179]\n"
         << "                   [--width W] [--height H] [--device <index>] [--shader-dir <dir>]\n"
         << "                   [--config <json>] [--set key=value ...] [--soft-shadows [on|off]]\n"
+        << "                   [--local-light-mode legacy|game|reference] [--ref-spp N] [--ref-seed N]\n"
+        << "                   [--probe-pixel X,Y] [--dump-linear-local]\n"
         << "                   [--active-cluster-mask on|off] [--ddgi [--ddgi-feedback]] [--require-renderer hybrid]\n"
         << "                   --out <dir>\n"
         << "  renderlab compare --reference <dirA> --candidate <dirB> [--profile inspect|regression]\n"
@@ -608,6 +611,16 @@ int cmdCompare(int argc, char **argv) {
         std::cout << "Material ID: mismatchedPixels=" << res.materialDiff.mismatchedPixels
                   << " (" << (res.materialDiff.mismatchedRatio * 100.0) << "%)\n";
     }
+    if (res.linearLocalDiff.compared) {
+        std::cout << "Linear Local Direct (FP32): surfacePixels=" << res.linearLocalDiff.surfacePixels
+                  << " MAE=" << res.linearLocalDiff.meanAbsError
+                  << " RMSE=" << res.linearLocalDiff.rmse
+                  << " MaxErr=" << res.linearLocalDiff.maxAbsError
+                  << " RelLumaErr=" << (res.linearLocalDiff.relativeLumaError * 100.0) << "%"
+                  << " SignedBias=" << (res.linearLocalDiff.signedLumaBiasRatio * 100.0) << "%"
+                  << " leakPx=" << res.linearLocalDiff.leakPixels
+                  << " deficitPx=" << res.linearLocalDiff.deficitPixels << "\n";
+    }
     if (!res.errorMessage.empty()) {
         std::cerr << "Detail: " << res.errorMessage << "\n";
     }
@@ -712,6 +725,8 @@ int cmdValidate(int argc, char **argv) {
 int cmdGenerateFixture(int argc, char **argv) {
     std::string outDir;
     std::string preset = "default";
+    std::string scenario = "equal";
+    uint32_t lights = 0;
     uint32_t frames = 0;
 
     for (int i = 2; i < argc; ++i) {
@@ -728,6 +743,17 @@ int cmdGenerateFixture(int argc, char **argv) {
                 return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
             }
             preset = argv[++i];
+        } else if (arg == "--scenario") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --scenario\n";
+                return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
+            }
+            scenario = argv[++i];
+        } else if (arg == "--lights") {
+            if (i + 1 >= argc || !parseUint32Arg(argv[++i], lights) || lights == 0) {
+                std::cerr << "Invalid value for --lights\n";
+                return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
+            }
         } else if (arg == "--frames") {
             if (i + 1 >= argc || !parseUint32Arg(argv[++i], frames) || frames == 0) {
                 std::cerr << "Invalid value for --frames\n";
@@ -765,8 +791,21 @@ int cmdGenerateFixture(int argc, char **argv) {
             return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
         }
         ok = hybrid_core::generateM5DdgiFixture(outDir, frames, err);
+    } else if (preset == "local-light-diag") {
+        if (frames == 0) {
+            if (scenario == "global-cap") frames = 4u;
+            else if (scenario == "soft-penumbra") frames = 2u;
+            else frames = 16u;
+        }
+        if (lights == 0) {
+            if (scenario == "global-cap") lights = 1025u;
+            else if (scenario == "front6-occluded") lights = 7u;
+            else if (scenario == "soft-penumbra") lights = 1u;
+            else lights = 4u;
+        }
+        ok = hybrid_core::generateLocalLightDiagFixture(outDir, scenario, lights, frames, err);
     } else {
-        std::cerr << "Unknown --preset '" << preset << "'. Supported: default, m4a-local-light, m4b-soft-shadow-cache, m5-ddgi\n";
+        std::cerr << "Unknown --preset '" << preset << "'. Supported: default, m4a-local-light, m4b-soft-shadow-cache, m5-ddgi, local-light-diag\n";
         return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
     }
 
@@ -844,6 +883,39 @@ int cmdReplay(int argc, char **argv) {
             }
         } else if (arg == "--no-soft-shadows") {
             setOverrides.emplace_back("shadow.soft=false");
+        } else if (arg == "--local-light-mode") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --local-light-mode\n";
+                return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
+            }
+            setOverrides.emplace_back(std::string("local_light.mode=") + argv[++i]);
+        } else if (arg == "--ref-spp") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --ref-spp\n";
+                return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
+            }
+            setOverrides.emplace_back(std::string("local_light.ref_spp=") + argv[++i]);
+        } else if (arg == "--ref-seed") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --ref-seed\n";
+                return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
+            }
+            setOverrides.emplace_back(std::string("local_light.ref_seed=") + argv[++i]);
+        } else if (arg == "--probe-pixel") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --probe-pixel (expected X,Y)\n";
+                return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
+            }
+            std::vector<uint32_t> coords;
+            if (!parseUint32ListArg(argv[++i], coords) || coords.size() != 2u) {
+                std::cerr << "Invalid --probe-pixel (expected X,Y)\n";
+                return static_cast<int>(hybrid_core::ExitCode::InvalidArgsOrScene);
+            }
+            cfg.hasProbePixel = true;
+            cfg.probeX = coords[0];
+            cfg.probeY = coords[1];
+        } else if (arg == "--dump-linear-local") {
+            cfg.dumpLinearLocal = true;
         } else if (arg == "--ddgi") {
             cfg.ddgi = true;
         } else if (arg == "--ddgi-feedback") {

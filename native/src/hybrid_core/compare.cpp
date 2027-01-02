@@ -160,6 +160,118 @@ MaterialIdDiffMetrics compareMaterialIdBuffers(const uint32_t *refIds,
     return m;
 }
 
+LinearLocalDiffMetrics compareLinearLocalBuffers(uint32_t width,
+                                                 uint32_t height,
+                                                 const float *refRgba32f,
+                                                 const float *candRgba32f,
+                                                 std::vector<uint8_t> *outHeatmapRgba,
+                                                 float amplify) {
+    LinearLocalDiffMetrics m{};
+    m.compared = true;
+    m.width = width;
+    m.height = height;
+    const uint64_t totalPixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (outHeatmapRgba != nullptr) {
+        outHeatmapRgba->assign(static_cast<size_t>(totalPixels) * 4u, 0u);
+    }
+    if (totalPixels == 0 || refRgba32f == nullptr || candRgba32f == nullptr) {
+        return m;
+    }
+
+    auto luma = [](double r, double g, double b) {
+        return std::max(r, 0.0) * 0.2126 + std::max(g, 0.0) * 0.7152 + std::max(b, 0.0) * 0.0722;
+    };
+
+    double sumAbs = 0.0;
+    double sumSq = 0.0;
+    double sumSigned = 0.0;
+    double maxAbs = 0.0;
+    double sumRefLuma = 0.0;
+    double sumCandLuma = 0.0;
+    double sumAbsLumaDiff = 0.0;
+    double refMaxRgb = 0.0;
+    double candMaxRgb = 0.0;
+
+    for (uint64_t i = 0; i < totalPixels; ++i) {
+        const size_t idx = static_cast<size_t>(i) * 4u;
+        const float ra = refRgba32f[idx + 3u];
+        const float ca = candRgba32f[idx + 3u];
+        const bool isSurface = (ra > 0.5f) || (ca > 0.5f);
+        if (!isSurface) {
+            if (outHeatmapRgba != nullptr) {
+                (*outHeatmapRgba)[idx + 3u] = 255u;
+            }
+            continue;
+        }
+        ++m.surfacePixels;
+
+        double pixMax = 0.0;
+        double pixSigned = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            const double rv = std::isfinite(refRgba32f[idx + c]) ? static_cast<double>(refRgba32f[idx + c]) : 0.0;
+            const double cv = std::isfinite(candRgba32f[idx + c]) ? static_cast<double>(candRgba32f[idx + c]) : 0.0;
+            const double diff = cv - rv;
+            const double ad = std::fabs(diff);
+            sumAbs += ad;
+            sumSq += diff * diff;
+            sumSigned += diff;
+            if (ad > maxAbs) maxAbs = ad;
+            if (ad > pixMax) pixMax = ad;
+            pixSigned += diff;
+            if (rv > refMaxRgb) refMaxRgb = rv;
+            if (cv > candMaxRgb) candMaxRgb = cv;
+        }
+
+        const double rl = luma(refRgba32f[idx + 0u], refRgba32f[idx + 1u], refRgba32f[idx + 2u]);
+        const double cl = luma(candRgba32f[idx + 0u], candRgba32f[idx + 1u], candRgba32f[idx + 2u]);
+        sumRefLuma += rl;
+        sumCandLuma += cl;
+        sumAbsLumaDiff += std::fabs(cl - rl);
+
+        if (rl <= 1e-6 && cl > 1e-5) {
+            ++m.leakPixels;
+        } else if (rl > 1e-5 && cl < rl * 0.99) {
+            ++m.deficitPixels;
+        }
+
+        if (outHeatmapRgba != nullptr) {
+            // Cyan/blue = deficit (cand < ref), red/yellow = excess/leak (cand > ref).
+            const float mag = std::clamp(static_cast<float>(pixMax) * amplify, 0.0f, 1.0f);
+            const uint8_t u = static_cast<uint8_t>(std::round(mag * 255.0f));
+            if (pixSigned < 0.0) {
+                (*outHeatmapRgba)[idx + 0u] = 0u;
+                (*outHeatmapRgba)[idx + 1u] = static_cast<uint8_t>(u / 2u);
+                (*outHeatmapRgba)[idx + 2u] = u;
+            } else {
+                (*outHeatmapRgba)[idx + 0u] = u;
+                (*outHeatmapRgba)[idx + 1u] = static_cast<uint8_t>(u / 2u);
+                (*outHeatmapRgba)[idx + 2u] = 0u;
+            }
+            (*outHeatmapRgba)[idx + 3u] = 255u;
+        }
+    }
+
+    if (m.surfacePixels > 0) {
+        const double denomCh = static_cast<double>(m.surfacePixels) * 3.0;
+        m.meanAbsError = sumAbs / denomCh;
+        m.rmse = std::sqrt(sumSq / denomCh);
+        m.maxAbsError = maxAbs;
+        m.meanSignedError = sumSigned / denomCh;
+        m.refMeanLuma = sumRefLuma / static_cast<double>(m.surfacePixels);
+        m.candMeanLuma = sumCandLuma / static_cast<double>(m.surfacePixels);
+        m.refMaxRgb = refMaxRgb;
+        m.candMaxRgb = candMaxRgb;
+        if (sumRefLuma > 1e-12) {
+            m.relativeLumaError = sumAbsLumaDiff / sumRefLuma;
+            m.signedLumaBiasRatio = (sumCandLuma - sumRefLuma) / sumRefLuma;
+        } else if (sumAbsLumaDiff > 1e-12) {
+            m.relativeLumaError = 1.0;
+            m.signedLumaBiasRatio = 1.0;
+        }
+    }
+    return m;
+}
+
 CompareResult compareRenderDirectories(const CompareOptions &options) {
     CompareResult res{};
     res.profile = options.profile;
@@ -262,6 +374,32 @@ CompareResult compareRenderDirectories(const CompareOptions &options) {
                                                     expectedCount);
     }
 
+    // Optional pre-tonemap FP32 linear direct local-light comparison (local-direct-linear.bin).
+    std::vector<uint8_t> linearLocalHeatmap;
+    const std::filesystem::path refLinPath = refDir / "local-direct-linear.bin";
+    const std::filesystem::path candLinPath = candDir / "local-direct-linear.bin";
+    if (std::filesystem::exists(refLinPath) && std::filesystem::exists(candLinPath)) {
+        std::vector<uint8_t> refBytes, candBytes;
+        if (!readBinaryFile(refLinPath, refBytes, ioErr) || !readBinaryFile(candLinPath, candBytes, ioErr)) {
+            res.status = "ERROR";
+            res.exitCode = ExitCode::InvalidArgsOrScene;
+            res.errorMessage = ioErr;
+            return res;
+        }
+        const size_t expectedLinBytes = expectedCount * 4u * sizeof(float);
+        if (refBytes.size() != expectedLinBytes || candBytes.size() != expectedLinBytes) {
+            res.status = "ERROR";
+            res.exitCode = ExitCode::InvalidArgsOrScene;
+            res.errorMessage = "local-direct-linear.bin byte size does not match image resolution.";
+            return res;
+        }
+        res.linearLocalDiff = compareLinearLocalBuffers(rw, rh,
+                                                        reinterpret_cast<const float *>(refBytes.data()),
+                                                        reinterpret_cast<const float *>(candBytes.data()),
+                                                        &linearLocalHeatmap,
+                                                        2.0f);
+    }
+
     // Evaluate regression / contract assertions.
     if (options.profile == "regression") {
         if (options.expectSameGeometry) {
@@ -355,6 +493,14 @@ CompareResult compareRenderDirectories(const CompareOptions &options) {
                 return res;
             }
         }
+        if (res.linearLocalDiff.compared && !linearLocalHeatmap.empty()) {
+            if (!writePngRgba8((outDir / "local-direct-linear-diff.png").string(), rw, rh, linearLocalHeatmap.data(), ioErr)) {
+                res.status = "ERROR";
+                res.exitCode = ExitCode::DeviceOrInternalError;
+                res.errorMessage = ioErr;
+                return res;
+            }
+        }
         if (!writeTextFileLocal(outDir / "metrics.json", toMetricsJson(res).dump(2) + "\n", ioErr) ||
             !writeTextFileLocal(outDir / "summary.json", toSummaryJson(res, options).dump(2) + "\n", ioErr)) {
             res.status = "ERROR";
@@ -399,6 +545,24 @@ nlohmann::json toMetricsJson(const CompareResult &result) {
             {"totalPixels", result.materialDiff.totalPixels},
             {"mismatchedPixels", result.materialDiff.mismatchedPixels},
             {"mismatchedRatio", result.materialDiff.mismatchedRatio},
+        }},
+        {"localDirectLinear", {
+            {"compared", result.linearLocalDiff.compared},
+            {"width", result.linearLocalDiff.width},
+            {"height", result.linearLocalDiff.height},
+            {"surfacePixels", result.linearLocalDiff.surfacePixels},
+            {"meanAbsError", result.linearLocalDiff.meanAbsError},
+            {"rmse", result.linearLocalDiff.rmse},
+            {"maxAbsError", result.linearLocalDiff.maxAbsError},
+            {"meanSignedError", result.linearLocalDiff.meanSignedError},
+            {"relativeLumaError", result.linearLocalDiff.relativeLumaError},
+            {"signedLumaBiasRatio", result.linearLocalDiff.signedLumaBiasRatio},
+            {"refMeanLuma", result.linearLocalDiff.refMeanLuma},
+            {"candMeanLuma", result.linearLocalDiff.candMeanLuma},
+            {"refMaxRgb", result.linearLocalDiff.refMaxRgb},
+            {"candMaxRgb", result.linearLocalDiff.candMaxRgb},
+            {"leakPixels", result.linearLocalDiff.leakPixels},
+            {"deficitPixels", result.linearLocalDiff.deficitPixels},
         }},
     };
 }

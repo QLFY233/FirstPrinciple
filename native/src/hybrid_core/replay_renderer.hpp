@@ -58,6 +58,10 @@ struct ReplayConfig {
     bool requireHybridCapabilities = true;
     bool ddgi = false;
     bool ddgiFeedback = false;
+    bool hasProbePixel = false;
+    uint32_t probeX = 0;
+    uint32_t probeY = 0;
+    bool dumpLinearLocal = false;
     HybridSceneParams params{};
 };
 
@@ -89,11 +93,17 @@ struct ReplayResult {
     std::string gbufferVertSha256;
     std::string gbufferFragSha256;
     std::string sunShadowCompSha256;
+    std::string localGameCompSha256;
+    std::string localRefCompSha256;
     std::string visCacheCommitSha256;
     std::string clusterMarkCompSha256;
     std::string lightClusterCompSha256;
     bool ddgi = false;
     bool ddgiFeedback = false;
+    bool dumpLinearLocal = false;
+    bool probeEnabled = false;
+    uint32_t probeX = 0;
+    uint32_t probeY = 0;
     std::string ddgiUpdateSha256;
     std::string ddgiResolveSha256;
 

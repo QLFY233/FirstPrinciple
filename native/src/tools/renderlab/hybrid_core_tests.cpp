@@ -1697,6 +1697,116 @@ void testM5DdgiFixture() {
     fs::remove_all(tmp, ec);
 }
 
+void testP01LocalLightReferenceContractAndFixtures() {
+    namespace fs = std::filesystem;
+
+    // 1. Config parameter parsing & rejection for local_light.mode / ref_spp / ref_seed.
+    {
+        hybrid_core::HybridSceneParams p{};
+        std::string err;
+        CHECK(p.localLightMode == "legacy");
+        CHECK(!p.maxLocalRaysExplicit);
+        CHECK(hybrid_core::applySceneParamOverride(p, "local_light.mode=game", err));
+        CHECK(p.localLightMode == "game");
+        CHECK(hybrid_core::applySceneParamOverride(p, "local_light.mode=reference", err));
+        CHECK(p.localLightMode == "reference");
+        CHECK(hybrid_core::applySceneParamOverride(p, "local_light.ref_spp=128", err));
+        CHECK(p.refSpp == 128u);
+        CHECK(hybrid_core::applySceneParamOverride(p, "local_light.ref_seed=42", err));
+        CHECK(p.refSeed == 42u);
+        CHECK(hybrid_core::applySceneParamOverride(p, "local_light.max_rays=4", err));
+        CHECK(p.maxLocalRaysExplicit && p.maxLocalRaysPerPx == 4u);
+
+        CHECK(!hybrid_core::applySceneParamOverride(p, "local_light.mode=invalid", err));
+        CHECK(!hybrid_core::applySceneParamOverride(p, "local_light.ref_spp=0", err));
+        CHECK(!hybrid_core::applySceneParamOverride(p, "local_light.ref_spp=5000", err));
+    }
+
+    // 2. Analytical equal-contribution circle symmetry & CPU evaluation contract.
+    {
+        const glm::vec3 surfPos(0.0f, 2.0f, -4.0f);
+        const glm::vec3 N(0.0f, 0.0f, 1.0f);
+        const glm::vec3 V(0.0f, 0.0f, 1.0f);
+        const glm::vec3 albedo(0.8f, 0.8f, 0.8f);
+        const float roughness = 0.875f;
+
+        glm::vec3 firstContrib(0.0f);
+        constexpr int kN = 9;
+        for (int i = 0; i < kN; ++i) {
+            const float angle = 6.28318530718f * static_cast<float>(i) / static_cast<float>(kN);
+            hybrid_core::HybridLocalLight l{};
+            l.posRange = glm::vec4(1.8f * std::cos(angle), 2.0f + 1.8f * std::sin(angle), -2.0f, 16.0f);
+            l.colorRadius = glm::vec4(6.0f, 5.0f, 4.0f, 0.10f);
+            l.flagsAndKind = hybrid_core::packHybridLightFlags(
+                hybrid_core::HybridLocalLightKind::BlockPoint,
+                hybrid_core::HybridLocalLightFalloff::Flame, 0u, 1u);
+            l.priorityBias = 1.0f;
+            const glm::vec3 c = hybrid_core::evalHybridLocalLightUnshadowedCpu(l, surfPos, N, V, albedo, roughness, 0.0f);
+            CHECK(c.r > 0.1f && c.g > 0.1f && c.b > 0.05f);
+            if (i == 0) {
+                firstContrib = c;
+            } else {
+                CHECK(glm::length(c - firstContrib) < 1e-5f);
+            }
+        }
+    }
+
+    // 3. FP32 linear local-light comparison metrics (MAE, RMSE, signed bias, leak, deficit).
+    {
+        const float refBuf[16] = {
+            1.0f, 1.0f, 1.0f, 1.0f,  // pixel 0: exact match
+            1.0f, 1.0f, 1.0f, 1.0f,  // pixel 1: deficit (50% missing)
+            0.0f, 0.0f, 0.0f, 1.0f,  // pixel 2: leak (cand > 0 while ref == 0)
+            0.0f, 0.0f, 0.0f, 0.0f,  // pixel 3: sky (ignored)
+        };
+        const float candBuf[16] = {
+            1.0f, 1.0f, 1.0f, 1.0f,
+            0.5f, 0.5f, 0.5f, 1.0f,
+            0.25f, 0.25f, 0.25f, 1.0f,
+            9.0f, 9.0f, 9.0f, 0.0f,
+        };
+        std::vector<uint8_t> heatmap;
+        const auto m = hybrid_core::compareLinearLocalBuffers(2u, 2u, refBuf, candBuf, &heatmap);
+        CHECK(m.compared);
+        CHECK(m.surfacePixels == 3u);
+        CHECK(m.deficitPixels == 1u);
+        CHECK(m.leakPixels == 1u);
+        CHECK(std::fabs(m.meanAbsError - 0.25) < 1e-6);
+        CHECK(std::fabs(m.maxAbsError - 0.5) < 1e-6);
+        CHECK(std::fabs(m.meanSignedError - (-0.25 / 3.0)) < 1e-6);
+        CHECK(heatmap.size() == 16u);
+    }
+
+    // 4. Generate & strictly validate all 4 P0-1 local-light-diag fixture scenarios.
+    const fs::path baseTmp = fs::temp_directory_path() / "radiante_p01_diag_fixture_tests";
+    std::error_code ec;
+    fs::remove_all(baseTmp, ec);
+
+    struct CaseSpec {
+        const char *scenario;
+        uint32_t lights;
+        uint32_t frames;
+        uint32_t expectedLights;
+    };
+    const CaseSpec cases[] = {
+        {"equal", 9u, 16u, 9u},
+        {"front6-occluded", 7u, 16u, 7u},
+        {"global-cap", 1025u, 4u, 1025u},
+        {"soft-penumbra", 1u, 2u, 1u},
+    };
+    for (const auto &cs : cases) {
+        const fs::path dir = baseTmp / cs.scenario;
+        std::string err;
+        CHECK_MSG(hybrid_core::generateLocalLightDiagFixture(dir.string(), cs.scenario, cs.lights, cs.frames, err), err);
+        hybrid_core::RlValidationReport rep{};
+        CHECK_MSG(hybrid_core::validateRlScene(dir.string(), rep, err), err);
+        CHECK(rep.valid);
+        CHECK(rep.frameCount == cs.frames);
+        CHECK(rep.initialLightCount == cs.expectedLights);
+    }
+    fs::remove_all(baseTmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1717,6 +1827,7 @@ int main() {
     testM4bSoftShadowCacheFixture();
     testDdgiGrid();
     testM5DdgiFixture();
+    testP01LocalLightReferenceContractAndFixtures();
 
     if (gFailures != 0) {
         std::cerr << "hybrid_core_tests: " << gFailures << " failure(s)\n";

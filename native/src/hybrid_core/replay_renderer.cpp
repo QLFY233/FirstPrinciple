@@ -443,6 +443,51 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     result.width = renderW;
     result.height = renderH;
 
+    HybridLocalLightMode localMode = HybridLocalLightMode::Legacy;
+    if (config.params.localLightMode == "game") {
+        localMode = HybridLocalLightMode::Game;
+    } else if (config.params.localLightMode == "reference") {
+        localMode = HybridLocalLightMode::Reference;
+    } else if (config.params.localLightMode != "legacy") {
+        result.status = "ERROR";
+        result.exitCode = ExitCode::InvalidArgsOrScene;
+        result.errorMessage = "Unsupported local_light.mode: " + config.params.localLightMode;
+        writeRunJsonSafe();
+        return result;
+    }
+    const bool isGameMode = (localMode == HybridLocalLightMode::Game);
+    const bool isRefMode = (localMode == HybridLocalLightMode::Reference);
+    if (!isGameMode && !isRefMode && (config.dumpLinearLocal || config.hasProbePixel)) {
+        result.status = "ERROR";
+        result.exitCode = ExitCode::InvalidArgsOrScene;
+        result.errorMessage = "--dump-linear-local and --probe-pixel require --local-light-mode game or reference.";
+        writeRunJsonSafe();
+        return result;
+    }
+    const bool enableLinearLocal = isGameMode || isRefMode;
+    const bool enableProbeDiag = isGameMode || isRefMode;
+    const uint32_t probeX = config.hasProbePixel ? config.probeX : (renderW / 2u);
+    const uint32_t probeY = config.hasProbePixel ? config.probeY : (renderH / 2u);
+    if (config.hasProbePixel && (probeX >= renderW || probeY >= renderH)) {
+        result.status = "ERROR";
+        result.exitCode = ExitCode::InvalidArgsOrScene;
+        result.errorMessage = "Probe pixel (" + std::to_string(probeX) + "," + std::to_string(probeY) +
+                              ") out of bounds for " + std::to_string(renderW) + "x" + std::to_string(renderH) + ".";
+        writeRunJsonSafe();
+        return result;
+    }
+    const uint32_t effectiveMaxLocalRays =
+        isGameMode
+            ? (config.params.maxLocalRaysExplicit
+                   ? std::min(config.params.maxLocalRaysPerPx, kHybridGameMaxLocalRays)
+                   : kHybridDefaultMaxLocalRaysPerPx)
+            : config.params.maxLocalRaysPerPx;
+    result.effectiveParams.maxLocalRaysPerPx = effectiveMaxLocalRays;
+    result.dumpLinearLocal = enableLinearLocal;
+    result.probeEnabled = enableProbeDiag;
+    result.probeX = probeX;
+    result.probeY = probeY;
+
     std::set<uint32_t> dumpFrameSet;
     for (uint32_t df : config.dumpFrames) {
         if (df >= fStart && df <= fEnd) {
@@ -475,15 +520,20 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     result.hasSelectedDevice = true;
     result.selectedDevice = doctor.devices[static_cast<size_t>(doctor.selectedDeviceIndex)];
 
-    // Step 3: Load M1c + M4a + M4b SPIR-V shaders.
+    // Step 3: Load M1c + M4a + M4b + P0-1 SPIR-V shaders.
     const fs::path shaderDir(config.shaderDir);
     std::vector<uint32_t> gbufVertSpv, gbufFragSpv, shadowCompSpv, clusterMarkCompSpv, clusterCompSpv;
+    std::vector<uint32_t> localGameSpv, localRefSpv;
     std::vector<uint32_t> cacheCommitSpv;
     std::vector<uint32_t> updateSpv, resolveSpv;
     std::string spvErr;
     if ((config.ddgi &&
          (!loadSpirvFile(shaderDir / "replay_ddgi_update_comp.spv", updateSpv, result.ddgiUpdateSha256, spvErr) ||
           !loadSpirvFile(shaderDir / "replay_ddgi_resolve_comp.spv", resolveSpv, result.ddgiResolveSha256, spvErr))) ||
+        (isGameMode &&
+         !loadSpirvFile(shaderDir / "replay_local_game_comp.spv", localGameSpv, result.localGameCompSha256, spvErr)) ||
+        (isRefMode &&
+         !loadSpirvFile(shaderDir / "replay_local_reference_comp.spv", localRefSpv, result.localRefCompSha256, spvErr)) ||
         !loadSpirvFile(shaderDir / "m1c_gbuffer_vert.spv", gbufVertSpv, result.gbufferVertSha256, spvErr) ||
         !loadSpirvFile(shaderDir / "m1c_gbuffer_frag.spv", gbufFragSpv, result.gbufferFragSha256, spvErr) ||
         !loadSpirvFile(shaderDir / "m1c_sun_shadow_comp.spv", shadowCompSpv, result.sunShadowCompSha256, spvErr) ||
@@ -539,13 +589,14 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     VmaAllocator allocator = VK_NULL_HANDLE;
 
     GpuBuffer uboBuf{}, rayStatsBuf{};
-    GpuBuffer localLightsBuf{}, clusterGridBuf{}, clusterUboBuf{}, localLightStatsBuf{};
+    GpuBuffer localLightsBuf{}, allLocalLightsBuf{}, probeDiagBuf{}, diagUboBuf{};
+    GpuBuffer clusterGridBuf{}, clusterUboBuf{}, localLightStatsBuf{};
     GpuBuffer sectionAddresses{}, gridFrame{}, atlas{}, indirect{}, stagingIndirect{};
     auto grid = config.ddgi ? std::make_unique<DdgiGrid>() : nullptr;
     auto gridUpload = config.ddgi ? std::make_unique<DdgiGrid::Frame>() : nullptr;
     GpuBuffer tileActiveSliceMaskBuf{}, visCacheBuf{};
     GpuBuffer blasScratchBuf{}, instanceBuf{}, tlasBuf{}, tlasScratchBuf{};
-    GpuBuffer stagingFinal{}, stagingAlbedo{}, stagingNormal{}, stagingSunVis{}, stagingDepthPrev{}, stagingDepthF32{}, stagingMatId{};
+    GpuBuffer stagingFinal{}, stagingAlbedo{}, stagingNormal{}, stagingSunVis{}, stagingDepthPrev{}, stagingDepthF32{}, stagingMatId{}, stagingLocalDirect{};
     VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
     uint32_t tlasInstanceCapacity = 0;
 
@@ -554,7 +605,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     GpuImage whiteFallbackImg{};
     std::vector<GpuImage> uploadedTextures;
     GpuImage depthImg{}, albedoImg{}, normalRoughImg{}, matIdImg{};
-    GpuImage finalImg{}, sunVisImg{}, normalPrevImg{}, depthPrevImg{};
+    GpuImage finalImg{}, sunVisImg{}, normalPrevImg{}, depthPrevImg{}, localDirectImg{};
 
     VkSampler nearestSampler = VK_NULL_HANDLE;
     VkSampler texSampler = VK_NULL_HANDLE;
@@ -563,6 +614,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     VkShaderModule gbufVertMod = VK_NULL_HANDLE;
     VkShaderModule gbufFragMod = VK_NULL_HANDLE;
     VkShaderModule shadowCompMod = VK_NULL_HANDLE;
+    VkShaderModule localGameCompMod = VK_NULL_HANDLE;
+    VkShaderModule localRefCompMod = VK_NULL_HANDLE;
     VkShaderModule cacheCommitMod = VK_NULL_HANDLE;
     VkShaderModule clusterMarkCompMod = VK_NULL_HANDLE;
     VkShaderModule clusterCompMod = VK_NULL_HANDLE;
@@ -583,6 +636,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     VkPipeline clusterPipeline = VK_NULL_HANDLE;
     VkPipelineLayout compPipeLayout = VK_NULL_HANDLE;
     VkPipeline compPipeline = VK_NULL_HANDLE;
+    VkPipeline localGamePipeline = VK_NULL_HANDLE;
+    VkPipeline localRefPipeline = VK_NULL_HANDLE;
     VkPipeline cacheCommitPipeline = VK_NULL_HANDLE;
     VkShaderModule updateModule = VK_NULL_HANDLE, resolveModule = VK_NULL_HANDLE;
     VkPipeline updatePipeline = VK_NULL_HANDLE, resolvePipeline = VK_NULL_HANDLE;
@@ -622,6 +677,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         if (updateModule) vkDestroyShaderModule(device, updateModule, nullptr);
         if (resolveModule) vkDestroyShaderModule(device, resolveModule, nullptr);
         if (compPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, compPipeline, nullptr);
+        if (localGamePipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, localGamePipeline, nullptr);
+        if (localRefPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, localRefPipeline, nullptr);
         if (cacheCommitPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, cacheCommitPipeline, nullptr);
         if (compPipeLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, compPipeLayout, nullptr);
         if (clusterPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, clusterPipeline, nullptr);
@@ -638,6 +695,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         if (clusterCompMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, clusterCompMod, nullptr);
         if (clusterMarkCompMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, clusterMarkCompMod, nullptr);
         if (shadowCompMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, shadowCompMod, nullptr);
+        if (localGameCompMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, localGameCompMod, nullptr);
+        if (localRefCompMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, localRefCompMod, nullptr);
         if (cacheCommitMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, cacheCommitMod, nullptr);
         if (gbufFragMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, gbufFragMod, nullptr);
         if (gbufVertMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, gbufVertMod, nullptr);
@@ -656,6 +715,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         uploadedTextures.clear();
         destroyGpuImage(device, allocator, whiteFallbackImg);
 
+        destroyGpuImage(device, allocator, localDirectImg);
         destroyGpuImage(device, allocator, depthPrevImg);
         destroyGpuImage(device, allocator, normalPrevImg);
         destroyGpuImage(device, allocator, sunVisImg);
@@ -665,6 +725,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         destroyGpuImage(device, allocator, albedoImg);
         destroyGpuImage(device, allocator, depthImg);
 
+        destroyGpuBuffer(allocator, stagingLocalDirect);
         destroyGpuBuffer(allocator, stagingMatId);
         destroyGpuBuffer(allocator, stagingDepthF32);
         destroyGpuBuffer(allocator, stagingDepthPrev);
@@ -686,6 +747,9 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         destroyGpuBuffer(allocator, localLightStatsBuf);
         destroyGpuBuffer(allocator, clusterUboBuf);
         destroyGpuBuffer(allocator, clusterGridBuf);
+        destroyGpuBuffer(allocator, diagUboBuf);
+        destroyGpuBuffer(allocator, probeDiagBuf);
+        destroyGpuBuffer(allocator, allLocalLightsBuf);
         destroyGpuBuffer(allocator, localLightsBuf);
         destroyGpuBuffer(allocator, rayStatsBuf);
         destroyGpuBuffer(allocator, uboBuf);
@@ -980,17 +1044,31 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         !createGpuImage(device, allocator, renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM, storageOutUsage, VK_IMAGE_ASPECT_COLOR_BIT, finalImg) ||
         !createGpuImage(device, allocator, renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM, storageOutUsage, VK_IMAGE_ASPECT_COLOR_BIT, sunVisImg) ||
         !createGpuImage(device, allocator, renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM, storageOutUsage, VK_IMAGE_ASPECT_COLOR_BIT, normalPrevImg) ||
-        !createGpuImage(device, allocator, renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM, storageOutUsage, VK_IMAGE_ASPECT_COLOR_BIT, depthPrevImg)) {
+        !createGpuImage(device, allocator, renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM, storageOutUsage, VK_IMAGE_ASPECT_COLOR_BIT, depthPrevImg) ||
+        !createGpuImage(device, allocator, enableLinearLocal ? renderW : 1u, enableLinearLocal ? renderH : 1u,
+                        VK_FORMAT_R32G32B32A32_SFLOAT, storageOutUsage, VK_IMAGE_ASPECT_COLOR_BIT, localDirectImg)) {
         return fail(ExitCode::DeviceOrInternalError, "Failed to create M1c G-buffer or compute output images.");
     }
 
     const VkDeviceSize pixelCount = static_cast<VkDeviceSize>(renderW) * static_cast<VkDeviceSize>(renderH);
     const VkDeviceSize rgbaBytes = pixelCount * 4ull;
+    const VkDeviceSize linearLocalBytes = enableLinearLocal ? (pixelCount * 4ull * sizeof(float)) : 16ull;
     const VkDeviceSize scalar4Bytes = pixelCount * 4ull;
     const uint32_t clusterGridX = (renderW + kHybridClusterTileSize - 1u) / kHybridClusterTileSize;
     const uint32_t clusterGridY = (renderH + kHybridClusterTileSize - 1u) / kHybridClusterTileSize;
     const uint32_t clusterTotalCount = std::max<uint32_t>(clusterGridX * clusterGridY * kHybridClusterGridZ, 1u);
     const VkDeviceSize localLightsBufBytes = static_cast<VkDeviceSize>(kHybridMaxActiveLights) * sizeof(HybridLocalLight);
+    size_t maxSceneLightsEstimate = scene.initialLights.size();
+    for (const auto &ev : scene.events) {
+        if (ev.op == "light.upsert") ++maxSceneLightsEstimate;
+    }
+    const uint32_t maxPreTruncLightsCap =
+        static_cast<uint32_t>(std::max<size_t>(maxSceneLightsEstimate, kHybridMaxActiveLights));
+    const VkDeviceSize allLocalLightsBufBytes =
+        static_cast<VkDeviceSize>(maxPreTruncLightsCap) * sizeof(HybridLocalLight);
+    const uint32_t maxProbeRecords = std::max<uint32_t>(maxPreTruncLightsCap, 16u);
+    const VkDeviceSize probeDiagBufBytes =
+        sizeof(HybridProbePixelHeader) + static_cast<VkDeviceSize>(maxProbeRecords) * sizeof(HybridProbeLightRecord);
     const VkDeviceSize clusterGridBufBytes = static_cast<VkDeviceSize>(clusterTotalCount) * sizeof(HybridCluster);
     const VkDeviceSize tileMaskBufBytes =
         static_cast<VkDeviceSize>(std::max<uint32_t>(clusterGridX * clusterGridY, 1u)) * sizeof(uint32_t);
@@ -1003,9 +1081,13 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         !createGpuBuffer(allocator, rgbaBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, stagingDepthPrev) ||
         !createGpuBuffer(allocator, scalar4Bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, stagingDepthF32) ||
         !createGpuBuffer(allocator, scalar4Bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, stagingMatId) ||
+        !createGpuBuffer(allocator, linearLocalBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, stagingLocalDirect) ||
         !createGpuBuffer(allocator, sizeof(ReplayLightingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, false, uboBuf) ||
         !createGpuBuffer(allocator, kStatsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, rayStatsBuf) ||
         !createGpuBuffer(allocator, localLightsBufBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false, localLightsBuf) ||
+        !createGpuBuffer(allocator, allLocalLightsBufBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false, allLocalLightsBuf) ||
+        !createGpuBuffer(allocator, probeDiagBufBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, probeDiagBuf) ||
+        !createGpuBuffer(allocator, sizeof(HybridReplayDiagUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, false, diagUboBuf) ||
         !createGpuBuffer(allocator, clusterGridBufBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, false, clusterGridBuf) ||
         !createGpuBuffer(allocator, sizeof(HybridClusterUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, false, clusterUboBuf) ||
         !createGpuBuffer(allocator, sizeof(HybridLocalLightStats), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, localLightStatsBuf) ||
@@ -1156,6 +1238,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     if (!makeShaderMod(gbufVertSpv, gbufVertMod) ||
         !makeShaderMod(gbufFragSpv, gbufFragMod) ||
         !makeShaderMod(shadowCompSpv, shadowCompMod) ||
+        (isGameMode && !makeShaderMod(localGameSpv, localGameCompMod)) ||
+        (isRefMode && !makeShaderMod(localRefSpv, localRefCompMod)) ||
         !makeShaderMod(cacheCommitSpv, cacheCommitMod) ||
         !makeShaderMod(clusterMarkCompSpv, clusterMarkCompMod) ||
         !makeShaderMod(clusterCompSpv, clusterCompMod) ||
@@ -1216,7 +1300,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
     }
 
     {
-        VkDescriptorSetLayoutBinding compBindings[20]{};
+        VkDescriptorSetLayoutBinding compBindings[24]{};
         compBindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         compBindings[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         compBindings[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -1236,10 +1320,14 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         for (uint32_t i = 16; i < 20; ++i) {
             compBindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
+        compBindings[20] = {20, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        compBindings[21] = {21, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        compBindings[22] = {22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        compBindings[23] = {23, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
 
         VkDescriptorSetLayoutCreateInfo compDsl{};
         compDsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        compDsl.bindingCount = 20;
+        compDsl.bindingCount = 24;
         compDsl.pBindings = compBindings;
         if (vkCreateDescriptorSetLayout(device, &compDsl, nullptr, &compDescLayout) != VK_SUCCESS) {
             return fail(ExitCode::DeviceOrInternalError, "vkCreateDescriptorSetLayout failed for compute.");
@@ -1250,9 +1338,9 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         VkDescriptorPoolSize poolSizes[5] = {
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxSceneTextures + 6u},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 15},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 17},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 5},
         };
         VkDescriptorPoolCreateInfo dpInfo{};
         dpInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -1387,6 +1475,17 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                                        0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &info, nullptr};
             vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
         }
+
+        VkDescriptorImageInfo localDirectImgInfo{VK_NULL_HANDLE, localDirectImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo allLightsInfo{allLocalLightsBuf.buffer, 0, allLocalLightsBufBytes};
+        VkDescriptorBufferInfo probeDiagInfo{probeDiagBuf.buffer, 0, probeDiagBufBytes};
+        VkDescriptorBufferInfo diagUboInfo{diagUboBuf.buffer, 0, sizeof(HybridReplayDiagUBO)};
+        VkWriteDescriptorSet diagWrites[4]{};
+        diagWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compDescSet, 20, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &localDirectImgInfo, nullptr, nullptr};
+        diagWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compDescSet, 21, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &allLightsInfo, nullptr};
+        diagWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compDescSet, 22, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &probeDiagInfo, nullptr};
+        diagWrites[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compDescSet, 23, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &diagUboInfo, nullptr};
+        vkUpdateDescriptorSets(device, 4, diagWrites, 0, nullptr);
     }
 
     // Create Graphics Pipeline.
@@ -1562,6 +1661,16 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         compPipeInfo.stage.module = cacheCommitMod;
         if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &cacheCommitPipeline) != VK_SUCCESS)
             return fail(ExitCode::ShaderOrInterfaceMismatch, "Failed to create visibility cache commit pipeline.");
+        if (isGameMode) {
+            compPipeInfo.stage.module = localGameCompMod;
+            if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &localGamePipeline) != VK_SUCCESS)
+                return fail(ExitCode::ShaderOrInterfaceMismatch, "Failed to create replay_local_game pipeline.");
+        }
+        if (isRefMode) {
+            compPipeInfo.stage.module = localRefCompMod;
+            if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &localRefPipeline) != VK_SUCCESS)
+                return fail(ExitCode::ShaderOrInterfaceMismatch, "Failed to create replay_local_reference pipeline.");
+        }
         if (config.ddgi) {
             compPipeInfo.stage.module = updateModule;
             if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compPipeInfo, nullptr, &updatePipeline) != VK_SUCCESS)
@@ -2093,28 +2202,47 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         std::memcpy(uboBuf.allocInfo.pMappedData, &ubo, sizeof(ubo));
         vmaFlushAllocation(allocator, uboBuf.allocation, 0, sizeof(ubo));
 
-        // Pack camera-relative active local lights with frustum sphere retention + 1.08x previous-frame hysteresis.
+        // Pack camera-relative active local lights:
+        // 1) Pre-truncation full CPU active list (used by reference mode & full per-light diagnostics).
+        // 2) Frustum-retained & 1024-capped global active list (used by legacy and game modes).
         const HybridFrustum frustum = HybridFrustum::extractVulkan(viewProj);
+        struct CpuLightDiagInfo {
+            uint64_t id = 0;
+            RlLocalLight src{};
+            HybridLocalLight gpu{};
+            float luma = 0.0f;
+            bool passedRangeAndLuma = false;
+            bool passedFrustum = false;
+            float cpuRankScore = 0.0f;
+            int32_t cpuGlobalRank = -1;
+            int32_t global1024Index = -1;
+            int32_t preTruncIndex = -1;
+            std::string globalDropReason = "none";
+        };
         struct RankedLightCandidate {
             uint64_t id = 0;
             float score = 0.0f;
             HybridLocalLight gpu{};
+            size_t diagIdx = 0;
         };
+        std::vector<CpuLightDiagInfo> cpuLightDiags;
+        cpuLightDiags.reserve(activeLights.size());
+        std::vector<HybridLocalLight> allPreTruncLights;
+        allPreTruncLights.reserve(activeLights.size());
         std::vector<RankedLightCandidate> lightCandidates;
         lightCandidates.reserve(activeLights.size());
+
         for (const auto &[id, l] : activeLights) {
+            CpuLightDiagInfo diag{};
+            diag.id = id;
+            diag.src = l;
             const float luma = 0.2126f * l.color[0] + 0.7152f * l.color[1] + 0.0722f * l.color[2];
-            if (l.range <= 0.0f || luma <= 1e-6f) {
-                continue;
-            }
+            diag.luma = luma;
+
             const glm::vec3 relPos(
                 static_cast<float>(l.position[0] - frameRec.cameraPos[0]),
                 static_cast<float>(l.position[1] - frameRec.cameraPos[1]),
                 static_cast<float>(l.position[2] - frameRec.cameraPos[2]));
-            if (!frustum.intersectsSphere(relPos, l.range)) {
-                continue;
-            }
-
             const bool wasPrevSelected = (prevFrameSelectedLightIds.count(id) > 0u);
             float priorityBias = std::max(l.priorityBias, 0.0f);
             if (wasPrevSelected && (l.flags & kHybridLightFlagHeldPriority) == 0u && priorityBias < 1e3f) {
@@ -2134,12 +2262,34 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             setHybridLightStableId(gpuLight, id);
             gpuLight.flagsAndKind = packedFlags;
             gpuLight.priorityBias = priorityBias;
+            diag.gpu = gpuLight;
+
+            if (l.range <= 0.0f || luma <= 1e-6f) {
+                diag.globalDropReason = "zero_range_or_luma";
+                cpuLightDiags.push_back(std::move(diag));
+                continue;
+            }
+            diag.passedRangeAndLuma = true;
+            diag.preTruncIndex = static_cast<int32_t>(allPreTruncLights.size());
+            allPreTruncLights.push_back(gpuLight);
 
             const float distSq = glm::dot(relPos, relPos);
-            const float rankScore = (priorityBias * luma) / std::max(distSq, 1.0f);
-            lightCandidates.push_back(RankedLightCandidate{id, rankScore, gpuLight});
+            const bool isHeld = (l.flags & kHybridLightFlagHeldPriority) != 0u;
+            const float rankScore = isHeld ? 1e30f : ((priorityBias * luma) / std::max(distSq, 1.0f));
+            diag.cpuRankScore = rankScore;
+
+            if (!frustum.intersectsSphere(relPos, l.range)) {
+                diag.globalDropReason = "frustum_culled";
+                cpuLightDiags.push_back(std::move(diag));
+                continue;
+            }
+            diag.passedFrustum = true;
+            const size_t diagIdx = cpuLightDiags.size();
+            cpuLightDiags.push_back(std::move(diag));
+            lightCandidates.push_back(RankedLightCandidate{id, rankScore, gpuLight, diagIdx});
         }
 
+        const uint32_t frustumPassedCount = static_cast<uint32_t>(lightCandidates.size());
         uint32_t droppedOverflowCount = 0u;
         if (lightCandidates.size() > kHybridMaxActiveLights) {
             std::stable_sort(lightCandidates.begin(), lightCandidates.end(),
@@ -2147,16 +2297,39 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                                  if (a.score != b.score) return a.score > b.score;
                                  return a.id < b.id;
                              });
+            for (size_t rank = 0; rank < lightCandidates.size(); ++rank) {
+                auto &d = cpuLightDiags[lightCandidates[rank].diagIdx];
+                d.cpuGlobalRank = static_cast<int32_t>(rank);
+                if (rank >= kHybridMaxActiveLights) {
+                    d.globalDropReason = "global_1024_cap";
+                }
+            }
             droppedOverflowCount = static_cast<uint32_t>(lightCandidates.size() - kHybridMaxActiveLights);
             lightCandidates.resize(kHybridMaxActiveLights);
+        } else if (enableProbeDiag && !lightCandidates.empty()) {
+            // Compute global rank metadata without permuting gpuLights order (keeps legacy bit-identical).
+            std::vector<size_t> order(lightCandidates.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::stable_sort(order.begin(), order.end(),
+                             [&](size_t ia, size_t ib) {
+                                 const auto &a = lightCandidates[ia];
+                                 const auto &b = lightCandidates[ib];
+                                 if (a.score != b.score) return a.score > b.score;
+                                 return a.id < b.id;
+                             });
+            for (size_t rank = 0; rank < order.size(); ++rank) {
+                cpuLightDiags[lightCandidates[order[rank]].diagIdx].cpuGlobalRank = static_cast<int32_t>(rank);
+            }
         }
 
         std::set<uint64_t> nextSelectedLightIds;
         std::vector<HybridLocalLight> gpuLights;
         gpuLights.reserve(lightCandidates.size());
-        for (const auto &c : lightCandidates) {
+        for (size_t gi = 0; gi < lightCandidates.size(); ++gi) {
+            const auto &c = lightCandidates[gi];
             nextSelectedLightIds.insert(c.id);
             gpuLights.push_back(c.gpu);
+            cpuLightDiags[c.diagIdx].global1024Index = static_cast<int32_t>(gi);
         }
         if (config.ddgi) {
             // A light edit cannot change occupancy, transport distances or sky visibility.
@@ -2187,16 +2360,25 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             std::memcpy(localLightsBuf.allocInfo.pMappedData, gpuLights.data(), static_cast<size_t>(copyBytes));
             vmaFlushAllocation(allocator, localLightsBuf.allocation, 0, copyBytes);
         }
+        const uint32_t activeAllCount = static_cast<uint32_t>(allPreTruncLights.size());
+        if (isRefMode && !allPreTruncLights.empty()) {
+            if (activeAllCount > maxPreTruncLightsCap) {
+                return fail(ExitCode::DeviceOrInternalError, "Pre-truncation light count exceeded allocated buffer capacity.");
+            }
+            const VkDeviceSize copyBytes = static_cast<VkDeviceSize>(activeAllCount) * sizeof(HybridLocalLight);
+            std::memcpy(allLocalLightsBuf.allocInfo.pMappedData, allPreTruncLights.data(), static_cast<size_t>(copyBytes));
+            vmaFlushAllocation(allocator, allLocalLightsBuf.allocation, 0, copyBytes);
+        }
 
         const uint32_t clusterFlags = config.params.activeClusterMask ? kHybridClusterFlagActiveMaskEnabled : 0u;
-        const uint32_t visCacheMask = config.params.visCacheEnabled ? kHybridVisCacheMask : 0u;
+        const uint32_t visCacheMask = (!isRefMode && config.params.visCacheEnabled) ? kHybridVisCacheMask : 0u;
         const HybridClusterUBO clusterUbo = makeHybridClusterUBO(
             projMat,
             viewMat,
             renderW,
             renderH,
             activeLocalCount,
-            config.params.maxLocalRaysPerPx,
+            effectiveMaxLocalRays,
             sceneVersion,
             kHybridClusterZNear,
             kHybridClusterZFar,
@@ -2356,7 +2538,7 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, queryPool, 2);
 
         // Pass 3a: Active-cluster depth-slice marking (hybrid_cluster_mark.comp) when activeClusterMask is enabled.
-        if (config.params.activeClusterMask) {
+        if (!isRefMode && config.params.activeClusterMask) {
             vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, clusterMarkPipeline);
             vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, clusterMarkPipeLayout, 0, 1, &clusterMarkDescSet, 0, nullptr);
             vkCmdDispatch(commandBuffer, clusterUbo.gridX, clusterUbo.gridY, 1u);
@@ -2398,34 +2580,36 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 0, nullptr, 2, statsResetBarriers, 0, nullptr);
 
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, clusterPipeline);
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, clusterPipeLayout, 0, 1, &clusterDescSet, 0, nullptr);
-        vkCmdDispatch(commandBuffer,
-                      (clusterUbo.gridX + 3u) / 4u,
-                      (clusterUbo.gridY + 3u) / 4u,
-                      (clusterUbo.gridZ + 3u) / 4u);
+        if (!isRefMode) {
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, clusterPipeline);
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, clusterPipeLayout, 0, 1, &clusterDescSet, 0, nullptr);
+            vkCmdDispatch(commandBuffer,
+                          (clusterUbo.gridX + 3u) / 4u,
+                          (clusterUbo.gridY + 3u) / 4u,
+                          (clusterUbo.gridZ + 3u) / 4u);
 
-        VkBufferMemoryBarrier clusterToLightBarriers[2]{};
-        clusterToLightBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-        clusterToLightBarriers[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        clusterToLightBarriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        clusterToLightBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        clusterToLightBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        clusterToLightBarriers[0].buffer = clusterGridBuf.buffer;
-        clusterToLightBarriers[0].offset = 0;
-        clusterToLightBarriers[0].size = clusterGridBufBytes;
-        clusterToLightBarriers[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-        clusterToLightBarriers[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        clusterToLightBarriers[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        clusterToLightBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        clusterToLightBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        clusterToLightBarriers[1].buffer = localLightStatsBuf.buffer;
-        clusterToLightBarriers[1].offset = 0;
-        clusterToLightBarriers[1].size = sizeof(HybridLocalLightStats);
-        vkCmdPipelineBarrier(commandBuffer,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 0, nullptr, 2, clusterToLightBarriers, 0, nullptr);
+            VkBufferMemoryBarrier clusterToLightBarriers[2]{};
+            clusterToLightBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            clusterToLightBarriers[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            clusterToLightBarriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            clusterToLightBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            clusterToLightBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            clusterToLightBarriers[0].buffer = clusterGridBuf.buffer;
+            clusterToLightBarriers[0].offset = 0;
+            clusterToLightBarriers[0].size = clusterGridBufBytes;
+            clusterToLightBarriers[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            clusterToLightBarriers[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            clusterToLightBarriers[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            clusterToLightBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            clusterToLightBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            clusterToLightBarriers[1].buffer = localLightStatsBuf.buffer;
+            clusterToLightBarriers[1].offset = 0;
+            clusterToLightBarriers[1].size = sizeof(HybridLocalLightStats);
+            vkCmdPipelineBarrier(commandBuffer,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, nullptr, 2, clusterToLightBarriers, 0, nullptr);
+        }
 
         vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 4);
 
@@ -2478,18 +2662,150 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         cmdImageBarrier(commandBuffer, depthPrevImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                         0, VK_ACCESS_SHADER_WRITE_BIT);
+        if (enableLinearLocal) {
+            cmdImageBarrier(commandBuffer, localDirectImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
+        if (enableProbeDiag && isDumpFrame) {
+            vkCmdFillBuffer(commandBuffer, probeDiagBuf.buffer, 0, probeDiagBufBytes, 0u);
+            VkBufferMemoryBarrier probeClearBarrier{};
+            probeClearBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            probeClearBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            probeClearBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            probeClearBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            probeClearBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            probeClearBarrier.buffer = probeDiagBuf.buffer;
+            probeClearBarrier.offset = 0;
+            probeClearBarrier.size = probeDiagBufBytes;
+            vkCmdPipelineBarrier(commandBuffer,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, nullptr, 1, &probeClearBarrier, 0, nullptr);
+        }
 
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compPipeline);
+        const uint32_t dispatchW = (renderW + 7u) / 8u;
+        const uint32_t dispatchH = (renderH + 7u) / 8u;
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compPipeLayout, 0, 1, &compDescSet, 0, nullptr);
-        vkCmdDispatch(commandBuffer, (renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
-        if (visCacheMask && activeLocalCount && clusterUbo.maxLocalRaysPerPx) {
-            VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &ready, 0, nullptr, 0, nullptr);
-            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cacheCommitPipeline);
-            vkCmdDispatch(commandBuffer, kHybridVisCacheCommitGroups, 1u, 1u);
+
+        if (isRefMode) {
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, localRefPipeline);
+            const uint32_t totalSpp = config.params.softShadows ? std::max(config.params.refSpp, 1u) : 1u;
+            const uint32_t kLightBatch = 128u;
+            const uint32_t kSampleBatch = 32u;
+
+            struct RefPassDesc {
+                uint32_t lightOffset;
+                uint32_t lightCount;
+                uint32_t sampleOffset;
+                uint32_t sampleCount;
+            };
+            std::vector<RefPassDesc> refPasses;
+            if (activeAllCount == 0u) {
+                refPasses.push_back({0u, 0u, 0u, 1u});
+            } else {
+                for (uint32_t lOff = 0u; lOff < activeAllCount; lOff += kLightBatch) {
+                    const uint32_t lCnt = std::min(kLightBatch, activeAllCount - lOff);
+                    for (uint32_t sOff = 0u; sOff < totalSpp; sOff += kSampleBatch) {
+                        const uint32_t sCnt = std::min(kSampleBatch, totalSpp - sOff);
+                        refPasses.push_back({lOff, lCnt, sOff, sCnt});
+                    }
+                }
+            }
+
+            for (size_t pIdx = 0; pIdx < refPasses.size(); ++pIdx) {
+                const auto &rp = refPasses[pIdx];
+                HybridReplayDiagUBO diagUbo{};
+                diagUbo.probeX = probeX;
+                diagUbo.probeY = probeY;
+                diagUbo.probeEnabled = (enableProbeDiag && isDumpFrame) ? 1u : 0u;
+                diagUbo.maxProbeRecords = maxProbeRecords;
+                diagUbo.totalAllLights = activeAllCount;
+                diagUbo.batchLightOffset = rp.lightOffset;
+                diagUbo.batchLightCount = rp.lightCount;
+                diagUbo.sampleOffset = rp.sampleOffset;
+                diagUbo.sampleCount = rp.sampleCount;
+                diagUbo.totalSpp = totalSpp;
+                diagUbo.refSeed = config.params.refSeed;
+                diagUbo.passFlags = kHybridDiagFlagWriteLinearLocal;
+                if (pIdx == 0u) diagUbo.passFlags |= kHybridDiagFlagFirstPass;
+                if (pIdx + 1u == refPasses.size()) diagUbo.passFlags |= kHybridDiagFlagLastPass;
+
+                vkCmdUpdateBuffer(commandBuffer, diagUboBuf.buffer, 0, sizeof(HybridReplayDiagUBO), &diagUbo);
+                VkBufferMemoryBarrier uboBarrier{};
+                uboBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                uboBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                uboBarrier.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+                uboBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                uboBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                uboBarrier.buffer = diagUboBuf.buffer;
+                uboBarrier.offset = 0;
+                uboBarrier.size = sizeof(HybridReplayDiagUBO);
+                vkCmdPipelineBarrier(commandBuffer,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     0, 0, nullptr, 1, &uboBarrier, 0, nullptr);
+
+                vkCmdDispatch(commandBuffer, dispatchW, dispatchH, 1u);
+
+                if (pIdx + 1u < refPasses.size()) {
+                    VkMemoryBarrier passBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    passBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    passBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                    vkCmdPipelineBarrier(commandBuffer,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         0, 1, &passBarrier, 0, nullptr, 0, nullptr);
+                }
+            }
+        } else if (isGameMode) {
+            HybridReplayDiagUBO diagUbo{};
+            diagUbo.probeX = probeX;
+            diagUbo.probeY = probeY;
+            diagUbo.probeEnabled = (enableProbeDiag && isDumpFrame) ? 1u : 0u;
+            diagUbo.maxProbeRecords = maxProbeRecords;
+            diagUbo.totalAllLights = activeAllCount;
+            diagUbo.passFlags = kHybridDiagFlagFirstPass | kHybridDiagFlagLastPass | kHybridDiagFlagWriteLinearLocal;
+            if (config.params.gameQuadRot) diagUbo.passFlags |= kHybridDiagFlagGameQuadRot;
+
+            vkCmdUpdateBuffer(commandBuffer, diagUboBuf.buffer, 0, sizeof(HybridReplayDiagUBO), &diagUbo);
+            VkBufferMemoryBarrier uboBarrier{};
+            uboBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            uboBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            uboBarrier.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+            uboBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            uboBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            uboBarrier.buffer = diagUboBuf.buffer;
+            uboBarrier.offset = 0;
+            uboBarrier.size = sizeof(HybridReplayDiagUBO);
+            vkCmdPipelineBarrier(commandBuffer,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, nullptr, 1, &uboBarrier, 0, nullptr);
+
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, localGamePipeline);
+            vkCmdDispatch(commandBuffer, dispatchW, dispatchH, 1u);
+            if (visCacheMask && activeLocalCount && clusterUbo.maxLocalRaysPerPx) {
+                VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &ready, 0, nullptr, 0, nullptr);
+                vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cacheCommitPipeline);
+                vkCmdDispatch(commandBuffer, kHybridVisCacheCommitGroups, 1u, 1u);
+            }
+        } else {
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compPipeline);
+            vkCmdDispatch(commandBuffer, dispatchW, dispatchH, 1u);
+            if (visCacheMask && activeLocalCount && clusterUbo.maxLocalRaysPerPx) {
+                VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &ready, 0, nullptr, 0, nullptr);
+                vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cacheCommitPipeline);
+                vkCmdDispatch(commandBuffer, kHybridVisCacheCommitGroups, 1u, 1u);
+            }
         }
 
         vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 5);
@@ -2517,6 +2833,9 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             copyImgToStaging(albedoImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stagingAlbedo);
             copyImgToStaging(depthImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stagingDepthF32);
             copyImgToStaging(matIdImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stagingMatId);
+            if (enableLinearLocal) {
+                copyImgToStaging(localDirectImg, VK_IMAGE_LAYOUT_GENERAL, stagingLocalDirect);
+            }
             if (config.ddgi) {
                 VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2608,8 +2927,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
         HybridLocalLightStats frameLocalStats{};
         vmaInvalidateAllocation(allocator, localLightStatsBuf.allocation, 0, sizeof(HybridLocalLightStats));
         std::memcpy(&frameLocalStats, localLightStatsBuf.allocInfo.pMappedData, sizeof(HybridLocalLightStats));
-        frameLocalStats.activeLightCount = activeLocalCount;
-        frameLocalStats.droppedOverflowCount += droppedOverflowCount;
+        frameLocalStats.activeLightCount = isRefMode ? activeAllCount : activeLocalCount;
+        frameLocalStats.droppedOverflowCount += isRefMode ? 0u : droppedOverflowCount;
 
         ReplayFrameSummary summary{};
         summary.frameIndex = f;
@@ -2739,6 +3058,376 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
                 return fail(ExitCode::DeviceOrInternalError, "Failed to write frame dump: " + writeErr);
             }
 
+            if (enableLinearLocal) {
+                std::vector<float> linearLocal(static_cast<size_t>(pixelCount) * 4u);
+                readBuf(stagingLocalDirect, linearLocal.data(), linearLocalBytes);
+                uint64_t linSurfPx = 0;
+                double sumR = 0.0, sumG = 0.0, sumB = 0.0, sumLuma = 0.0;
+                double maxRgb = 0.0;
+                for (size_t i = 0; i < static_cast<size_t>(pixelCount); ++i) {
+                    const float r = linearLocal[i * 4u + 0u];
+                    const float g = linearLocal[i * 4u + 1u];
+                    const float b = linearLocal[i * 4u + 2u];
+                    const float a = linearLocal[i * 4u + 3u];
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a)) {
+                        return fail(ExitCode::DeviceOrInternalError,
+                                    "Non-finite linear local-light pixel at frame " + std::to_string(f));
+                    }
+                    if (a > 0.5f) {
+                        ++linSurfPx;
+                        sumR += r;
+                        sumG += g;
+                        sumB += b;
+                        sumLuma += hybridLocalLumaCpu(glm::vec3(r, g, b));
+                        maxRgb = std::max(maxRgb, static_cast<double>(std::max({r, g, b})));
+                    }
+                }
+                const fs::path linBinPath = frameDir / "local-direct-linear.bin";
+                if (!writeBinaryFile(linBinPath, linearLocal.data(), static_cast<size_t>(linearLocalBytes), writeErr)) {
+                    return fail(ExitCode::DeviceOrInternalError, "Failed to write local-direct-linear.bin: " + writeErr);
+                }
+                std::string linBinSha;
+                if (!sha256File(linBinPath, linBinSha, writeErr)) {
+                    return fail(ExitCode::DeviceOrInternalError, writeErr);
+                }
+                const size_t probeIdx = (static_cast<size_t>(probeY) * renderW + probeX) * 4u;
+                nlohmann::json linMeta{
+                    {"schema", "renderlab.local-direct-linear/1"},
+                    {"frameIndex", f},
+                    {"localLightMode", config.params.localLightMode},
+                    {"width", renderW},
+                    {"height", renderH},
+                    {"format", "rgba32f_linear"},
+                    {"colorSpace", "linear_hdr_pre_tonemap"},
+                    {"dynamicRange", "ieee754_fp32_unclamped"},
+                    {"precisionBits", 24},
+                    {"channels", {"r", "g", "b", "surfaceValid"}},
+                    {"byteLength", linearLocalBytes},
+                    {"sha256", linBinSha},
+                    {"surfacePixels", linSurfPx},
+                    {"meanRgb", {
+                        linSurfPx ? (sumR / static_cast<double>(linSurfPx)) : 0.0,
+                        linSurfPx ? (sumG / static_cast<double>(linSurfPx)) : 0.0,
+                        linSurfPx ? (sumB / static_cast<double>(linSurfPx)) : 0.0,
+                    }},
+                    {"meanLuma", linSurfPx ? (sumLuma / static_cast<double>(linSurfPx)) : 0.0},
+                    {"maxRgb", maxRgb},
+                    {"probePixel", {probeX, probeY}},
+                    {"probePixelRgb", {
+                        linearLocal[probeIdx + 0u],
+                        linearLocal[probeIdx + 1u],
+                        linearLocal[probeIdx + 2u],
+                    }},
+                    {"probePixelValid", linearLocal[probeIdx + 3u] > 0.5f},
+                };
+                if (!writeTextFile(frameDir / "local-direct-linear.json", linMeta.dump(2) + "\n", writeErr)) {
+                    return fail(ExitCode::DeviceOrInternalError, "Failed to write local-direct-linear.json: " + writeErr);
+                }
+            }
+
+            if (enableProbeDiag) {
+                vmaInvalidateAllocation(allocator, probeDiagBuf.allocation, 0, probeDiagBufBytes);
+                const auto *rawProbe = static_cast<const uint8_t *>(probeDiagBuf.allocInfo.pMappedData);
+                HybridProbePixelHeader header{};
+                std::memcpy(&header, rawProbe, sizeof(HybridProbePixelHeader));
+                const uint32_t gpuRecCount = std::min(header.recordCount, maxProbeRecords);
+                std::vector<HybridProbeLightRecord> gpuRecs(gpuRecCount);
+                if (gpuRecCount > 0u) {
+                    std::memcpy(gpuRecs.data(), rawProbe + sizeof(HybridProbePixelHeader),
+                                static_cast<size_t>(gpuRecCount) * sizeof(HybridProbeLightRecord));
+                }
+
+                // Map GPU records by lightIndex (global1024Index in game mode, preTruncIndex in reference mode).
+                std::unordered_map<uint32_t, const HybridProbeLightRecord *> gpuRecByIdx;
+                gpuRecByIdx.reserve(gpuRecs.size());
+                for (const auto &r : gpuRecs) {
+                    gpuRecByIdx[r.lightIndex] = &r;
+                }
+
+                // Extract cluster membership set & exact view-space cluster AABB for probe pixel (in game mode).
+                std::set<uint32_t> clusterLightIdxSet;
+                glm::vec3 clusterAabbMin(0.0f), clusterAabbMax(0.0f);
+                bool hasClusterAabb = false;
+                if (header.valid != 0u && !isRefMode) {
+                    const uint32_t cCount = std::min(header.clusterCount, kHybridClusterMaxLights);
+                    for (uint32_t ci = 0u; ci < cCount; ++ci) {
+                        const uint32_t word = header.clusterPackedIdx[ci >> 1u];
+                        const uint32_t lIdx = ((ci & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+                        clusterLightIdxSet.insert(lIdx);
+                    }
+                    auto unprojectRayAtDepthCpu = [&](glm::vec2 ndcXY, float posDepth) -> glm::vec3 {
+                        const glm::vec4 h = clusterUbo.invUnjitteredProj * glm::vec4(ndcXY, 0.5f, 1.0f);
+                        const float invW = (std::fabs(h.w) > 1e-6f) ? (1.0f / h.w) : 1.0f;
+                        const glm::vec3 p = glm::vec3(h) * invW;
+                        const float denom = (std::fabs(p.z) > 1e-6f) ? p.z : -1.0f;
+                        return p * (-posDepth / denom);
+                    };
+                    const glm::vec2 invScr(1.0f / static_cast<float>(std::max(renderW, 1u)),
+                                           1.0f / static_cast<float>(std::max(renderH, 1u)));
+                    const glm::vec2 uvMin = glm::vec2(static_cast<float>(header.tileX * kHybridClusterTileSize),
+                                                      static_cast<float>(header.tileY * kHybridClusterTileSize)) * invScr;
+                    const glm::vec2 uvMax = glm::min(
+                        glm::vec2(static_cast<float>((header.tileX + 1u) * kHybridClusterTileSize),
+                                  static_cast<float>((header.tileY + 1u) * kHybridClusterTileSize)) * invScr,
+                        glm::vec2(1.0f));
+                    const glm::vec2 ndcMin = uvMin * 2.0f - 1.0f;
+                    const glm::vec2 ndcMax = uvMax * 2.0f - 1.0f;
+                    const float safeNear = std::max(clusterUbo.zNear, 1e-4f);
+                    const float safeFar = std::max(clusterUbo.zFar, safeNear * 2.0f);
+                    const float ratio = safeFar / safeNear;
+                    const float invGridZ = 1.0f / static_cast<float>(std::max(clusterUbo.gridZ, 1u));
+                    const float z0 = (header.sliceZ == 0u) ? 0.0f : (safeNear * std::pow(ratio, static_cast<float>(header.sliceZ) * invGridZ));
+                    const float z1 = safeNear * std::pow(ratio, static_cast<float>(header.sliceZ + 1u) * invGridZ);
+                    const glm::vec3 corners[8] = {
+                        unprojectRayAtDepthCpu({ndcMin.x, ndcMin.y}, z0),
+                        unprojectRayAtDepthCpu({ndcMax.x, ndcMin.y}, z0),
+                        unprojectRayAtDepthCpu({ndcMin.x, ndcMax.y}, z0),
+                        unprojectRayAtDepthCpu({ndcMax.x, ndcMax.y}, z0),
+                        unprojectRayAtDepthCpu({ndcMin.x, ndcMin.y}, z1),
+                        unprojectRayAtDepthCpu({ndcMax.x, ndcMin.y}, z1),
+                        unprojectRayAtDepthCpu({ndcMin.x, ndcMax.y}, z1),
+                        unprojectRayAtDepthCpu({ndcMax.x, ndcMax.y}, z1),
+                    };
+                    clusterAabbMin = corners[0];
+                    clusterAabbMax = corners[0];
+                    for (int ci = 1; ci < 8; ++ci) {
+                        clusterAabbMin = glm::min(clusterAabbMin, corners[ci]);
+                        clusterAabbMax = glm::max(clusterAabbMax, corners[ci]);
+                    }
+                    hasClusterAabb = true;
+                }
+
+                const glm::vec3 probePos(header.camRelPosAndLinearDepth);
+                const glm::vec3 probeN(header.normalAndRoughness);
+                const glm::vec3 probeV(header.viewDirAndSunVis);
+                const glm::vec3 probeAlbedo(header.albedoAndDepth);
+                const float probeRoughness = header.normalAndRoughness.w;
+                const glm::mat3 viewRot(viewMat);
+
+                glm::dvec3 analyticalSum(0.0);
+                std::map<std::string, uint32_t> skipReasonCounts;
+                nlohmann::json perLightJson = nlohmann::json::array();
+                uint32_t lightsEnteredClusterCount = 0u;
+                uint32_t lightsTracedCount = 0u;
+                uint32_t lightsCacheHitCount = 0u;
+                uint32_t lightsSkippedNoEvidenceCount = 0u;
+
+                for (const auto &d : cpuLightDiags) {
+                    const glm::vec3 cpuUnshadowed =
+                        (header.valid != 0u && d.passedRangeAndLuma)
+                            ? evalHybridLocalLightUnshadowedCpu(d.gpu, probePos, probeN, probeV, probeAlbedo, probeRoughness, 0.0f)
+                            : glm::vec3(0.0f);
+                    analyticalSum += glm::dvec3(cpuUnshadowed);
+
+                    bool inCluster = false;
+                    int32_t pixelRank = -1;
+                    bool rayTraced = false;
+                    bool cacheHit = false;
+                    bool cacheMiss = false;
+                    bool cacheRefresh = false;
+                    bool skippedNoEvidence = false;
+                    uint32_t skipReason = kHybridProbeSkipZeroOrBelowThreshold;
+                    glm::vec3 visRgb(0.0f);
+                    glm::vec3 contribRgb(0.0f);
+                    float pixelScore = 0.0f;
+
+                    if (isRefMode) {
+                        if (!d.passedRangeAndLuma) {
+                            skipReason = kHybridProbeSkipZeroOrBelowThreshold;
+                        } else {
+                            auto it = gpuRecByIdx.find(static_cast<uint32_t>(d.preTruncIndex));
+                            if (it != gpuRecByIdx.end()) {
+                                const auto &rec = *it->second;
+                                pixelRank = (rec.pixelRank == 0xFFFFFFFFu) ? -1 : static_cast<int32_t>(rec.pixelRank);
+                                rayTraced = (rec.flags & kHybridProbeFlagRayTraced) != 0u;
+                                skipReason = rec.skipReason;
+                                visRgb = glm::vec3(rec.visAndPad);
+                                contribRgb = glm::vec3(rec.contributedAndPad);
+                                pixelScore = rec.unshadowedAndScore.w;
+                            }
+                        }
+                    } else {
+                        if (!d.passedRangeAndLuma) {
+                            skipReason = kHybridProbeSkipZeroOrBelowThreshold;
+                        } else if (!d.passedFrustum) {
+                            skipReason = kHybridProbeSkipDroppedFrustum;
+                        } else if (d.global1024Index < 0) {
+                            skipReason = kHybridProbeSkipDroppedGlobal1024Cap;
+                        } else {
+                            const uint32_t gIdx = static_cast<uint32_t>(d.global1024Index);
+                            inCluster = (clusterLightIdxSet.count(gIdx) > 0u);
+                            if (!inCluster) {
+                                bool intersectsCluster = false;
+                                if (hasClusterAabb) {
+                                    const glm::vec3 lightViewPos = glm::vec3(viewMat * glm::vec4(glm::vec3(d.gpu.posRange), 1.0f));
+                                    const glm::vec3 closest = glm::clamp(lightViewPos, clusterAabbMin, clusterAabbMax);
+                                    const glm::vec3 diff = lightViewPos - closest;
+                                    const float distSq = glm::dot(diff, diff);
+                                    const float maxR = d.gpu.posRange.w;
+                                    if (distSq <= maxR * maxR) {
+                                        intersectsCluster = true;
+                                        if ((d.gpu.flagsAndKind & kHybridLightFlagOneSidedFace) != 0u) {
+                                            const glm::vec3 dirView = viewRot * glm::vec3(d.gpu.dirShape);
+                                            if (glm::dot(dirView, dirView) > 1e-6f) {
+                                                const glm::vec3 pVert(
+                                                    dirView.x >= 0.0f ? clusterAabbMax.x : clusterAabbMin.x,
+                                                    dirView.y >= 0.0f ? clusterAabbMax.y : clusterAabbMin.y,
+                                                    dirView.z >= 0.0f ? clusterAabbMax.z : clusterAabbMin.z);
+                                                if (glm::dot(pVert - lightViewPos, dirView) <= -0.02f) {
+                                                    intersectsCluster = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                skipReason = intersectsCluster
+                                                 ? kHybridProbeSkipDroppedCluster8Cap
+                                                 : kHybridProbeSkipDroppedClusterRangeOrHalfspace;
+                            } else {
+                                auto it = gpuRecByIdx.find(gIdx);
+                                if (it != gpuRecByIdx.end()) {
+                                    const auto &rec = *it->second;
+                                    pixelRank = (rec.pixelRank == 0xFFFFFFFFu) ? -1 : static_cast<int32_t>(rec.pixelRank);
+                                    rayTraced = (rec.flags & kHybridProbeFlagRayTraced) != 0u;
+                                    cacheHit = (rec.flags & kHybridProbeFlagVisCacheHit) != 0u;
+                                    cacheMiss = (rec.flags & kHybridProbeFlagVisCacheMiss) != 0u;
+                                    cacheRefresh = (rec.flags & kHybridProbeFlagVisCacheRefresh) != 0u;
+                                    skippedNoEvidence = (rec.flags & kHybridProbeFlagSkippedNoEvidence) != 0u;
+                                    skipReason = rec.skipReason;
+                                    visRgb = glm::vec3(rec.visAndPad);
+                                    contribRgb = glm::vec3(rec.contributedAndPad);
+                                    pixelScore = rec.unshadowedAndScore.w;
+                                } else {
+                                    skipReason = kHybridProbeSkipZeroOrBelowThreshold;
+                                }
+                            }
+                        }
+                    }
+
+                    if (inCluster) ++lightsEnteredClusterCount;
+                    if (rayTraced) ++lightsTracedCount;
+                    if (cacheHit) ++lightsCacheHitCount;
+                    if (skippedNoEvidence) ++lightsSkippedNoEvidenceCount;
+                    const std::string reasonStr = hybridProbeSkipReasonName(skipReason);
+                    skipReasonCounts[reasonStr] += 1u;
+
+                    perLightJson.push_back({
+                        {"stableId", d.id},
+                        {"inCpuActiveList", true},
+                        {"passedRangeAndLuma", d.passedRangeAndLuma},
+                        {"passedFrustum", d.passedFrustum},
+                        {"cpuRankScore", d.cpuRankScore},
+                        {"cpuGlobalRank", d.cpuGlobalRank},
+                        {"enteredGlobal1024", d.global1024Index >= 0},
+                        {"global1024Index", d.global1024Index},
+                        {"globalDropReason", d.globalDropReason},
+                        {"preTruncIndex", d.preTruncIndex},
+                        {"enteredCluster", inCluster},
+                        {"pixelRank", pixelRank},
+                        {"pixelScore", pixelScore},
+                        {"rayTraced", rayTraced},
+                        {"visCacheHit", cacheHit},
+                        {"visCacheMiss", cacheMiss},
+                        {"visCacheRefresh", cacheRefresh},
+                        {"skippedNoEvidence", skippedNoEvidence},
+                        {"skipReason", reasonStr},
+                        {"analyticalUnshadowedRgb", {cpuUnshadowed.r, cpuUnshadowed.g, cpuUnshadowed.b}},
+                        {"visibilityRgb", {visRgb.r, visRgb.g, visRgb.b}},
+                        {"contributedRgb", {contribRgb.r, contribRgb.g, contribRgb.b}},
+                    });
+                }
+
+                const glm::dvec3 gpuLocal(header.localDirectAndValid.x, header.localDirectAndValid.y, header.localDirectAndValid.z);
+                const glm::dvec3 diffVsAnalytical = gpuLocal - analyticalSum;
+                const double absErrAnalytical = std::max({std::fabs(diffVsAnalytical.x), std::fabs(diffVsAnalytical.y), std::fabs(diffVsAnalytical.z)});
+                const double analyticalLuma = hybridLocalLumaCpu(glm::vec3(analyticalSum));
+                const double gpuLuma = hybridLocalLumaCpu(glm::vec3(gpuLocal));
+                const double relLumaErrAnalytical =
+                    (analyticalLuma > 1e-12) ? (std::fabs(gpuLuma - analyticalLuma) / analyticalLuma)
+                                             : ((gpuLuma > 1e-12) ? 1.0 : 0.0);
+
+                nlohmann::json probeJson{
+                    {"schema", "renderlab.probe-diagnostics/1"},
+                    {"scene", result.sceneId},
+                    {"frameIndex", f},
+                    {"pipelineFeatures", {
+                        {"localLightMode", config.params.localLightMode},
+                        {"shaderPath", isRefMode ? "replay_local_reference.comp" : "replay_local_game.comp"},
+                        {"preTruncationTraversal", isRefMode},
+                        {"globalMaxActiveLightsCap", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(kHybridMaxActiveLights)},
+                        {"clusterMaxLightsCap", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(kHybridClusterMaxLights)},
+                        {"maxLocalRaysPerPx", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(effectiveMaxLocalRays)},
+                        {"maxProbeRankCount", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(kHybridGameMaxProbeCount)},
+                        {"minProbeScoreRatio", isRefMode ? nlohmann::json(nullptr) : nlohmann::json(kHybridGameMinProbeScoreRatio)},
+                        {"visCacheConfigured", !isRefMode && config.params.visCacheEnabled},
+                        {"visCacheOnlyOverBudget", isGameMode},
+                        {"perPixelRotation", isGameMode},
+                        {"subsampledCacheRefresh", isGameMode},
+                        {"smallFlameMaxDiskRadius", kHybridGameSmallFlameMaxDiskRadius},
+                        {"softShadows", config.params.softShadows},
+                        {"softShadowSampler", isRefMode ? "halton23_pcg_cranley_patterson_fp32" : "hybridStableShadowSample"},
+                        {"refSpp", isRefMode ? (config.params.softShadows ? config.params.refSpp : 1u) : 1u},
+                        {"refSeed", isRefMode ? config.params.refSeed : 0u},
+                        {"gameQuadRot", isGameMode && config.params.gameQuadRot},
+                        {"activeClusterMask", !isRefMode && config.params.activeClusterMask},
+                    }},
+                    {"frameLightCounts", {
+                        {"cpuActiveLights", activeLights.size()},
+                        {"preTruncationLights", activeAllCount},
+                        {"frustumPassedLights", frustumPassedCount},
+                        {"global1024Lights", activeLocalCount},
+                        {"globalDroppedOverflow", droppedOverflowCount},
+                    }},
+                    {"probePixel", {
+                        {"x", probeX},
+                        {"y", probeY},
+                        {"valid", header.valid != 0u},
+                        {"matId", header.matId},
+                        {"depthNdc", header.albedoAndDepth.w},
+                        {"linearDepth", header.camRelPosAndLinearDepth.w},
+                        {"camRelPos", {probePos.x, probePos.y, probePos.z}},
+                        {"normal", {probeN.x, probeN.y, probeN.z}},
+                        {"viewDir", {probeV.x, probeV.y, probeV.z}},
+                        {"albedo", {probeAlbedo.r, probeAlbedo.g, probeAlbedo.b}},
+                        {"roughness", probeRoughness},
+                        {"cluster", {
+                            {"tileX", header.tileX},
+                            {"tileY", header.tileY},
+                            {"sliceZ", header.sliceZ},
+                            {"clusterId", header.clusterId},
+                            {"count", header.clusterCount},
+                            {"overflow", header.clusterOverflow},
+                        }},
+                        {"selection", {
+                            {"candCount", header.candCount},
+                            {"maxLocalRays", header.maxLocalRays},
+                            {"visCacheActive", header.visCacheEnabled != 0u},
+                            {"maxProbeCount", header.maxProbeCount},
+                            {"minProbeScore", header.finalSrgbAndMinProbe.w},
+                            {"rotCand", header.rotCand},
+                        }},
+                        {"gpuLocalDirectLinearRgb", {gpuLocal.x, gpuLocal.y, gpuLocal.z}},
+                        {"gpuLocalDirectLinearLuma", gpuLuma},
+                        {"gpuFinalSrgb", {header.finalSrgbAndMinProbe.x, header.finalSrgbAndMinProbe.y, header.finalSrgbAndMinProbe.z}},
+                        {"analyticalUnoccludedSumRgb", {analyticalSum.x, analyticalSum.y, analyticalSum.z}},
+                        {"analyticalUnoccludedSumLuma", analyticalLuma},
+                        {"maxAbsErrorVsAnalyticalUnoccluded", absErrAnalytical},
+                        {"relLumaErrorVsAnalyticalUnoccluded", relLumaErrAnalytical},
+                    }},
+                    {"summary", {
+                        {"lightsEnteredCluster", lightsEnteredClusterCount},
+                        {"lightsRayTraced", lightsTracedCount},
+                        {"lightsVisCacheHit", lightsCacheHitCount},
+                        {"lightsSkippedNoEvidence", lightsSkippedNoEvidenceCount},
+                        {"skipReasonCounts", skipReasonCounts},
+                    }},
+                    {"lights", perLightJson},
+                };
+                if (!writeTextFile(frameDir / "probe-diagnostics.json", probeJson.dump(2) + "\n", writeErr)) {
+                    return fail(ExitCode::DeviceOrInternalError, "Failed to write probe-diagnostics.json: " + writeErr);
+                }
+            }
+
             result.dumpedFrames.push_back(f);
             result.lastDumpedFrame = f;
             result.hasLastDumpedFrame = true;
@@ -2760,6 +3449,8 @@ ReplayResult replayRlScene(const ReplayConfig &config) {
             "material-id.bin",
         };
         if (config.ddgi) rootFiles.insert(rootFiles.end(), {"indirect.png", "probes.png", "indirect.bin"});
+        if (enableLinearLocal) rootFiles.insert(rootFiles.end(), {"local-direct-linear.bin", "local-direct-linear.json"});
+        if (enableProbeDiag) rootFiles.push_back("probe-diagnostics.json");
         for (const char *name : rootFiles) {
             fs::copy_file(lastDir / name, outPath / name, fs::copy_options::overwrite_existing, fsEc);
             if (fsEc) {
@@ -3004,6 +3695,8 @@ nlohmann::json toReplayRunJson(const ReplayResult &result) {
             {"m1c_gbuffer_vert_sha256", result.gbufferVertSha256},
             {"m1c_gbuffer_frag_sha256", result.gbufferFragSha256},
             {"m1c_sun_shadow_comp_sha256", result.sunShadowCompSha256},
+            {"replay_local_game_comp_sha256", result.localGameCompSha256},
+            {"replay_local_reference_comp_sha256", result.localRefCompSha256},
             {"replay_vis_cache_commit_comp_sha256", result.visCacheCommitSha256},
             {"hybrid_cluster_mark_comp_sha256", result.clusterMarkCompSha256},
             {"hybrid_light_cluster_comp_sha256", result.lightClusterCompSha256},
@@ -3033,6 +3726,14 @@ nlohmann::json toReplayRunJson(const ReplayResult &result) {
         j["outputs"]["indirectPng"] = "indirect.png";
         j["outputs"]["indirectBin"] = "indirect.bin";
         j["outputs"]["probesPng"] = "probes.png";
+    }
+    if (result.dumpLinearLocal) {
+        j["outputs"]["localDirectLinearBin"] = "local-direct-linear.bin";
+        j["outputs"]["localDirectLinearJson"] = "local-direct-linear.json";
+    }
+    if (result.probeEnabled) {
+        j["outputs"]["probeDiagnosticsJson"] = "probe-diagnostics.json";
+        j["probePixel"] = {{"x", result.probeX}, {"y", result.probeY}};
     }
     if (result.hasSelectedDevice) {
         j["device"] = toJson(result.selectedDevice);

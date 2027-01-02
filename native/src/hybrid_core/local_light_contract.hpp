@@ -282,4 +282,233 @@ inline uint64_t getHybridLightStableId(const HybridLocalLight &light) noexcept {
     return static_cast<uint64_t>(light.stableIdLo) | (static_cast<uint64_t>(light.stableIdHi) << 32u);
 }
 
+// Local-light evaluation path selector for RenderLab diagnostics & reference calibration.
+enum class HybridLocalLightMode : uint32_t {
+    Legacy = 0u,    // Original M4a/M4b m1c_sun_shadow.comp path (preserved bit-for-bit for regressions)
+    Game = 1u,      // In-game hybrid_lighting.comp homologous selection/cache/sampling path
+    Reference = 2u, // Pre-truncation full-light linear FP32 reference (no 1024/cluster/4-ray/top-6 cap)
+};
+
+// Constants matching hybrid_lighting.comp lines 250-372 and 553-583.
+inline constexpr uint32_t kHybridGameMaxLocalRays = 4u;
+inline constexpr uint32_t kHybridGameMaxProbeCount = 6u;
+inline constexpr float kHybridGameMinLuma = 1e-5f;
+inline constexpr float kHybridGameMinProbeScoreRatio = 0.025f;
+inline constexpr float kHybridGameSmallFlameMaxDiskRadius = 0.04f;
+
+// Per-light probe diagnostic skip reasons (shared between C++ and GLSL).
+inline constexpr uint32_t kHybridProbeSkipNoneRay = 0u;
+inline constexpr uint32_t kHybridProbeSkipNoneCache = 1u;
+inline constexpr uint32_t kHybridProbeSkipDroppedFrustum = 2u;
+inline constexpr uint32_t kHybridProbeSkipDroppedGlobal1024Cap = 3u;
+inline constexpr uint32_t kHybridProbeSkipDroppedClusterRangeOrHalfspace = 4u;
+inline constexpr uint32_t kHybridProbeSkipDroppedCluster8Cap = 5u;
+inline constexpr uint32_t kHybridProbeSkipZeroOrBelowThreshold = 6u;
+inline constexpr uint32_t kHybridProbeSkipOverProbeLimit6 = 7u;
+inline constexpr uint32_t kHybridProbeSkipBelowMinProbeScore = 8u;
+inline constexpr uint32_t kHybridProbeSkipCacheMissNoBudget = 9u;
+inline constexpr uint32_t kHybridProbeSkipNoRayBudget = 10u;
+inline constexpr uint32_t kHybridProbeSkipOccludedByRay = 11u;
+inline constexpr uint32_t kHybridProbeSkipOccludedByCache = 12u;
+
+// Per-light probe diagnostic bit flags (shared between C++ and GLSL).
+inline constexpr uint32_t kHybridProbeFlagInCluster = 1u << 0u;
+inline constexpr uint32_t kHybridProbeFlagRayTraced = 1u << 1u;
+inline constexpr uint32_t kHybridProbeFlagVisCacheHit = 1u << 2u;
+inline constexpr uint32_t kHybridProbeFlagVisCacheMiss = 1u << 3u;
+inline constexpr uint32_t kHybridProbeFlagVisCacheRefresh = 1u << 4u;
+inline constexpr uint32_t kHybridProbeFlagSkippedNoEvidence = 1u << 5u;
+
+inline const char *hybridProbeSkipReasonName(uint32_t reason) noexcept {
+    switch (reason) {
+        case kHybridProbeSkipNoneRay: return "contributed_ray";
+        case kHybridProbeSkipNoneCache: return "contributed_cache";
+        case kHybridProbeSkipDroppedFrustum: return "dropped_frustum";
+        case kHybridProbeSkipDroppedGlobal1024Cap: return "dropped_global_1024_cap";
+        case kHybridProbeSkipDroppedClusterRangeOrHalfspace: return "dropped_cluster_range_or_halfspace";
+        case kHybridProbeSkipDroppedCluster8Cap: return "dropped_cluster_8_cap";
+        case kHybridProbeSkipZeroOrBelowThreshold: return "zero_or_below_threshold";
+        case kHybridProbeSkipOverProbeLimit6: return "skipped_over_probe_limit_6";
+        case kHybridProbeSkipBelowMinProbeScore: return "skipped_below_min_probe_score";
+        case kHybridProbeSkipCacheMissNoBudget: return "skipped_cache_miss_no_budget";
+        case kHybridProbeSkipNoRayBudget: return "skipped_no_ray_budget";
+        case kHybridProbeSkipOccludedByRay: return "occluded_by_ray";
+        case kHybridProbeSkipOccludedByCache: return "occluded_by_cache";
+        default: return "unknown";
+    }
+}
+
+// 176-byte std430 probe pixel header populated by replay_local_game.comp / replay_local_reference.comp.
+struct alignas(16) HybridProbePixelHeader {
+    glm::vec4 camRelPosAndLinearDepth{0.0f}; // xyz = camRelPos, w = linearDepth
+    glm::vec4 normalAndRoughness{0.0f};      // xyz = N, w = roughness
+    glm::vec4 albedoAndDepth{0.0f};          // rgb = albedo, w = ndcDepth
+    glm::vec4 viewDirAndSunVis{0.0f};        // xyz = V, w = sunVisibility
+    glm::vec4 localDirectAndValid{0.0f};     // rgb = linear FP32 localDirect, w = valid (1.0 or 0.0)
+    glm::vec4 finalSrgbAndMinProbe{0.0f};    // rgb = final sRGB, w = minProbeScore
+    glm::uvec4 clusterPackedIdx{0u};         // 8 x uint16 cluster light indices
+    uint32_t pxX = 0u;
+    uint32_t pxY = 0u;
+    uint32_t matId = 0u;
+    uint32_t valid = 0u;
+    uint32_t tileX = 0u;
+    uint32_t tileY = 0u;
+    uint32_t sliceZ = 0u;
+    uint32_t clusterId = 0u;
+    uint32_t clusterCount = 0u;
+    uint32_t clusterOverflow = 0u;
+    uint32_t candCount = 0u;
+    uint32_t maxLocalRays = 0u;
+    uint32_t visCacheEnabled = 0u;
+    uint32_t maxProbeCount = 0u;
+    uint32_t rotCand = 0u;
+    uint32_t recordCount = 0u;
+};
+static_assert(sizeof(HybridProbePixelHeader) == 176);
+
+// 64-byte std430 per-light probe diagnostic record populated by replay_local_game / replay_local_reference.
+struct alignas(16) HybridProbeLightRecord {
+    glm::vec4 unshadowedAndScore{0.0f}; // rgb = unshadowed contrib, w = pixelScore
+    glm::vec4 visAndPad{0.0f};          // rgb = visibility, w = 0
+    glm::vec4 contributedAndPad{0.0f};  // rgb = contributed linear RGB, w = 0
+    uint32_t lightIndex = 0u;
+    uint32_t pixelRank = 0xFFFFFFFFu;
+    uint32_t flags = 0u;
+    uint32_t skipReason = 0u;
+};
+static_assert(sizeof(HybridProbeLightRecord) == 64);
+
+// 48-byte std140 uniform block for replay diagnostic & multi-pass reference accumulation.
+struct alignas(16) HybridReplayDiagUBO {
+    uint32_t probeX = 0u;
+    uint32_t probeY = 0u;
+    uint32_t probeEnabled = 0u;
+    uint32_t maxProbeRecords = 0u;
+    uint32_t totalAllLights = 0u;
+    uint32_t batchLightOffset = 0u;
+    uint32_t batchLightCount = 0u;
+    uint32_t sampleOffset = 0u;
+    uint32_t sampleCount = 1u;
+    uint32_t totalSpp = 1u;
+    uint32_t refSeed = 0u;
+    uint32_t passFlags = 0u; // bit0=firstPass, bit1=lastPass, bit2=writeLinearLocal, bit3=gameQuadRot
+};
+static_assert(sizeof(HybridReplayDiagUBO) == 48);
+
+inline constexpr uint32_t kHybridDiagFlagFirstPass = 1u << 0u;
+inline constexpr uint32_t kHybridDiagFlagLastPass = 1u << 1u;
+inline constexpr uint32_t kHybridDiagFlagWriteLinearLocal = 1u << 2u;
+inline constexpr uint32_t kHybridDiagFlagGameQuadRot = 1u << 3u;
+
+// Exact CPU mirror of hybrid_local_light.glsl evaluation functions for analytical cross-checking and L0 tests.
+inline float hybridLocalLumaCpu(const glm::vec3 &c) noexcept {
+    const glm::vec3 clamped = glm::max(c, glm::vec3(0.0f));
+    return clamped.r * 0.2126f + clamped.g * 0.7152f + clamped.b * 0.0722f;
+}
+
+inline float hybridLightRangeFadeCpu(float dist, float maxRange) noexcept {
+    const float r = std::max(maxRange, 1e-3f);
+    if (dist >= r) return 0.0f;
+    const float ratio = dist / r;
+    const float r2 = ratio * ratio;
+    const float w = std::max(1.0f - r2 * r2, 0.0f);
+    return w * w;
+}
+
+inline float hybridBeamGainCpu(const glm::vec3 &beamDir,
+                               const glm::vec3 &lightToSurfaceDir,
+                               float sharpness) noexcept {
+    const float bLen = glm::length(beamDir);
+    if (bLen < 1e-4f) return 1.0f;
+    const float cosTheta = std::max(glm::dot(beamDir / bLen, lightToSurfaceDir), 0.0f);
+    const float s = std::max(sharpness, 2.0f);
+    return std::pow(cosTheta, s);
+}
+
+inline float hybridEvalLightFalloffCpu(uint32_t falloffMode, float dist, float emitRadius) noexcept {
+    const float d = std::max(dist, 0.01f);
+    const float r = std::max(emitRadius, 0.03f);
+    if (falloffMode == static_cast<uint32_t>(HybridLocalLightFalloff::Flame) ||
+        falloffMode == static_cast<uint32_t>(HybridLocalLightFalloff::Beam)) {
+        return 1.024f / (2.0f + std::pow(d, 1.8f));
+    }
+    return 1.0f / std::max(d * d, r * r + 0.25f);
+}
+
+inline float hybridEvalLightEmitterDirCpu(const HybridLocalLight &l, const glm::vec3 &toLight) noexcept {
+    const uint32_t falloffMode = (l.flagsAndKind >> kHybridLightFalloffShift) & kHybridLightFalloffMask;
+    const bool oneSided = (l.flagsAndKind & kHybridLightFlagOneSidedFace) != 0u;
+    const glm::vec3 lightToSurface = -toLight;
+    if (falloffMode == static_cast<uint32_t>(HybridLocalLightFalloff::AreaFace) || oneSided) {
+        const glm::vec3 d(l.dirShape.x, l.dirShape.y, l.dirShape.z);
+        const float dirLen = glm::length(d);
+        if (dirLen > 1e-4f) {
+            return std::max(glm::dot(d / dirLen, lightToSurface), 0.0f);
+        }
+    } else if (falloffMode == static_cast<uint32_t>(HybridLocalLightFalloff::Beam)) {
+        return hybridBeamGainCpu(glm::vec3(l.dirShape), lightToSurface, l.dirShape.w);
+    }
+    return 1.0f;
+}
+
+inline glm::vec3 evalHybridLocalLightUnshadowedCpu(const HybridLocalLight &l,
+                                                   const glm::vec3 &surfPos,
+                                                   const glm::vec3 &N,
+                                                   const glm::vec3 &V,
+                                                   const glm::vec3 &albedo,
+                                                   float roughness,
+                                                   float metallic = 0.0f) noexcept {
+    constexpr float kPi = 3.14159265359f;
+    constexpr float kInvPi = 0.31830988618f;
+    const glm::vec3 toLightRaw = glm::vec3(l.posRange) - surfPos;
+    const float distSq = glm::dot(toLightRaw, toLightRaw);
+    const float maxRange = l.posRange.w;
+    if (maxRange <= 1e-4f || distSq >= maxRange * maxRange) {
+        return glm::vec3(0.0f);
+    }
+    const float dist = std::sqrt(std::max(distSq, 1e-8f));
+    const glm::vec3 L = toLightRaw / dist;
+
+    const float NdotL = std::max(glm::dot(N, L), 0.0f);
+    if (NdotL <= 1e-4f) return glm::vec3(0.0f);
+
+    const float emitterDir = hybridEvalLightEmitterDirCpu(l, L);
+    if (emitterDir <= 1e-4f) return glm::vec3(0.0f);
+
+    const uint32_t falloffMode = (l.flagsAndKind >> kHybridLightFalloffShift) & kHybridLightFalloffMask;
+    const float falloff = hybridEvalLightFalloffCpu(falloffMode, dist, l.colorRadius.w);
+    const float fade = hybridLightRangeFadeCpu(dist, maxRange);
+    const glm::vec3 radiance = glm::max(glm::vec3(l.colorRadius), glm::vec3(0.0f)) * (falloff * fade * emitterDir);
+    if (hybridLocalLumaCpu(radiance) <= 1e-6f) return glm::vec3(0.0f);
+
+    const float metal = std::clamp(metallic, 0.0f, 1.0f);
+    const float rough = std::clamp(roughness, 0.08f, 1.0f);
+    const float alpha = std::max(rough * rough, 0.0064f);
+    const float alpha2 = alpha * alpha;
+
+    const float NdotV = std::max(glm::dot(N, V), 1e-3f);
+    const glm::vec3 H = glm::normalize(L + V);
+    const float NdotH = std::max(glm::dot(N, H), 0.0f);
+    const float VdotH = std::max(glm::dot(V, H), 0.0f);
+
+    const glm::vec3 F0 = glm::mix(glm::vec3(0.04f), albedo, metal);
+    const float oneMinusVH = 1.0f - VdotH;
+    const float oneMinusVH2 = oneMinusVH * oneMinusVH;
+    const glm::vec3 F = F0 + (glm::vec3(1.0f) - F0) * (oneMinusVH2 * oneMinusVH2 * oneMinusVH);
+
+    const float denom = NdotH * NdotH * (alpha2 - 1.0f) + 1.0f;
+    const float D = alpha2 / std::max(kPi * denom * denom, 1e-6f);
+
+    float k = rough + 1.0f;
+    k = (k * k) * 0.125f;
+    const float gV = NdotV / (NdotV * (1.0f - k) + k);
+    const float gL = NdotL / (NdotL * (1.0f - k) + k);
+    const float G = gV * gL;
+
+    const glm::vec3 specular = (D * G * F) / std::max(4.0f * NdotV * NdotL, 1e-4f);
+    const glm::vec3 kD = (glm::vec3(1.0f) - F) * (1.0f - metal);
+    const glm::vec3 diffuse = kD * albedo * kInvPi;
+    return (diffuse + specular) * radiance * NdotL;
+}
+
 } // namespace hybrid_core
